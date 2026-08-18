@@ -48,6 +48,7 @@ import os
 import random
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Dict, Optional, TextIO
 
 import httpx
 from fastapi import FastAPI
@@ -654,6 +655,23 @@ UVICORN_LOG_CONFIG = {
 }
 
 
+# Decorative glyphs for the startup banner, plus ASCII equivalents for output
+# streams that cannot encode them (legacy Windows codepages such as cp936).
+BANNER_GLYPHS_UNICODE: Dict[str, str] = {
+    "logo": "\N{GHOST}",
+    "arrow": "\N{HEAVY ROUND-TIPPED RIGHTWARDS ARROW}",
+    "rule": "\N{BOX DRAWINGS LIGHT HORIZONTAL}",
+    "chat": "\N{SPEECH BALLOON}",
+}
+
+BANNER_GLYPHS_ASCII: Dict[str, str] = {
+    "logo": "*",
+    "arrow": ">",
+    "rule": "-",
+    "chat": "*",
+}
+
+
 def parse_cli_args() -> argparse.Namespace:
     """
     Parse command-line arguments for server configuration.
@@ -753,14 +771,53 @@ def resolve_server_config(args: argparse.Namespace) -> tuple[str, int]:
     return final_host, final_port
 
 
+def _select_banner_glyphs(stream: Optional[TextIO] = None) -> Dict[str, str]:
+    """
+    Choose banner glyphs the target stream is able to encode.
+
+    The decorative characters are outside every legacy single/double-byte codepage.
+    On a Windows console running such a codepage (for example cp936 on Chinese
+    Windows) - or when stdout is redirected to a file that inherits it - writing
+    them raises UnicodeEncodeError, which used to abort startup before the server
+    ever came up. In that situation plain ASCII equivalents are used instead.
+
+    Args:
+        stream: Output stream to inspect (defaults to sys.stdout)
+
+    Returns:
+        Mapping of glyph name to a character the stream can encode
+    """
+    target = sys.stdout if stream is None else stream
+    encoding = getattr(target, "encoding", None)
+
+    if not encoding:
+        # No declared encoding - assume the most restrictive case
+        return BANNER_GLYPHS_ASCII
+
+    try:
+        "".join(BANNER_GLYPHS_UNICODE.values()).encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return BANNER_GLYPHS_ASCII
+
+    return BANNER_GLYPHS_UNICODE
+
+
 def print_startup_banner(host: str, port: int) -> None:
     """
     Print a startup banner with server information.
     
+    Decorative glyphs are downgraded to ASCII when the output stream cannot encode
+    them, so the banner never prevents the server from starting.
+
     Args:
         host: Server host address
         port: Server port
     """
+    if sys.stdout is None:
+        # pythonw.exe has no console streams. A cosmetic banner must not block
+        # the scheduled gateway process from starting.
+        return
+
     # ANSI color codes
     GREEN = "\033[92m"
     CYAN = "\033[96m"
@@ -770,24 +827,38 @@ def print_startup_banner(host: str, port: int) -> None:
     DIM = "\033[2m"
     RESET = "\033[0m"
     
+    glyphs = _select_banner_glyphs()
+    rule = glyphs["rule"] * 48
+
     # Determine display URL
     display_host = "localhost" if host == "0.0.0.0" else host
     url = f"http://{display_host}:{port}"
     
-    print()
-    print(f"  {WHITE}{BOLD}👻 {APP_TITLE} v{APP_VERSION}{RESET}")
-    print()
-    print(f"  {WHITE}Server running at:{RESET}")
-    print(f"  {GREEN}{BOLD}➜  {url}{RESET}")
-    print()
-    print(f"  {DIM}API Docs:      {url}/docs{RESET}")
-    print(f"  {DIM}Health Check:  {url}/health{RESET}")
-    print()
-    print(f"  {DIM}{'─' * 48}{RESET}")
-    print(f"  {WHITE}💬 Found a bug? Need help? Have questions?{RESET}")
-    print(f"  {YELLOW}➜  https://github.com/jwadow/kiro-gateway/issues{RESET}")
-    print(f"  {DIM}{'─' * 48}{RESET}")
-    print()
+    lines = [
+        "",
+        f"  {WHITE}{BOLD}{glyphs['logo']} {APP_TITLE} v{APP_VERSION}{RESET}",
+        "",
+        f"  {WHITE}Server running at:{RESET}",
+        f"  {GREEN}{BOLD}{glyphs['arrow']}  {url}{RESET}",
+        "",
+        f"  {DIM}API Docs:      {url}/docs{RESET}",
+        f"  {DIM}Health Check:  {url}/health{RESET}",
+        "",
+        f"  {DIM}{rule}{RESET}",
+        f"  {WHITE}{glyphs['chat']} Found a bug? Need help? Have questions?{RESET}",
+        f"  {YELLOW}{glyphs['arrow']}  https://github.com/jwadow/kiro-gateway/issues{RESET}",
+        f"  {DIM}{rule}{RESET}",
+        "",
+    ]
+    banner = "\n".join(lines)
+
+    try:
+        print(banner)
+    except UnicodeEncodeError:
+        # Second layer of defense: some streams misreport their encoding (or are
+        # wrapped by tooling that re-encodes), so drop anything non-encodable
+        # rather than let a cosmetic banner abort startup.
+        print(banner.encode("ascii", "replace").decode("ascii"))
 
 
 # --- Entry Point ---

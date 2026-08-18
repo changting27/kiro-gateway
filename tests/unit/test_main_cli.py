@@ -7,6 +7,7 @@ Tests for parse_cli_args(), resolve_server_config(), and print_startup_banner().
 
 import pytest
 import argparse
+import io
 import sys
 from unittest.mock import patch, MagicMock
 from io import StringIO
@@ -326,6 +327,151 @@ class TestPrintStartupBanner:
         print(f"Captured output contains '/health': {'/health' in captured.out}")
         
         assert "/health" in captured.out
+
+
+class TestPrintStartupBannerEncoding:
+    """Tests that the startup banner never crashes on a non-UTF-8 output stream.
+
+    The banner used to abort startup with UnicodeEncodeError on Windows consoles
+    running a legacy codepage (e.g. cp936 on Chinese Windows), because its
+    decorative glyphs cannot be represented there. The server has to start
+    regardless of what the terminal can render.
+    """
+
+    @staticmethod
+    def _stream(encoding: str) -> io.TextIOWrapper:
+        """Build a real text stream that encodes exactly like the given codepage."""
+        return io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
+
+    @staticmethod
+    def _read(stream: io.TextIOWrapper, encoding: str) -> str:
+        """Flush and decode everything written to the stream."""
+        stream.flush()
+        return stream.buffer.getvalue().decode(encoding)
+
+    def test_banner_skips_output_when_stdout_is_unavailable(self) -> None:
+        """Skip the cosmetic banner when pythonw.exe provides no stdout."""
+        from main import print_startup_banner
+
+        with patch("sys.stdout", None), patch("builtins.print") as print_mock:
+            print_startup_banner("127.0.0.1", 8000)
+
+        print_mock.assert_not_called()
+
+    def test_banner_does_not_raise_on_legacy_codepage(self):
+        """
+        What it does: Verifies the banner prints on a cp936 stream without raising.
+        Purpose: This exact stream encoding used to crash startup before uvicorn ran.
+        """
+        from main import print_startup_banner
+
+        print("Setup: cp936 (GBK) output stream...")
+        stream = self._stream("cp936")
+
+        with patch("sys.stdout", stream):
+            print_startup_banner("127.0.0.1", 8000)
+
+        output = self._read(stream, "cp936")
+        print(f"Captured {len(output)} chars")
+        assert "127.0.0.1:8000" in output
+
+        print("Verification: output is pure ASCII (no unencodable glyphs)...")
+        output.encode("ascii")
+
+    def test_banner_uses_unicode_glyphs_on_utf8_stream(self):
+        """
+        What it does: Verifies the decorative glyphs are kept when UTF-8 is available.
+        Purpose: The ASCII fallback must not degrade normal terminals.
+        """
+        from main import print_startup_banner, BANNER_GLYPHS_UNICODE
+
+        print("Setup: UTF-8 output stream...")
+        stream = self._stream("utf-8")
+
+        with patch("sys.stdout", stream):
+            print_startup_banner("0.0.0.0", 9000)
+
+        output = self._read(stream, "utf-8")
+        print(f"Contains logo glyph: {BANNER_GLYPHS_UNICODE['logo'] in output}")
+        assert BANNER_GLYPHS_UNICODE["logo"] in output
+        assert BANNER_GLYPHS_UNICODE["arrow"] in output
+        assert "localhost:9000" in output
+
+    def test_banner_survives_stream_that_misreports_encoding(self):
+        """
+        What it does: Verifies a stream claiming UTF-8 but rejecting non-ASCII still works.
+        Purpose: Second layer of defense for streams wrapped by external tooling.
+        """
+        from main import print_startup_banner
+
+        class LyingStream:
+            """Claims UTF-8 but rejects anything non-ASCII on write."""
+
+            encoding = "utf-8"
+
+            def __init__(self) -> None:
+                self.chunks = []
+
+            def write(self, text: str) -> int:
+                text.encode("ascii")  # raises UnicodeEncodeError like a cp936 console
+                self.chunks.append(text)
+                return len(text)
+
+            def flush(self) -> None:
+                return None
+
+        print("Setup: stream that lies about its encoding...")
+        stream = LyingStream()
+
+        with patch("sys.stdout", stream):
+            print_startup_banner("127.0.0.1", 8123)
+
+        output = "".join(stream.chunks)
+        print(f"Captured {len(output)} chars after fallback")
+        assert "127.0.0.1:8123" in output
+        output.encode("ascii")
+
+    def test_glyphs_fall_back_when_encoding_is_unknown(self):
+        """
+        What it does: Verifies an unknown codec name selects the ASCII glyphs.
+        Purpose: A bogus encoding must not raise LookupError during startup.
+        """
+        from main import _select_banner_glyphs, BANNER_GLYPHS_ASCII
+
+        class UnknownEncodingStream:
+            encoding = "definitely-not-a-codec"
+
+        glyphs = _select_banner_glyphs(UnknownEncodingStream())
+        print(f"Selected glyphs: {glyphs}")
+        assert glyphs == BANNER_GLYPHS_ASCII
+
+    def test_glyphs_fall_back_when_encoding_is_missing(self):
+        """
+        What it does: Verifies a stream without an encoding attribute selects ASCII.
+        Purpose: Assume the most restrictive case when the stream does not declare one.
+        """
+        from main import _select_banner_glyphs, BANNER_GLYPHS_ASCII
+
+        class NoEncodingStream:
+            pass
+
+        glyphs = _select_banner_glyphs(NoEncodingStream())
+        print(f"Selected glyphs: {glyphs}")
+        assert glyphs == BANNER_GLYPHS_ASCII
+
+    def test_glyph_tables_cover_the_same_names(self):
+        """
+        What it does: Verifies the ASCII table defines every glyph the banner uses.
+        Purpose: A missing fallback key would raise KeyError instead of degrading.
+        """
+        from main import BANNER_GLYPHS_ASCII, BANNER_GLYPHS_UNICODE
+
+        print(f"unicode keys: {sorted(BANNER_GLYPHS_UNICODE)}")
+        print(f"ascii keys  : {sorted(BANNER_GLYPHS_ASCII)}")
+        assert set(BANNER_GLYPHS_ASCII) == set(BANNER_GLYPHS_UNICODE)
+
+        print("Verification: every fallback glyph is ASCII-encodable...")
+        "".join(BANNER_GLYPHS_ASCII.values()).encode("ascii")
 
 
 class TestCliHelp:
