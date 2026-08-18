@@ -1289,6 +1289,20 @@ class TestMergeAdjacentMessages:
         assert result[0].tool_results is not None
         assert len(result[0].tool_results) == 2
 
+    def test_merges_adjacent_user_images_in_order(self) -> None:
+        """Preserve images from every adjacent user message in source order."""
+        first_image = {"media_type": "image/png", "data": "first-image"}
+        second_image = {"media_type": "image/jpeg", "data": "second-image"}
+        messages = [
+            UnifiedMessage(role="user", content="First", images=[first_image]),
+            UnifiedMessage(role="user", content="Second", images=[second_image]),
+        ]
+
+        result = merge_adjacent_messages(messages)
+
+        assert len(result) == 1
+        assert result[0].images == [first_image, second_image]
+
 
 # ==================================================================================================
 # Tests for ensure_first_message_is_user

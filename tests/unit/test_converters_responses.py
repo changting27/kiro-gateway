@@ -328,6 +328,59 @@ class TestBuildKiroPayload:
         ctx = _user_input_message(payload).get("userInputMessageContext", {})
         assert "tools" in ctx
 
+    def test_developer_message_between_tool_call_and_output_preserves_tool_result(self) -> None:
+        """
+        What it does: A Codex developer warning between a function call and its
+                      output is merged into the user turn without orphaning the result.
+        Purpose: Prevent Kiro REQUEST_BODY_INVALID for Codex tool-call sequences.
+        """
+        req = ResponsesRequest(
+            model="gpt-5.6-sol",
+            input=[
+                {"type": "message", "role": "user", "content": "Create the file"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_patch",
+                    "name": "shell",
+                    "arguments": "{\"command\":[\"apply_patch\"]}",
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": "Warning: use the patch tool instead.",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_patch",
+                    "output": "Success",
+                },
+            ],
+            tools=[{
+                "type": "function",
+                "name": "shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "array"}},
+                },
+            }],
+        )
+
+        payload = build_kiro_payload_from_responses(req, "conv-1", "arn:test")
+        history = payload["conversationState"]["history"]
+        assistant_tool_uses = [
+            tool_use
+            for item in history
+            for tool_use in item.get("assistantResponseMessage", {}).get("toolUses", [])
+        ]
+        current = _user_input_message(payload)
+        tool_results = current["userInputMessageContext"]["toolResults"]
+
+        assert [tool_use["toolUseId"] for tool_use in assistant_tool_uses] == ["call_patch"]
+        assert [tool_result["toolUseId"] for tool_result in tool_results] == ["call_patch"]
+        assert tool_results[0]["content"] == [{"text": "Success"}]
+        assert "Warning: use the patch tool instead." in current["content"]
+        assert "[Tool Result" not in current["content"]
+
     def test_empty_input_list_raises_value_error(self):
         """
         What it does: An empty input list raises ValueError.

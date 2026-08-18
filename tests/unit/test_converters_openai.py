@@ -1330,7 +1330,77 @@ class TestBuildKiroPayloadToolCallsIntegration:
         print(f"ToolResult IDs: {tool_result_ids}")
         assert "tooluse_first" in tool_result_ids
         assert "tooluse_second" in tool_result_ids
-    
+
+    def test_developer_message_before_tool_image_preserves_result_and_image(self) -> None:
+        """Keep structured tool output and images after a developer warning."""
+        request = ChatCompletionRequest(
+            model="claude-sonnet-4-5",
+            messages=[
+                ChatMessage(role="user", content="Take a screenshot"),
+                ChatMessage(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[{
+                        "id": "call_screenshot",
+                        "type": "function",
+                        "function": {"name": "screenshot", "arguments": "{}"},
+                    }],
+                ),
+                ChatMessage(
+                    role="developer",
+                    content="Warning: preserve the screenshot output.",
+                ),
+                ChatMessage(
+                    role="tool",
+                    tool_call_id="call_screenshot",
+                    content=[
+                        {"type": "text", "text": "Screenshot captured"},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/png;base64,aW1hZ2U=",
+                            },
+                        },
+                    ],
+                ),
+            ],
+            tools=[
+                Tool(
+                    type="function",
+                    function=ToolFunction(
+                        name="screenshot",
+                        description="Capture a screenshot",
+                        parameters={"type": "object", "properties": {}},
+                    ),
+                ),
+            ],
+        )
+
+        result = build_kiro_payload(request, "conv-123", "arn:aws:test")
+
+        history = result["conversationState"]["history"]
+        # The cli profile opens history with a system-prompt exchange, so find the
+        # assistant turn by its tool use instead of by position.
+        assistant_tool_uses = [
+            tool_use
+            for item in history
+            for tool_use in item.get("assistantResponseMessage", {}).get("toolUses", [])
+        ]
+        current_message = result["conversationState"]["currentMessage"]["userInputMessage"]
+        tool_results = current_message["userInputMessageContext"]["toolResults"]
+
+        assert [tool_use["toolUseId"] for tool_use in assistant_tool_uses] == ["call_screenshot"]
+        assert tool_results == [{
+            "toolUseId": "call_screenshot",
+            "content": [{"text": "Screenshot captured"}],
+            "status": "success",
+        }]
+        assert current_message["images"] == [{
+            "format": "png",
+            "source": {"bytes": "aW1hZ2U="},
+        }]
+        assert "Warning: preserve the screenshot output." in current_message["content"]
+
     @pytest.mark.usefixtures("ide_client_profile")
     def test_long_tool_description_added_to_system_prompt(self):
         """

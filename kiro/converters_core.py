@@ -1300,7 +1300,13 @@ def merge_adjacent_messages(messages: List[UnifiedMessage]) -> List[UnifiedMessa
                     last.tool_results = []
                 last.tool_results = list(last.tool_results) + list(msg.tool_results)
                 total_tool_results_merged += len(msg.tool_results)
-            
+
+            # Preserve all images when normalized user/developer messages merge.
+            if msg.images:
+                if last.images is None:
+                    last.images = []
+                last.images = list(last.images) + list(msg.images)
+
             # Count merges by role
             if msg.role in merge_counts:
                 merge_counts[msg.role] += 1
@@ -1621,28 +1627,33 @@ def build_kiro_payload(
     if truncation_system_addition:
         full_system_prompt = full_system_prompt + truncation_system_addition if full_system_prompt else truncation_system_addition.strip()
     
-    # If no tools are defined, strip ALL tool-related content from messages
-    # Kiro API rejects requests with toolResults but no tools
+    # If no tools are defined, strip ALL tool-related content from messages.
+    # Kiro API rejects requests with toolResults but no tools.
     if not tools:
         messages_without_tools, had_tool_content = strip_all_tool_content(messages)
-        messages_with_assistants = messages_without_tools
+        messages_to_normalize = messages_without_tools
         converted_tool_results = had_tool_content
     else:
-        # Ensure assistant messages exist before tool_results (Kiro API requirement)
-        # Also returns flag if any tool_results were converted (to skip thinking tag injection)
-        messages_with_assistants, converted_tool_results = ensure_assistant_before_tool_results(messages)
-    
-    # Merge adjacent messages with the same role
-    merged_messages = merge_adjacent_messages(messages_with_assistants)
-    
+        messages_to_normalize = messages
+        converted_tool_results = False
+
+    # Normalize unknown roles before merging and validating tool results. Codex may
+    # insert a developer message between a function_call and function_call_output;
+    # after normalization it belongs to the same user turn as the tool result.
+    normalized_messages = normalize_message_roles(messages_to_normalize)
+
+    # Merge adjacent messages with the same normalized role so tool results remain
+    # attached to any user/developer context inserted before them.
+    merged_messages = merge_adjacent_messages(normalized_messages)
+
+    if tools:
+        # Ensure assistant messages exist before tool_results (Kiro API requirement).
+        # Also returns a flag if any orphaned tool_results were converted to text.
+        merged_messages, converted_tool_results = ensure_assistant_before_tool_results(merged_messages)
+
     # Ensure first message is from user (Kiro API requirement, fixes issue #60)
     merged_messages = ensure_first_message_is_user(merged_messages)
-    
-    # Normalize unknown roles to 'user' (fixes issue #64)
-    # This must happen BEFORE ensure_alternating_roles() so that consecutive
-    # messages with unknown roles (e.g., 'developer') are properly detected
-    merged_messages = normalize_message_roles(merged_messages)
-    
+
     # Ensure alternating user/assistant roles (fixes issue #64)
     # Insert synthetic assistant messages between consecutive user messages
     merged_messages = ensure_alternating_roles(merged_messages)
