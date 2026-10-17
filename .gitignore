@@ -7,6 +7,7 @@ state.json
 # IDE
 .vscode/
 .idea/
+.kiro/
 .shard/
 
 # Python
