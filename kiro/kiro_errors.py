@@ -179,9 +179,9 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
     has_quota_type = isinstance(error_type, str) and error_type.endswith(
         QUOTA_EXCEEDED_TYPE_SUFFIX
     )
-    is_quota_exceeded = not is_context_overflow and (
-        reason in QUOTA_EXCEEDED_REASONS or has_quota_type
-    )
+    # reason may be any JSON value; frozenset membership raises on unhashables.
+    has_quota_reason = isinstance(reason, str) and reason in QUOTA_EXCEEDED_REASONS
+    is_quota_exceeded = not is_context_overflow and (has_quota_reason or has_quota_type)
     if is_quota_exceeded:
         logger.debug(f"Kiro error classified as quota exhausted (reason: {reason})")
 

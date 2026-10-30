@@ -121,7 +121,8 @@ def classify_error(
     # RECOVERABLE: This account's quota is exhausted. Kiro returns 400 +
     # OVERAGE_REQUEST_LIMIT_EXCEEDED, which would otherwise hit the generic 400
     # FATAL branch below; other accounts may still have quota left.
-    if is_quota_exceeded or reason in QUOTA_EXCEEDED_REASONS:
+    # isinstance guard: a malformed non-string reason must not raise TypeError.
+    if is_quota_exceeded or (isinstance(reason, str) and reason in QUOTA_EXCEEDED_REASONS):
         return ErrorType.RECOVERABLE
 
     # RECOVERABLE: Payment required (quota/billing issues)

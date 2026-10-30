@@ -1189,3 +1189,33 @@ class TestQuotaExceededDetection:
             {"OVERAGE_REQUEST_LIMIT_EXCEEDED", "MONTHLY_REQUEST_COUNT"}
         )
         assert QUOTA_EXCEEDED_TYPE_SUFFIX == "ServiceQuotaExceededException"
+
+
+class TestNonStringReason:
+    """A malformed non-string reason must never crash error parsing."""
+
+    @pytest.mark.parametrize("reason", [["X"], {"a": 1}, 7], ids=["list", "dict", "int"])
+    def test_non_string_reason_keeps_base_message(self, reason):
+        """What it does: list/dict/int reason values.
+
+        Purpose: Frozenset membership raised TypeError on unhashable reasons,
+        turning a forwarded upstream 400 into a gateway 500. The base message
+        format must be preserved.
+        """
+        info = enhance_kiro_error({"message": "m", "reason": reason})
+
+        assert info.is_quota_exceeded is False
+        assert info.reason == reason
+        assert info.user_message == f"m (reason: {reason})"
+
+    @pytest.mark.parametrize("reason", [["X"], {"a": 1}, 7], ids=["list", "dict", "int"])
+    def test_non_string_reason_through_parse_upstream_error(self, reason):
+        """What it does: the same values through the shared JSON parser."""
+        import json
+
+        from kiro.kiro_errors import parse_upstream_error
+
+        info = parse_upstream_error(400, {}, json.dumps({"message": "m", "reason": reason}))
+
+        assert info.is_quota_exceeded is False
+        assert info.user_message == f"m (reason: {reason})"

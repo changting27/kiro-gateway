@@ -381,3 +381,12 @@ class TestClassifyErrorQuota:
         assert classify_error(400, "CONTENT_LENGTH_EXCEEDS_THRESHOLD") == ErrorType.FATAL
         assert classify_error(400, "OVERAGE_REQUEST_LIMIT") == ErrorType.FATAL
         assert classify_error(400, "overage_request_limit_exceeded") == ErrorType.FATAL
+
+
+class TestClassifyErrorNonStringReason:
+    """Non-string reasons never crash classification."""
+
+    @pytest.mark.parametrize("reason", [["X"], {"a": 1}, 7], ids=["list", "dict", "int"])
+    def test_non_string_reason_400_is_fatal(self, reason):
+        """What it does: classify_error(400, <non-str>) is FATAL, not TypeError."""
+        assert classify_error(400, reason) == ErrorType.FATAL

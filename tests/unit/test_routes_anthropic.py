@@ -3004,3 +3004,124 @@ class TestMessagesSharedExecutorErrors:
             "error": {"type": "invalid_request_error", "message": "messages must not be empty"},
         }
         mock_client_class.assert_not_called()
+
+
+_QUOTA_UPSTREAM_BODY = (
+    b'{"__type":"com.amazon.kiro.runtimeservice#ServiceQuotaExceededException",'
+    b'"message":"You have reached the limit for overages.",'
+    b'"reason":"OVERAGE_REQUEST_LIMIT_EXCEEDED"}'
+)
+
+
+def _post_single_account_quota(test_client, endpoint, headers, body):
+    """
+    Send one request through the account-system executor with one account whose
+    upstream always answers with the real Kiro quota 400.
+
+    Args:
+        test_client: FastAPI TestClient fixture.
+        endpoint: Route path to call.
+        headers: Request headers (auth).
+        body: JSON request body.
+
+    Returns:
+        Tuple of (response, upstream sends, debug_logger mock, report_failure mock).
+    """
+    import httpx
+    from unittest.mock import AsyncMock, Mock, patch
+    from kiro.http_client import KiroHttpClient
+
+    app = test_client.app
+    account_manager = app.state.account_manager
+    assert len(account_manager._accounts) == 1
+    sent = []
+
+    def record(method, url, **kwargs):
+        sent.append(str(url))
+        return Mock()
+
+    async def send(*args, **kwargs):
+        return httpx.Response(
+            400, headers={"content-type": "application/json"}, content=_QUOTA_UPSTREAM_BODY
+        )
+
+    async def request(method, url, **kwargs):
+        sent.append(str(url))
+        return httpx.Response(
+            400, headers={"content-type": "application/json"}, content=_QUOTA_UPSTREAM_BODY
+        )
+
+    transport = AsyncMock(spec=httpx.AsyncClient)
+    transport.is_closed = False
+    transport.build_request = Mock(side_effect=record)
+    transport.send = AsyncMock(side_effect=send)
+    transport.request = AsyncMock(side_effect=request)
+    debug_logger = Mock()
+
+    previous_account_system = app.state.account_system
+    app.state.account_system = True
+    try:
+        with patch.object(KiroHttpClient, "_get_client", new=AsyncMock(return_value=transport)), \
+             patch("kiro.http_client.asyncio.sleep", new=AsyncMock()), \
+             patch("kiro.routes_common.debug_logger", new=debug_logger), \
+             patch.object(account_manager, "report_failure", new=AsyncMock()) as report_failure:
+            response = test_client.post(endpoint, headers=headers, json=body)
+    finally:
+        app.state.account_system = previous_account_system
+    return response, sent, debug_logger, report_failure
+
+
+def _assert_quota_bookkeeping(sent, debug_logger, report_failure):
+    """Shared assertions: no retry, debug flush at 400, RECOVERABLE quota report."""
+    from kiro.account_errors import ErrorType
+
+    assert len(sent) == 1, "quota errors must not be retried"
+    debug_logger.flush_on_error.assert_called_once()
+    assert debug_logger.flush_on_error.call_args.args[0] == 400
+    report_failure.assert_awaited_once()
+    assert report_failure.await_args.args[2] == ErrorType.RECOVERABLE
+    assert report_failure.await_args.args[3] == 400
+    assert report_failure.await_args.args[4] == "OVERAGE_REQUEST_LIMIT_EXCEEDED"
+    assert report_failure.await_args.kwargs["is_quota_exceeded"] is True
+
+
+class TestSingleAccountQuotaErrorShape:
+    """Single-account quota 400 keeps the Anthropic api_error body."""
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    def test_messages_single_account_quota_keeps_anthropic_error_body(
+        self, stream, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: one account, upstream quota 400 through the account system.
+        Purpose: The body must be exactly what build_anthropic_error_body gives a
+                 non-overflow 400, and the debug artifact must be flushed.
+        """
+        from kiro.kiro_errors import build_anthropic_error_body, parse_upstream_error
+
+        # Act
+        response, sent, debug_logger, report_failure = _post_single_account_quota(
+            test_client,
+            "/v1/messages",
+            {"x-api-key": valid_proxy_api_key},
+            {
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": stream,
+            },
+        )
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}, sends: {len(sent)}")
+        assert response.status_code == 400
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "api_error"
+        assert "quota" in body["error"]["message"]
+        expected_status, expected_body = build_anthropic_error_body(
+            parse_upstream_error(400, {}, _QUOTA_UPSTREAM_BODY.decode()), 400
+        )
+        assert expected_status == 400
+        assert body == expected_body
+        _assert_quota_bookkeeping(sent, debug_logger, report_failure)

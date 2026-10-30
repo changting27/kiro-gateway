@@ -55,7 +55,7 @@ from kiro.config import PROFILE_ARN, get_kiro_generate_assistant_response_url
 from kiro.http_client import KiroHttpClient
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.utils import generate_conversation_id
-from kiro.kiro_errors import parse_upstream_error
+from kiro.kiro_errors import KiroErrorInfo, parse_upstream_error
 
 # Import debug_logger (optional — may be unavailable in minimal deployments)
 try:
@@ -98,6 +98,42 @@ ClientErrorBuilder = Callable[..., Dict[str, Any]]
 # Exception -> terminal SSE text emitted when a stream fails mid-way. When
 # omitted the stream wrapper emits ``data: [DONE]``.
 StreamErrorChunk = Callable[[Exception], str]
+
+
+def _upstream_error_response(
+    *,
+    error_info: KiroErrorInfo,
+    status_code: int,
+    endpoint: str,
+    context_limit: int,
+    build_error_response: ErrorResponseBuilder,
+) -> JSONResponse:
+    """
+    Forward a parsed upstream error to the client in the endpoint's error shape.
+
+    Logs the failure, flushes the debug artifacts, and renders the body with the
+    endpoint's builder (which also handles context-overflow reshaping).
+
+    Args:
+        error_info: Parsed upstream error.
+        status_code: Upstream HTTP status code.
+        endpoint: Endpoint label used in log lines.
+        context_limit: Model input-token limit for the overflow message.
+        build_error_response: Endpoint-specific upstream error body builder.
+
+    Returns:
+        A JSONResponse carrying the endpoint-specific error body.
+    """
+    logger.warning(
+        f"HTTP {status_code} - POST {endpoint} - {error_info.user_message[:100]}"
+    )
+    if debug_logger:
+        debug_logger.flush_on_error(status_code, error_info.user_message)
+
+    client_status, error_body = build_error_response(
+        error_info, status_code, context_limit
+    )
+    return JSONResponse(status_code=client_status, content=error_body)
 
 
 def _gateway_error(
@@ -524,24 +560,15 @@ async def _execute_with_account_system(
                     error_reason,
                     is_quota_exceeded=error_info.is_quota_exceeded,
                 )
-                logger.warning(
-                    f"HTTP {response.status_code} - POST {endpoint} - {last_error_message[:100]}"
+                return _upstream_error_response(
+                    error_info=error_info,
+                    status_code=response.status_code,
+                    endpoint=endpoint,
+                    context_limit=account_manager.get_model_max_input_tokens(model),
+                    build_error_response=build_error_response,
                 )
-                if debug_logger:
-                    debug_logger.flush_on_error(response.status_code, last_error_message)
-
-                context_limit = account_manager.get_model_max_input_tokens(model)
-                overflow_status, error_body = build_error_response(
-                    error_info, response.status_code, context_limit
-                )
-                return JSONResponse(status_code=overflow_status, content=error_body)
 
             # RECOVERABLE - try next account.
-            if error_info.is_quota_exceeded:
-                logger.warning(
-                    f"Account {account.id} quota exhausted "
-                    f"(reason: {error_reason}), trying next account"
-                )
             await account_manager.report_failure(
                 account.id,
                 model,
@@ -551,6 +578,17 @@ async def _execute_with_account_system(
                 is_quota_exceeded=error_info.is_quota_exceeded,
             )
             if len(all_accounts) == 1:
+                if error_info.is_quota_exceeded:
+                    # Nothing to fail over to: forward the upstream error in the
+                    # same shape the FATAL branch uses, as before quota became
+                    # RECOVERABLE.
+                    return _upstream_error_response(
+                        error_info=error_info,
+                        status_code=response.status_code,
+                        endpoint=endpoint,
+                        context_limit=account_manager.get_model_max_input_tokens(model),
+                        build_error_response=build_error_response,
+                    )
                 break
             continue
 
