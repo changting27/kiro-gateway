@@ -42,7 +42,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 from loguru import logger
@@ -229,6 +229,7 @@ class AccountManager:
         self._accounts: Dict[str, Account] = {}
         self._model_to_accounts: Dict[str, ModelAccountList] = {}
         self._lock = asyncio.Lock()
+        self._init_locks: Dict[str, asyncio.Lock] = {}
         self._dirty = False
         self._credentials_config: List[Dict] = []
         self._current_account_index: int = 0  # GLOBAL sticky index for all models
@@ -343,8 +344,25 @@ class AccountManager:
                 logger.debug(f"Added account: {account_id}")
             else:
                 logger.warning(f"Credential path not found: {path}")
-        
+
+        for account_id in self._accounts:
+            self._get_init_lock(account_id)
+
         logger.info(f"Loaded {len(self._accounts)} account(s) from credentials")
+
+    def _get_init_lock(self, account_id: str) -> asyncio.Lock:
+        """
+        Get the per-account lock that serializes initialization and model refresh.
+
+        Created on demand, because accounts can be added without load_credentials().
+
+        Args:
+            account_id: Account ID
+
+        Returns:
+            The account's init lock
+        """
+        return self._init_locks.setdefault(account_id, asyncio.Lock())
     
     async def load_state(self) -> None:
         """
@@ -472,7 +490,9 @@ class AccountManager:
         Initialize account (lazy initialization).
         
         Creates auth_manager, fetches models, creates cache and resolver.
-        
+        Network calls run without self._lock; only the final writes take it,
+        so this must not be called with self._lock held.
+
         Args:
             account_id: Account ID to initialize
         
@@ -595,22 +615,20 @@ class AccountManager:
                 hidden_from_list=HIDDEN_FROM_LIST
             )
             
-            # Update account
-            account.auth_manager = auth_manager
-            account.model_cache = model_cache
-            account.model_resolver = model_resolver
-            account.models_cached_at = time.time()
-            
-            # Update model_to_accounts mapping
             available_models = model_resolver.get_available_models()
-            for model in available_models:
-                if model not in self._model_to_accounts:
-                    self._model_to_accounts[model] = ModelAccountList()
-                if account_id not in self._model_to_accounts[model].accounts:
-                    self._model_to_accounts[model].accounts.append(account_id)
-            
+
+            async with self._lock:
+                # Update account
+                account.auth_manager = auth_manager
+                account.model_cache = model_cache
+                account.model_resolver = model_resolver
+                account.models_cached_at = time.time()
+
+                # Update model_to_accounts mapping
+                self._add_models_for_account(account_id, available_models)
+                self._dirty = True
+
             logger.info(f"Initialized account: {account_id} ({len(available_models)} models)")
-            self._dirty = True
             return True
         
         except Exception as e:
@@ -620,7 +638,10 @@ class AccountManager:
     async def _refresh_account_models(self, account_id: str) -> None:
         """
         Refresh model cache for account (TTL refresh).
-        
+
+        The catalog fetch runs without self._lock; only the final writes take it,
+        so this must not be called with self._lock held.
+
         Args:
             account_id: Account ID to refresh
         """
@@ -652,18 +673,15 @@ class AccountManager:
                 data = response.json()
                 models_list = data.get("models", []) or FALLBACK_MODELS
                 await account.model_cache.update(models_list)
-                account.models_cached_at = time.time()
-                
-                # Update model_to_accounts mapping (new models may have appeared)
                 available_models = account.model_resolver.get_available_models()
-                for model in available_models:
-                    if model not in self._model_to_accounts:
-                        self._model_to_accounts[model] = ModelAccountList()
-                    if account_id not in self._model_to_accounts[model].accounts:
-                        self._model_to_accounts[model].accounts.append(account_id)
-                
+
+                async with self._lock:
+                    account.models_cached_at = time.time()
+                    # Update model_to_accounts mapping (new models may have appeared)
+                    self._add_models_for_account(account_id, available_models)
+                    self._dirty = True
+
                 logger.debug(f"Refreshed models for {account_id}")
-                self._dirty = True
         
         except Exception as e:
             # All retries exhausted - keep using stale cache
@@ -690,144 +708,188 @@ class AccountManager:
         Returns:
             Account object or None if no accounts available
         """
-        async with self._lock:
-            # Special case: single account - bypass Circuit Breaker
-            # Circuit Breaker is meaningless for single account - user should see real Kiro API errors
-            # instead of generic "Account unavailable" after cooldown kicks in
-            if len(self._accounts) == 1:
-                account_id = list(self._accounts.keys())[0]
-                account = self._accounts[account_id]
-                
-                # Skip if already tried in current failover loop
-                if exclude_accounts and account_id in exclude_accounts:
-                    return None
-                
-                # Lazy initialization if needed
-                if account.auth_manager is None:
-                    success = await self._initialize_account(account_id)
-                    if not success:
-                        return None
-                
-                # Check TTL and refresh if needed
-                if account.models_cached_at > 0:
-                    age = time.time() - account.models_cached_at
-                    if age > ACCOUNT_CACHE_TTL:
-                        try:
-                            await self._refresh_account_models(account_id)
-                        except Exception as e:
-                            logger.warning(f"Failed to refresh models for {account_id}: {e}")
-                # # Validate model availability
-                # if account.model_resolver:
-                #     normalized_model = normalize_model_name(model)
-                #     available_models = account.model_resolver.get_available_models()
-                #     if normalized_model not in available_models:
-                #         return None
-                
-                # Always return single account (ignore cooldown/failures)
-                # No model validation - let Kiro API decide (gateway, not gatekeeper)
+        failed: set = set()
+        while True:
+            async with self._lock:
+                selection = self._select_candidate(exclude_accounts, failed)
+            if selection is None:
+                return None
+            account, probe_marked, single = selection
+
+            if await self._ensure_initialized(account.id):
+                await self._refresh_models_if_stale(account.id)
                 return account
-            
-            # Multi-account logic: GLOBAL sticky
-            normalized_model = normalize_model_name(model)
-            
-            # ALWAYS start from GLOBAL index (one current account for ALL models)
-            start_index = self._current_account_index
-            
-            # ALWAYS iterate over ALL accounts
-            all_account_ids = list(self._accounts.keys())
-            
-            for i in range(len(all_account_ids)):
-                current_index = (start_index + i) % len(all_account_ids)
-                account_id = all_account_ids[current_index]
-                account = self._accounts[account_id]
-                
-                # Skip accounts already tried in current failover loop
-                if exclude_accounts and account_id in exclude_accounts:
-                    continue
-                
-                # Quota state (independent of the Circuit Breaker)
-                now = time.time()
-                if account.quota_state == QUOTA_EXHAUSTED:
-                    if now < account.quota_until:
-                        continue
-                    # Reset time passed: probe it on this pass
-                    logger.info(f"Quota reset time passed for {account_id}, probing")
-                    account.quota_state = QUOTA_BLOCKED
-                    account.last_probe_at = 0.0
-                    self._dirty = True
-                if account.quota_state == QUOTA_BLOCKED and not self._is_probe_due(account, now):
-                    continue
-                
-                # Check Circuit Breaker (Half-Open state with exponential backoff)
-                if account.failures > 0:
-                    time_since_failure = time.time() - account.last_failure_time
-                    
-                    # Exponential backoff: base * 2^(failures - 1), capped at MAX_MULTIPLIER
-                    # 1 failure: 60s, 2: 120s, 3: 240s, ..., 12+: 86400s (1 day cap)
-                    backoff_multiplier = min(2 ** (account.failures - 1), ACCOUNT_MAX_BACKOFF_MULTIPLIER)
-                    effective_timeout = ACCOUNT_RECOVERY_TIMEOUT * backoff_multiplier
-                    
-                    if time_since_failure < effective_timeout:
-                        # Probabilistic retry (10% chance)
-                        if random.random() > ACCOUNT_PROBABILISTIC_RETRY_CHANCE:
-                            continue
-                        else:
-                            logger.info(f"Probabilistic retry for broken account {account_id}")
-                    else:
-                        # Half-Open: recovery timeout passed
-                        logger.info(f"Half-Open state for {account_id} (recovery timeout passed, effective={effective_timeout}s)")
-                
-                # Lazy initialization
-                if account.auth_manager is None:
-                    success = await self._initialize_account(account_id)
-                    if not success:
-                        account.failures += 1
-                        self._dirty = True
-                        continue
-                
-                # Check TTL and refresh if needed
-                if account.models_cached_at > 0:
-                    age = time.time() - account.models_cached_at
-                    if age > ACCOUNT_CACHE_TTL:
-                        try:
-                            await self._refresh_account_models(account_id)
-                        except Exception as e:
-                            logger.warning(f"Failed to refresh models for {account_id}: {e}")
-                # # Check if model is available on this account
-                # available_models = account.model_resolver.get_available_models()
-                # if normalized_model not in available_models:
-                #     continue
-                
-                # No model validation - let Kiro API decide (gateway, not gatekeeper)
-                # Account is suitable!
-                if account.quota_state == QUOTA_BLOCKED:
-                    self._mark_probe(account, now)
-                return account
-            
-            # Nothing selectable: probe the blocked account waiting longest
+
+            # Single account: report unavailable, no Circuit Breaker bookkeeping
+            if single:
+                return None
+
+            async with self._lock:
+                account.failures += 1
+                if probe_marked:
+                    account.probe_in_flight = False
+                self._dirty = True
+            logger.warning(f"Initialization failed for {account.id}, selecting another account")
+            failed.add(account.id)
+
+    def _select_candidate(
+        self,
+        exclude_accounts: Optional[set],
+        failed: set,
+    ) -> Optional[Tuple[Account, bool, bool]]:
+        """
+        Pick the next account by selection rules (call with self._lock held).
+
+        Does no network I/O. A quota-blocked pick has its probe slot marked here.
+
+        Args:
+            exclude_accounts: Account IDs already tried in the current failover loop
+            failed: Account IDs whose initialization failed during this call
+
+        Returns:
+            (account, probe_marked, single_account_mode), or None if nothing is selectable
+        """
+        # Special case: single account - bypass Circuit Breaker
+        # Circuit Breaker is meaningless for single account - user should see real Kiro API errors
+        # instead of generic "Account unavailable" after cooldown kicks in
+        if len(self._accounts) == 1:
+            account_id = list(self._accounts.keys())[0]
+            # Skip if already tried in current failover loop
+            if (exclude_accounts and account_id in exclude_accounts) or account_id in failed:
+                return None
+            # Always return single account (ignore cooldown/failures)
+            # No model validation - let Kiro API decide (gateway, not gatekeeper)
+            return self._accounts[account_id], False, True
+
+        # Multi-account logic: GLOBAL sticky
+        # ALWAYS start from GLOBAL index (one current account for ALL models)
+        start_index = self._current_account_index
+
+        # ALWAYS iterate over ALL accounts
+        all_account_ids = list(self._accounts.keys())
+
+        for i in range(len(all_account_ids)):
+            current_index = (start_index + i) % len(all_account_ids)
+            account_id = all_account_ids[current_index]
+            account = self._accounts[account_id]
+
+            # Skip accounts already tried in current failover loop or failed to initialize
+            if (exclude_accounts and account_id in exclude_accounts) or account_id in failed:
+                continue
+
+            # Quota state (independent of the Circuit Breaker)
             now = time.time()
-            candidates = sorted(
-                (
-                    account for account in self._accounts.values()
-                    if account.quota_state == QUOTA_BLOCKED
-                    and not (exclude_accounts and account.id in exclude_accounts)
-                    and not self._is_probe_busy(account, now)
-                ),
-                key=lambda account: account.last_probe_at,
-            )
-            for account in candidates:
-                if account.auth_manager is None:
-                    success = await self._initialize_account(account.id)
-                    if not success:
-                        account.failures += 1
-                        self._dirty = True
+            if account.quota_state == QUOTA_EXHAUSTED:
+                if now < account.quota_until:
+                    continue
+                # Reset time passed: probe it on this pass
+                logger.info(f"Quota reset time passed for {account_id}, probing")
+                account.quota_state = QUOTA_BLOCKED
+                account.last_probe_at = 0.0
+                self._dirty = True
+            if account.quota_state == QUOTA_BLOCKED and not self._is_probe_due(account, now):
+                continue
+
+            # Check Circuit Breaker (Half-Open state with exponential backoff)
+            if account.failures > 0:
+                time_since_failure = time.time() - account.last_failure_time
+
+                # Exponential backoff: base * 2^(failures - 1), capped at MAX_MULTIPLIER
+                # 1 failure: 60s, 2: 120s, 3: 240s, ..., 12+: 86400s (1 day cap)
+                backoff_multiplier = min(2 ** (account.failures - 1), ACCOUNT_MAX_BACKOFF_MULTIPLIER)
+                effective_timeout = ACCOUNT_RECOVERY_TIMEOUT * backoff_multiplier
+
+                if time_since_failure < effective_timeout:
+                    # Probabilistic retry (10% chance)
+                    if random.random() > ACCOUNT_PROBABILISTIC_RETRY_CHANCE:
                         continue
+                    else:
+                        logger.info(f"Probabilistic retry for broken account {account_id}")
+                else:
+                    # Half-Open: recovery timeout passed
+                    logger.info(f"Half-Open state for {account_id} (recovery timeout passed, effective={effective_timeout}s)")
+
+            # No model validation - let Kiro API decide (gateway, not gatekeeper)
+            # Account is suitable!
+            probe_marked = account.quota_state == QUOTA_BLOCKED
+            if probe_marked:
                 self._mark_probe(account, now)
-                return account
-            
-            # All accounts unavailable
-            return None
-    
+            return account, probe_marked, False
+
+        # Nothing selectable: probe the blocked account waiting longest
+        now = time.time()
+        candidates = sorted(
+            (
+                account for account in self._accounts.values()
+                if account.quota_state == QUOTA_BLOCKED
+                and not (exclude_accounts and account.id in exclude_accounts)
+                and account.id not in failed
+                and not self._is_probe_busy(account, now)
+            ),
+            key=lambda account: account.last_probe_at,
+        )
+        if candidates:
+            self._mark_probe(candidates[0], now)
+            return candidates[0], True, False
+
+        # All accounts unavailable
+        return None
+
+    async def _ensure_initialized(self, account_id: str) -> bool:
+        """
+        Initialize an account once, outside self._lock.
+
+        Concurrent callers for the same account wait on its init lock, and only
+        the first one runs _initialize_account(). Must not be called with self._lock held.
+
+        Args:
+            account_id: Account ID to initialize
+
+        Returns:
+            True if the account is initialized, False if initialization failed
+        """
+        account = self._accounts[account_id]
+        async with self._get_init_lock(account_id):
+            if account.auth_manager is not None:
+                return True
+            return await self._initialize_account(account_id)
+
+    async def _refresh_models_if_stale(self, account_id: str) -> None:
+        """
+        Refresh an account's model cache once its TTL passed, outside self._lock.
+
+        Runs under the account's init lock and re-checks the TTL inside it, so
+        concurrent callers refresh once. Must not be called with self._lock held.
+
+        Args:
+            account_id: Account ID to check
+        """
+        account = self._accounts[account_id]
+        async with self._get_init_lock(account_id):
+            if account.models_cached_at <= 0:
+                return
+            age = time.time() - account.models_cached_at
+            if age <= ACCOUNT_CACHE_TTL:
+                return
+            try:
+                await self._refresh_account_models(account_id)
+            except Exception as e:
+                logger.warning(f"Failed to refresh models for {account_id}: {e}")
+
+    def _add_models_for_account(self, account_id: str, models: List[str]) -> None:
+        """
+        Add an account to the model-to-accounts mapping (call with self._lock held).
+
+        Args:
+            account_id: Account ID
+            models: Model names the account serves
+        """
+        for model in models:
+            if model not in self._model_to_accounts:
+                self._model_to_accounts[model] = ModelAccountList()
+            if account_id not in self._model_to_accounts[model].accounts:
+                self._model_to_accounts[model].accounts.append(account_id)
+
     def _is_probe_busy(self, account: Account, now: float) -> bool:
         """
         Check whether a blocked account's probe slot is taken.

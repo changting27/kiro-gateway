@@ -2295,3 +2295,264 @@ class TestAccountManagerQuotaState:
 
         assert account.quota_state == QUOTA_BLOCKED
         assert account.last_probe_at == QUOTA_NOW
+
+
+# ==================================================================================================
+# Lock scope: network I/O runs outside the manager lock
+# ==================================================================================================
+
+
+def _gated_init(manager: AccountManager, started: asyncio.Event, release: asyncio.Event):
+    """
+    Build an _initialize_account stand-in that blocks until released.
+
+    Args:
+        manager: Manager whose accounts the stand-in initializes.
+        started: Set when the stand-in starts.
+        release: Awaited before the stand-in finishes.
+
+    Returns:
+        Async function with the _initialize_account signature.
+    """
+    async def fake_init(account_id: str) -> bool:
+        started.set()
+        await release.wait()
+        manager._accounts[account_id].auth_manager = MagicMock()
+        return True
+
+    return fake_init
+
+
+class TestAccountManagerLockScope:
+    """
+    Tests that initialization and model refresh do not hold the manager lock.
+    """
+
+    @pytest.mark.asyncio
+    async def test_slow_init_does_not_block_other_accounts(self, tmp_path):
+        """
+        What it does: Account A's init blocks; a second request excludes A.
+        Purpose: The second request gets the initialized B without waiting for A.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].auth_manager = None
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        with patch.object(manager, "_initialize_account", side_effect=_gated_init(manager, started, release)):
+            slow = asyncio.create_task(manager.get_next_account("claude-sonnet-4.5"))
+            await asyncio.wait_for(started.wait(), timeout=0.5)
+            try:
+                other = await asyncio.wait_for(
+                    manager.get_next_account("claude-sonnet-4.5", exclude_accounts={"acc0"}),
+                    timeout=0.5,
+                )
+            finally:
+                release.set()
+                slow_result = await asyncio.wait_for(slow, timeout=0.5)
+
+        assert other.id == "acc1"
+        assert slow_result.id == "acc0"
+
+    @pytest.mark.asyncio
+    async def test_init_runs_without_manager_lock(self, tmp_path):
+        """
+        What it does: Records whether the manager lock is held during init.
+        Purpose: get_next_account never calls _initialize_account under self._lock.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].auth_manager = None
+        lock_held = []
+
+        async def fake_init(account_id: str) -> bool:
+            lock_held.append(manager._lock.locked())
+            manager._accounts[account_id].auth_manager = MagicMock()
+            return True
+
+        with patch.object(manager, "_initialize_account", side_effect=fake_init):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen.id == "acc0"
+        assert lock_held == [False]
+
+    @pytest.mark.asyncio
+    async def test_single_account_init_runs_without_manager_lock(self, tmp_path):
+        """
+        What it does: Single-account mode with an uninitialized account.
+        Purpose: Single-account init is also outside self._lock.
+        """
+        manager = _make_quota_manager(tmp_path, count=1)
+        manager._accounts["acc0"].auth_manager = None
+        lock_held = []
+
+        async def fake_init(account_id: str) -> bool:
+            lock_held.append(manager._lock.locked())
+            manager._accounts[account_id].auth_manager = MagicMock()
+            return True
+
+        with patch.object(manager, "_initialize_account", side_effect=fake_init):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen.id == "acc0"
+        assert lock_held == [False]
+
+    @pytest.mark.asyncio
+    async def test_model_refresh_runs_without_manager_lock(self, tmp_path):
+        """
+        What it does: Selects an account whose model cache is past its TTL.
+        Purpose: The TTL refresh runs once and outside self._lock.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].models_cached_at = 1.0
+        lock_held = []
+
+        async def fake_refresh(account_id: str) -> None:
+            lock_held.append(manager._lock.locked())
+
+        with patch.object(manager, "_refresh_account_models", side_effect=fake_refresh):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen.id == "acc0"
+        assert lock_held == [False]
+
+    @pytest.mark.asyncio
+    async def test_concurrent_requests_initialize_once(self, tmp_path, mock_list_models_response):
+        """
+        What it does: Two concurrent requests pick the same uninitialized account.
+        Purpose: KiroAuthManager is constructed exactly once for that account.
+        """
+        creds_json = tmp_path / "acc.json"
+        creds_json.write_text(json.dumps({"refreshToken": "test_token"}))
+        creds_file = tmp_path / "credentials.json"
+        creds_file.write_text(json.dumps([{"type": "json", "path": str(creds_json), "enabled": True}]))
+        manager = AccountManager(credentials_file=str(creds_file), state_file=str(tmp_path / "state.json"))
+        await manager.load_credentials()
+        account_id = str(creds_json.resolve())
+        manager._accounts["other"] = Account(id="other", auth_manager=MagicMock())
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_token() -> str:
+            started.set()
+            await release.wait()
+            return "access"
+
+        auth_instance = MagicMock()
+        auth_instance.get_access_token = AsyncMock(side_effect=gated_token)
+        auth_instance.profile_arn = None
+        auth_instance.models_host = "https://q.example.invalid"
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = mock_list_models_response
+        http_client = AsyncMock()
+        http_client.request_with_retry = AsyncMock(return_value=response)
+        http_client.close = AsyncMock()
+
+        with patch("kiro.account_manager.KiroAuthManager", return_value=auth_instance) as auth_class, \
+                patch("kiro.account_manager.KiroHttpClient", return_value=http_client):
+            first = asyncio.create_task(manager.get_next_account("claude-opus-4.5"))
+            second = asyncio.create_task(manager.get_next_account("claude-opus-4.5"))
+            await asyncio.wait_for(started.wait(), timeout=0.5)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(first, second), timeout=0.5)
+
+        assert auth_class.call_count == 1
+        assert [account.id for account in results] == [account_id, account_id]
+        assert manager._accounts[account_id].auth_manager is auth_instance
+
+    @pytest.mark.asyncio
+    async def test_init_failure_falls_through_to_next_account(self, tmp_path):
+        """
+        What it does: The first candidate's init fails.
+        Purpose: Its failure count goes up and the next account is returned.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].auth_manager = None
+        init = AsyncMock(return_value=False)
+
+        with patch.object(manager, "_initialize_account", init):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen.id == "acc1"
+        assert manager._accounts["acc0"].failures == 1
+        assert manager._dirty is True
+        init.assert_awaited_once_with("acc0")
+
+    @pytest.mark.asyncio
+    async def test_all_inits_fail_returns_none_after_one_try_each(self, tmp_path):
+        """
+        What it does: Every account's init fails.
+        Purpose: The selection loop terminates, trying each account once.
+        """
+        manager = _make_quota_manager(tmp_path, count=3)
+        for account in manager._accounts.values():
+            account.auth_manager = None
+        init = AsyncMock(return_value=False)
+
+        with patch.object(manager, "_initialize_account", init):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen is None
+        assert sorted(call.args[0] for call in init.await_args_list) == ["acc0", "acc1", "acc2"]
+        assert all(account.failures == 1 for account in manager._accounts.values())
+
+    @pytest.mark.asyncio
+    async def test_single_account_init_failure_returns_none(self, tmp_path):
+        """
+        What it does: The only account fails to initialize.
+        Purpose: Single-account mode still returns None without counting a failure.
+        """
+        manager = _make_quota_manager(tmp_path, count=1)
+        manager._accounts["acc0"].auth_manager = None
+
+        with patch.object(manager, "_initialize_account", AsyncMock(return_value=False)):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen is None
+        assert manager._accounts["acc0"].failures == 0
+
+    @pytest.mark.asyncio
+    async def test_blocked_candidate_init_failure_releases_probe(self, tmp_path):
+        """
+        What it does: A blocked account due for a probe fails to initialize.
+        Purpose: Its probe slot is released and the next account is returned.
+        """
+        manager = _make_quota_manager(tmp_path)
+        blocked = manager._accounts["acc0"]
+        blocked.auth_manager = None
+        blocked.quota_state = QUOTA_BLOCKED
+        blocked.last_probe_at = 0.0
+
+        with _at(QUOTA_NOW), patch.object(manager, "_initialize_account", AsyncMock(return_value=False)):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen.id == "acc1"
+        assert blocked.probe_in_flight is False
+        assert blocked.failures == 1
+
+    @pytest.mark.asyncio
+    async def test_fallback_probe_init_failure_releases_probe(self, tmp_path):
+        """
+        What it does: Every account is blocked and the longest-waiting one fails init.
+        Purpose: The fallback releases that probe slot and probes the next blocked account.
+        """
+        manager = _make_quota_manager(tmp_path)
+        first = manager._accounts["acc0"]
+        second = manager._accounts["acc1"]
+        first.auth_manager = None
+        for account, probed_at in ((first, QUOTA_NOW - 2), (second, QUOTA_NOW - 1)):
+            account.quota_state = QUOTA_BLOCKED
+            account.last_probe_at = probed_at
+        init = AsyncMock(return_value=False)
+
+        with _at(QUOTA_NOW), patch.object(manager, "_initialize_account", init):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen.id == "acc1"
+        assert second.probe_in_flight is True
+        assert first.probe_in_flight is False
+        assert first.failures == 1
+        init.assert_awaited_once_with("acc0")
