@@ -1393,8 +1393,12 @@ class AccountManager:
         """
         Query usage limits after a quota error and set the account's quota state.
         
-        The usage query runs outside the lock; the result is applied under it.
-        
+        The usage query runs outside the lock; the result is applied under it,
+        but only if the account's quota state and last probe time are unchanged
+        since the query began. Otherwise another request already moved the
+        account on (e.g. a success restored it, or a new probe owns the slot),
+        so the stale result is dropped and the probe slot is left alone.
+
         Args:
             account_id: Account ID that returned a quota error
         """
@@ -1403,17 +1407,24 @@ class AccountManager:
             if account is None:
                 return
             auth_manager = account.auth_manager
-        
+            view = (account.quota_state, account.last_probe_at)
+
         snapshot: Optional[UsageSnapshot] = None
         if auth_manager is not None:
             try:
                 snapshot = await fetch_usage_limits(auth_manager)
             except UsageLimitsError as e:
                 logger.warning(f"Usage limits query failed for account {account_id}: {e}")
-        
+
         async with self._lock:
             account = self._accounts.get(account_id)
             if account is None:
+                return
+            if (account.quota_state, account.last_probe_at) != view:
+                logger.debug(
+                    f"Skipping stale usage result for account {account_id}: "
+                    f"quota state changed during the query"
+                )
                 return
             self._apply_quota_result(account, snapshot, time.time())
     

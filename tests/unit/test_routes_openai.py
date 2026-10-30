@@ -2725,6 +2725,66 @@ class TestAccountPoolExecutor:
         manager.report_success.assert_awaited_once()
         assert manager.report_success.await_args.args[0] == "acc-b"
 
+    def test_hanging_usage_query_still_fails_over_quickly(
+        self, test_client, post_through_account_pool, valid_proxy_api_key
+    ):
+        """
+        What it does: account A returns the quota 400 and its getUsageLimits
+                 transport never answers; account B returns 200.
+        Purpose: The real handle_quota_exceeded + fetch_usage_limits path is
+                 bounded by USAGE_LIMITS_TIMEOUT_SECONDS, so failover to B
+                 still completes quickly instead of waiting on the hang.
+        """
+        # Arrange
+        import asyncio
+        import functools
+
+        import kiro.usage_limits as usage_limits_module
+        from kiro.account_manager import AccountManager
+        from kiro.http_client import KiroHttpClient
+
+        real_account = next(iter(test_client.app.state.account_manager._accounts.values()))
+        auth_manager = real_account.auth_manager
+        usage_requests = []
+
+        async def hang(*args, **kwargs):
+            usage_requests.append(args)
+            await asyncio.Event().wait()
+
+        hanging_client = MagicMock()
+        hanging_client.request = AsyncMock(side_effect=hang)
+
+        def real_handler(manager):
+            manager._lock = asyncio.Lock()
+            manager._apply_quota_result = Mock()
+            return functools.partial(AccountManager.handle_quota_exceeded, manager)
+
+        # Act
+        with patch.object(usage_limits_module, "USAGE_LIMITS_TIMEOUT_SECONDS", 0.2), \
+             patch.object(KiroHttpClient, "_get_client", new=AsyncMock(return_value=hanging_client)), \
+             patch.object(KiroHttpClient, "close", new=AsyncMock()), \
+             patch.object(auth_manager, "get_access_token", new=AsyncMock(return_value="t")), \
+             patch.object(auth_manager, "force_refresh", new=AsyncMock()) as force_refresh:
+            started = time.monotonic()
+            response, manager, _ = self._post(
+                post_through_account_pool,
+                valid_proxy_api_key,
+                [(400, _QUOTA_UPSTREAM_BODY), (200, b"")],
+                handle_quota_exceeded=real_handler,
+            )
+            elapsed = time.monotonic() - started
+
+        # Assert
+        print(f"Status: {response.status_code}, elapsed: {elapsed:.2f}s, body: {response.text}")
+        assert response.status_code == 200
+        assert elapsed < 2.0
+        assert len(usage_requests) == 1
+        manager.handle_quota_exceeded.assert_awaited_once_with("acc-a")
+        manager._apply_quota_result.assert_called_once()
+        assert manager._apply_quota_result.call_args.args[1] is None
+        assert manager.report_success.await_args.args[0] == "acc-b"
+        force_refresh.assert_not_awaited()
+
     @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
     def test_all_accounts_unavailable_returns_429_with_retry_after(
         self, stream, post_through_account_pool, valid_proxy_api_key

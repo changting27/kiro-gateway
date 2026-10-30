@@ -1895,7 +1895,9 @@ def post_through_account_pool(test_client):
     The returned callable takes ``(endpoint, headers, body, upstream)`` where
     ``upstream`` is a list of ``(status, body_bytes)`` answered in order, plus
     keyword options ``accounts_available``, ``quota_limited``,
-    ``earliest_recovery``, ``wall_now`` and ``monotonic_now`` (a callable).
+    ``earliest_recovery``, ``wall_now``, ``monotonic_now`` (a callable) and
+    ``handle_quota_exceeded`` (a callable taking the mock manager and
+    returning the coroutine function to use instead of the default AsyncMock).
     It returns ``(response, manager, http_client)``.
     """
     from kiro.account_manager import Account
@@ -1913,6 +1915,7 @@ def post_through_account_pool(test_client):
         earliest_recovery=None,
         wall_now=1_000_000.0,
         monotonic_now=None,
+        handle_quota_exceeded=None,
     ):
         real_manager = app.state.account_manager
         real = next(iter(real_manager._accounts.values()))
@@ -1939,7 +1942,9 @@ def post_through_account_pool(test_client):
         manager.get_next_account = AsyncMock(side_effect=get_next_account)
         manager.report_success = AsyncMock()
         manager.report_failure = AsyncMock()
-        manager.handle_quota_exceeded = AsyncMock()
+        manager.handle_quota_exceeded = AsyncMock(
+            side_effect=handle_quota_exceeded(manager) if handle_quota_exceeded else None
+        )
         manager.has_quota_limited_accounts = Mock(return_value=quota_limited)
         manager.get_earliest_recovery = Mock(return_value=earliest_recovery)
         manager.get_model_max_input_tokens = Mock(return_value=200000)

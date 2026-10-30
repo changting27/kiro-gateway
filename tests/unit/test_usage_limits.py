@@ -8,6 +8,8 @@ serialization for state.json, and fetch_usage_limits error mapping.
 All HTTP traffic is mocked.
 """
 
+import asyncio
+import contextlib
 import copy
 import hashlib
 import math
@@ -16,10 +18,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from fastapi import HTTPException
 from loguru import logger
 
 from kiro.http_client import KiroHttpClient
+import kiro.usage_limits as usage_limits_module
 from kiro.usage_limits import (
     UsageLimitsError,
     UsageSnapshot,
@@ -88,7 +90,30 @@ def _make_auth(profile_arn: Any = "arn:aws:codewhisperer:us-east-1:123:profile/S
     auth = MagicMock()
     auth.models_host = "https://q.us-east-1.amazonaws.com"
     auth.profile_arn = profile_arn
+    auth.fingerprint = "fp"
+    auth.get_access_token = AsyncMock(return_value="test-token")
+    auth.force_refresh = AsyncMock()
     return auth
+
+
+@contextlib.contextmanager
+def _patch_transport(request: AsyncMock):
+    """
+    Patch the KiroHttpClient transport so no real request is sent.
+
+    Args:
+        request: Replacement for the httpx client's ``request`` coroutine.
+
+    Yields:
+        Tuple ``(client, get_client, close)`` of the fake client and the
+        ``_get_client`` / ``close`` mocks.
+    """
+    client = MagicMock()
+    client.request = request
+    get_client = AsyncMock(return_value=client)
+    with patch.object(KiroHttpClient, "_get_client", new=get_client), \
+         patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        yield client, get_client, close
 
 
 class TestParseUsageLimitsSuccess:
@@ -466,31 +491,32 @@ class TestUsageSnapshotSerialization:
 
 
 class TestFetchUsageLimits:
-    """fetch_usage_limits with request_with_retry patched."""
+    """fetch_usage_limits with the transport client patched."""
 
     @pytest.mark.asyncio
     async def test_fetch_success(self) -> None:
         """
         What it does: 200 with SAMPLE_USAGE.
-        Purpose: Verify URL, params, snapshot and close.
+        Purpose: Verify URL, params, headers, the non-streaming client, snapshot and close.
         """
         auth = _make_auth()
         response = httpx.Response(200, json=_sample())
-        with patch.object(KiroHttpClient, "request_with_retry", new=AsyncMock(return_value=response)) as req, \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        with _patch_transport(AsyncMock(return_value=response)) as (client, get_client, close):
             snap = await fetch_usage_limits(auth)
 
         assert snap.is_exhausted is True
-        kwargs = req.await_args.kwargs
-        assert kwargs["method"] == "GET"
-        assert kwargs["url"] == "https://q.us-east-1.amazonaws.com/getUsageLimits"
-        assert kwargs["json_data"] is None
-        assert kwargs["stream"] is False
+        client.request.assert_awaited_once()
+        args = client.request.await_args.args
+        kwargs = client.request.await_args.kwargs
+        assert args == ("GET", "https://q.us-east-1.amazonaws.com/getUsageLimits")
         assert kwargs["params"] == {
             "origin": "AI_EDITOR",
             "resourceType": "AGENTIC_REQUEST",
             "profileArn": "arn:aws:codewhisperer:us-east-1:123:profile/SECRET",
         }
+        assert kwargs["headers"]["Authorization"] == "Bearer test-token"
+        get_client.assert_awaited_once_with(stream=False)
+        auth.force_refresh.assert_not_awaited()
         close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -501,11 +527,10 @@ class TestFetchUsageLimits:
         """
         auth = _make_auth(profile_arn=None)
         response = httpx.Response(200, json=_sample())
-        with patch.object(KiroHttpClient, "request_with_retry", new=AsyncMock(return_value=response)) as req, \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        with _patch_transport(AsyncMock(return_value=response)) as (client, _, close):
             await fetch_usage_limits(auth)
 
-        assert "profileArn" not in req.await_args.kwargs["params"]
+        assert "profileArn" not in client.request.await_args.kwargs["params"]
         close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -516,8 +541,7 @@ class TestFetchUsageLimits:
         """
         auth = _make_auth()
         response = httpx.Response(404, text="secret-body arn:aws:codewhisperer")
-        with patch.object(KiroHttpClient, "request_with_retry", new=AsyncMock(return_value=response)), \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        with _patch_transport(AsyncMock(return_value=response)) as (_, _, close):
             with pytest.raises(UsageLimitsError) as exc_info:
                 await fetch_usage_limits(auth)
 
@@ -535,8 +559,7 @@ class TestFetchUsageLimits:
         """
         auth = _make_auth()
         response = httpx.Response(200, text="<html>captive portal</html>")
-        with patch.object(KiroHttpClient, "request_with_retry", new=AsyncMock(return_value=response)), \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        with _patch_transport(AsyncMock(return_value=response)) as (_, _, close):
             with pytest.raises(UsageLimitsError) as exc_info:
                 await fetch_usage_limits(auth)
 
@@ -551,8 +574,7 @@ class TestFetchUsageLimits:
         """
         auth = _make_auth()
         response = httpx.Response(200, json=[1, 2])
-        with patch.object(KiroHttpClient, "request_with_retry", new=AsyncMock(return_value=response)), \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        with _patch_transport(AsyncMock(return_value=response)) as (_, _, close):
             with pytest.raises(UsageLimitsError):
                 await fetch_usage_limits(auth)
 
@@ -561,48 +583,45 @@ class TestFetchUsageLimits:
     @pytest.mark.asyncio
     async def test_fetch_connect_timeout_raises(self) -> None:
         """
-        What it does: request_with_retry raises httpx.ConnectTimeout.
-        Purpose: Verify network errors map to UsageLimitsError.
+        What it does: The transport raises httpx.ConnectTimeout.
+        Purpose: Verify network errors map to UsageLimitsError after one attempt.
         """
         auth = _make_auth()
-        with patch.object(KiroHttpClient, "request_with_retry",
-                          new=AsyncMock(side_effect=httpx.ConnectTimeout("boom"))), \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        request = AsyncMock(side_effect=httpx.ConnectTimeout("boom"))
+        with _patch_transport(request) as (_, _, close):
             with pytest.raises(UsageLimitsError) as exc_info:
                 await fetch_usage_limits(auth)
 
         assert "ConnectTimeout" in str(exc_info.value)
+        assert request.await_count == 1
         close.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_fetch_http_exception_raises(self) -> None:
+    async def test_fetch_504_raises(self) -> None:
         """
-        What it does: request_with_retry raises HTTPException(504).
-        Purpose: Verify exhausted-retry errors map to UsageLimitsError.
+        What it does: The transport returns HTTP 504.
+        Purpose: Verify a gateway timeout maps to UsageLimitsError with the status.
         """
         auth = _make_auth()
-        with patch.object(KiroHttpClient, "request_with_retry",
-                          new=AsyncMock(side_effect=HTTPException(status_code=504, detail="timeout"))), \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        with _patch_transport(AsyncMock(return_value=httpx.Response(504))) as (_, _, close):
             with pytest.raises(UsageLimitsError) as exc_info:
                 await fetch_usage_limits(auth)
 
         assert "504" in str(exc_info.value)
         close.assert_awaited_once()
 
-
     @pytest.mark.asyncio
     async def test_fetch_token_value_error_raises(self) -> None:
         """
-        What it does: request_with_retry raises ValueError from token acquisition.
+        What it does: get_access_token raises ValueError.
         Purpose: Verify it maps to UsageLimitsError without leaking or chaining the message.
         """
         auth = _make_auth()
-        error = ValueError(
+        auth.get_access_token = AsyncMock(side_effect=ValueError(
             "Response does not contain accessToken: {'accessToken': None, 'secret': 'SECRET-123'}"
-        )
-        with patch.object(KiroHttpClient, "request_with_retry", new=AsyncMock(side_effect=error)), \
-             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+        ))
+        request = AsyncMock()
+        with _patch_transport(request) as (_, _, close):
             with pytest.raises(UsageLimitsError) as exc_info:
                 await fetch_usage_limits(auth)
 
@@ -610,7 +629,155 @@ class TestFetchUsageLimits:
         assert "SECRET-123" not in str(exc)
         assert exc.__cause__ is None
         assert exc.__suppress_context__ is True
+        request.assert_not_awaited()
         close.assert_awaited_once()
+
+
+class TestFetchUsageLimitsSingleAttempt:
+    """The usage query never retries and never forces a token refresh (I2)."""
+
+    @pytest.mark.asyncio
+    async def test_403_raises_without_refresh_or_retry(self) -> None:
+        """
+        What it does: The transport returns HTTP 403.
+        Purpose: Verify UsageLimitsError, one request, and no forced refresh.
+        """
+        auth = _make_auth()
+        request = AsyncMock(return_value=httpx.Response(403, text="denied"))
+        with _patch_transport(request) as (_, _, close):
+            with pytest.raises(UsageLimitsError) as exc_info:
+                await fetch_usage_limits(auth)
+
+        assert "403" in str(exc_info.value)
+        assert "denied" not in str(exc_info.value)
+        assert request.await_count == 1
+        auth.force_refresh.assert_not_awaited()
+        auth.get_access_token.assert_awaited_once()
+        close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [429, 500, 503])
+    async def test_retryable_status_sent_once(self, status: int) -> None:
+        """
+        What it does: The transport returns a status request_with_retry would retry.
+        Purpose: Verify the request is sent exactly once and maps to UsageLimitsError.
+        """
+        auth = _make_auth()
+        request = AsyncMock(return_value=httpx.Response(status))
+        with _patch_transport(request) as (_, _, close):
+            with pytest.raises(UsageLimitsError) as exc_info:
+                await fetch_usage_limits(auth)
+
+        assert str(status) in str(exc_info.value)
+        assert request.await_count == 1
+        auth.force_refresh.assert_not_awaited()
+        close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_request_with_retry_is_not_used(self) -> None:
+        """
+        What it does: Makes request_with_retry fail loudly if called.
+        Purpose: Verify the retrying, refreshing path is bypassed.
+        """
+        auth = _make_auth()
+        response = httpx.Response(200, json=_sample())
+        retry = AsyncMock(side_effect=AssertionError("request_with_retry must not be used"))
+        with patch.object(KiroHttpClient, "request_with_retry", new=retry), \
+             _patch_transport(AsyncMock(return_value=response)):
+            snap = await fetch_usage_limits(auth)
+
+        assert snap.is_exhausted is True
+        retry.assert_not_awaited()
+
+
+class TestFetchUsageLimitsTimeout:
+    """The usage query is bounded by USAGE_LIMITS_TIMEOUT_SECONDS (I1)."""
+
+    def test_default_timeout_is_ten_seconds(self) -> None:
+        """
+        What it does: Reads the module constant.
+        Purpose: Pin the documented 10 s bound.
+        """
+        assert usage_limits_module.USAGE_LIMITS_TIMEOUT_SECONDS == 10.0
+
+    @pytest.mark.asyncio
+    async def test_hanging_request_times_out(self) -> None:
+        """
+        What it does: The transport waits on an Event that is never set.
+        Purpose: Verify UsageLimitsError with only a timeout message, and close.
+        """
+        auth = _make_auth()
+        never = asyncio.Event()
+
+        async def hang(*args: Any, **kwargs: Any) -> httpx.Response:
+            await never.wait()
+            raise AssertionError("unreachable")
+
+        with patch.object(usage_limits_module, "USAGE_LIMITS_TIMEOUT_SECONDS", 0.05), \
+             _patch_transport(AsyncMock(side_effect=hang)) as (_, _, close):
+            with pytest.raises(UsageLimitsError) as exc_info:
+                await asyncio.wait_for(fetch_usage_limits(auth), timeout=2.0)
+
+        exc = exc_info.value
+        assert str(exc) == "Usage limits request timed out"
+        assert exc.__cause__ is None
+        assert exc.__suppress_context__ is True
+        auth.force_refresh.assert_not_awaited()
+        close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_hanging_token_fetch_times_out(self) -> None:
+        """
+        What it does: get_access_token never returns.
+        Purpose: Verify the bound covers the token fetch, and no request is sent.
+        """
+        auth = _make_auth()
+        never = asyncio.Event()
+
+        async def hang() -> str:
+            await never.wait()
+            return "unreachable"
+
+        auth.get_access_token = AsyncMock(side_effect=hang)
+        request = AsyncMock()
+        with patch.object(usage_limits_module, "USAGE_LIMITS_TIMEOUT_SECONDS", 0.05), \
+             _patch_transport(request) as (_, _, close):
+            with pytest.raises(UsageLimitsError):
+                await asyncio.wait_for(fetch_usage_limits(auth), timeout=2.0)
+
+        request.assert_not_awaited()
+        close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_timeout_logs_one_warning_with_class_name_only(self) -> None:
+        """
+        What it does: Captures logs for a timed-out query.
+        Purpose: Verify one WARNING naming only the exception class.
+        """
+        auth = _make_auth()
+        never = asyncio.Event()
+
+        async def hang(*args: Any, **kwargs: Any) -> httpx.Response:
+            await never.wait()
+            raise AssertionError("unreachable")
+
+        records: list = []
+        sink_id = logger.add(
+            lambda m: records.append((m.record["level"].name, m.record["message"])),
+            level="DEBUG",
+        )
+        try:
+            with patch.object(usage_limits_module, "USAGE_LIMITS_TIMEOUT_SECONDS", 0.05), \
+                 _patch_transport(AsyncMock(side_effect=hang)):
+                with pytest.raises(UsageLimitsError):
+                    await fetch_usage_limits(auth)
+        finally:
+            logger.remove(sink_id)
+
+        warnings = [msg for level, msg in records if level == "WARNING"]
+        assert len(warnings) == 1
+        assert "TimeoutError" in warnings[0]
+        assert "test-token" not in "\n".join(msg for _, msg in records)
 
 
 class TestParseUsageLimitsNonFinite:
@@ -738,7 +905,7 @@ class TestFetchUsageLimitsLogging:
         Run fetch_usage_limits with a patched request and capture log records.
 
         Args:
-            request_mock: Replacement for KiroHttpClient.request_with_retry.
+            request_mock: Replacement for the transport client's ``request``.
 
         Returns:
             List of (level_name, message) tuples emitted while fetching.
@@ -749,8 +916,7 @@ class TestFetchUsageLimitsLogging:
             level="DEBUG",
         )
         try:
-            with patch.object(KiroHttpClient, "request_with_retry", new=request_mock), \
-                 patch.object(KiroHttpClient, "close", new=AsyncMock()):
+            with _patch_transport(request_mock):
                 try:
                     await fetch_usage_limits(TestFetchUsageLimitsLogging._auth())
                 except UsageLimitsError:
@@ -798,9 +964,9 @@ class TestFetchUsageLimitsLogging:
                 id="200-html",
             ),
             pytest.param(
-                lambda: AsyncMock(side_effect=HTTPException(
-                    status_code=502, detail=f"{BODY_MARKER} {TOKEN}")),
-                id="http-exception",
+                lambda: AsyncMock(return_value=httpx.Response(
+                    502, text=f"{BODY_MARKER} {TOKEN}")),
+                id="non200-502",
             ),
             pytest.param(
                 lambda: AsyncMock(side_effect=httpx.ConnectTimeout(

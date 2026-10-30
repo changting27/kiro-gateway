@@ -2303,6 +2303,74 @@ class TestAccountManagerQuotaState:
         assert account.quota_state == QUOTA_BLOCKED
         assert account.last_probe_at == QUOTA_NOW
 
+    @pytest.mark.asyncio
+    async def test_concurrent_success_during_fetch_keeps_healthy(self, tmp_path):
+        """
+        What it does: report_success runs while the usage query is in flight.
+        Purpose: A stale exhausted result must not re-block a restored account.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_BLOCKED
+        account.last_probe_at = QUOTA_NOW - 10
+
+        async def fake_fetch(auth_manager):
+            await manager.report_success("acc0", "claude-sonnet-4.5")
+            return _snapshot(700.0, 700.0, QUOTA_NOW + 86400)
+
+        with _at(QUOTA_NOW), patch("kiro.account_manager.fetch_usage_limits", fake_fetch):
+            await manager.handle_quota_exceeded("acc0")
+
+        assert account.quota_state == QUOTA_HEALTHY
+        assert account.quota_until == 0.0
+        assert account.usage_snapshot is None
+
+    @pytest.mark.asyncio
+    async def test_new_probe_during_fetch_keeps_its_slot(self, tmp_path):
+        """
+        What it does: Another request marks a new probe while the query runs.
+        Purpose: The stale call skips its result and does not clear the slot it no longer owns.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_BLOCKED
+        account.last_probe_at = QUOTA_NOW - 10
+
+        async def fake_fetch(auth_manager):
+            async with manager._lock:
+                manager._mark_probe(account, QUOTA_NOW - 5)
+            return _snapshot(10.0, 700.0, QUOTA_NOW + 86400)
+
+        with _at(QUOTA_NOW), patch("kiro.account_manager.fetch_usage_limits", fake_fetch):
+            await manager.handle_quota_exceeded("acc0")
+
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.last_probe_at == QUOTA_NOW - 5
+        assert account.probe_in_flight is True
+
+    @pytest.mark.asyncio
+    async def test_unchanged_state_applies_result(self, tmp_path):
+        """
+        What it does: Nothing touches the account while the query runs.
+        Purpose: The guard still applies a current result (park and release the slot).
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_BLOCKED
+        account.last_probe_at = QUOTA_NOW - 10
+        account.probe_in_flight = True
+        snap = _snapshot(700.0, 700.0, QUOTA_NOW + 86400)
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits", AsyncMock(return_value=snap)
+        ):
+            await manager.handle_quota_exceeded("acc0")
+
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW + 86400 + 300
+        assert account.usage_snapshot == snap
+        assert account.probe_in_flight is False
+
 
 # ==================================================================================================
 # Lock scope: network I/O runs outside the manager lock

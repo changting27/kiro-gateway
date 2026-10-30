@@ -24,10 +24,12 @@ Fetches an account's credit usage and parses it into a UsageSnapshot,
 so the account pool can tell an account that used up its monthly quota
 (park it until the reset) from one that is only temporarily blocked.
 
-Nothing here mutates credentials or account state. Errors never carry
-the token, the profile ARN, the user identity, or the response body.
+Nothing here mutates credentials or account state: the query makes one
+attempt, never retries, and never forces a token refresh. Errors never
+carry the token, the profile ARN, the user identity, or the response body.
 """
 
+import asyncio
 import hashlib
 import math
 import time
@@ -35,17 +37,20 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import HTTPException
 from loguru import logger
 
 from kiro.auth import KiroAuthManager
 from kiro.http_client import KiroHttpClient
+from kiro.utils import get_kiro_headers
 
 
 USAGE_LIMITS_PATH = "/getUsageLimits"
 CREDIT_RESOURCE_TYPE = "CREDIT"
 OVERAGE_ENABLED_STATUS = "ENABLED"
 USER_ID_HASH_LENGTH = 12
+# Upper bound for the token fetch plus the request, so a hanging
+# getUsageLimits call cannot hold a request that is failing over
+USAGE_LIMITS_TIMEOUT_SECONDS: float = 10.0
 
 
 class UsageLimitsError(Exception):
@@ -317,8 +322,12 @@ async def fetch_usage_limits(auth_manager: KiroAuthManager) -> UsageSnapshot:
     """
     Fetch and parse the account's usage limits from Kiro.
 
-    Issues ``GET {models_host}/getUsageLimits`` through KiroHttpClient,
-    the same way the account manager calls ListAvailableModels.
+    Issues one ``GET {models_host}/getUsageLimits`` with the gateway's normal
+    Kiro headers, on the non-streaming client a KiroHttpClient configures
+    (same proxy and TLS settings). It deliberately bypasses
+    ``request_with_retry``: there are no retries, and a 403 never triggers
+    ``force_refresh()``, which would write credentials. The token fetch and
+    the request together are bounded by ``USAGE_LIMITS_TIMEOUT_SECONDS``.
 
     Args:
         auth_manager: Authentication manager of the account to query.
@@ -327,8 +336,8 @@ async def fetch_usage_limits(auth_manager: KiroAuthManager) -> UsageSnapshot:
         The parsed usage snapshot.
 
     Raises:
-        UsageLimitsError: On a non-200 response, a network error after
-            retries, or an unparseable body.
+        UsageLimitsError: On a non-200 response, a network error, a token
+            error, a timeout, or an unparseable body.
     """
     http_client = KiroHttpClient(auth_manager, shared_client=None)
 
@@ -336,18 +345,25 @@ async def fetch_usage_limits(auth_manager: KiroAuthManager) -> UsageSnapshot:
         params = {"origin": "AI_EDITOR", "resourceType": "AGENTIC_REQUEST"}
         if auth_manager.profile_arn:
             params["profileArn"] = auth_manager.profile_arn
+        url = f"{auth_manager.models_host}{USAGE_LIMITS_PATH}"
+
+        async def _send_once() -> httpx.Response:
+            """
+            Get a token without forcing a refresh and send the request once.
+
+            Returns:
+                The raw HTTP response.
+            """
+            token = await auth_manager.get_access_token()
+            headers = get_kiro_headers(auth_manager, token)
+            client = await http_client._get_client(stream=False)
+            return await client.request("GET", url, params=params, headers=headers)
 
         try:
-            response = await http_client.request_with_retry(
-                method="GET",
-                url=f"{auth_manager.models_host}{USAGE_LIMITS_PATH}",
-                json_data=None,
-                params=params,
-                stream=False
-            )
-        except HTTPException as e:
-            logger.warning(f"Usage limits request failed after retries: HTTP {e.status_code}")
-            raise UsageLimitsError(f"Usage limits request failed: HTTP {e.status_code}") from None
+            response = await asyncio.wait_for(_send_once(), USAGE_LIMITS_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as e:
+            logger.warning(f"Usage limits request timed out: {type(e).__name__}")
+            raise UsageLimitsError("Usage limits request timed out") from None
         except httpx.HTTPError as e:
             logger.warning(f"Usage limits request failed: {type(e).__name__}")
             raise UsageLimitsError(f"Usage limits request failed: {type(e).__name__}") from None
