@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from loguru import logger
 
 from kiro.http_client import KiroHttpClient
 from kiro.usage_limits import (
@@ -588,3 +589,195 @@ class TestFetchUsageLimits:
 
         assert "504" in str(exc_info.value)
         close.assert_awaited_once()
+
+
+    @pytest.mark.asyncio
+    async def test_fetch_token_value_error_raises(self) -> None:
+        """
+        What it does: request_with_retry raises ValueError from token acquisition.
+        Purpose: Verify it maps to UsageLimitsError without leaking or chaining the message.
+        """
+        auth = _make_auth()
+        error = ValueError(
+            "Response does not contain accessToken: {'accessToken': None, 'secret': 'SECRET-123'}"
+        )
+        with patch.object(KiroHttpClient, "request_with_retry", new=AsyncMock(side_effect=error)), \
+             patch.object(KiroHttpClient, "close", new=AsyncMock()) as close:
+            with pytest.raises(UsageLimitsError) as exc_info:
+                await fetch_usage_limits(auth)
+
+        exc = exc_info.value
+        assert "SECRET-123" not in str(exc)
+        assert exc.__cause__ is None
+        assert exc.__suppress_context__ is True
+        close.assert_awaited_once()
+
+
+class TestParseUsageLimitsNonFinite:
+    """NaN/inf usage numbers are treated as missing (ruling 8)."""
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf])
+    @pytest.mark.parametrize("name", ["currentUsage", "usageLimit"])
+    def test_non_finite_without_fallback_raises(self, name: str, bad: float) -> None:
+        """
+        What it does: Both precision and integer fields are NaN/inf.
+        Purpose: Verify the field counts as missing and parsing raises.
+        """
+        data = _sample()
+        e = _entry(data)
+        e[f"{name}WithPrecision"] = bad
+        e[name] = bad
+
+        with pytest.raises(UsageLimitsError):
+            parse_usage_limits(data, now=NOW)
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+    @pytest.mark.parametrize(
+        "name,attr,expected",
+        [
+            ("currentUsage", "current_usage", 2003.0),
+            ("usageLimit", "usage_limit", 800.0),
+            ("overageCap", "overage_cap", 1200.0),
+        ],
+    )
+    def test_non_finite_precision_falls_back_to_integer(
+        self, name: str, attr: str, expected: float, bad: float
+    ) -> None:
+        """
+        What it does: Only the precision field is NaN/inf; the integer field is valid.
+        Purpose: Verify the integer value is used.
+        """
+        data = _sample()
+        _entry(data)[f"{name}WithPrecision"] = bad
+
+        snap = parse_usage_limits(data, now=NOW)
+
+        assert getattr(snap, attr) == expected
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf])
+    def test_non_finite_overage_cap_is_zero(self, bad: float) -> None:
+        """
+        What it does: Both overageCap fields are NaN/inf.
+        Purpose: Verify the cap counts as 0, not infinite.
+        """
+        data = _sample()
+        e = _entry(data)
+        e["overageCapWithPrecision"] = bad
+        e["overageCap"] = bad
+
+        snap = parse_usage_limits(data, now=NOW)
+
+        assert snap.overage_cap == 0.0
+        assert snap.total_cap == 800.0
+        assert snap.is_exhausted is True
+
+
+TOKEN = "TOKEN-SECRET-abc123"
+PROFILE_ARN = "arn:aws:codewhisperer:us-east-1:123:profile/SECRET"
+RAW_USER_ID = "d-test.user-0001"
+BODY_MARKER = "captive-portal-body-MARKER"
+
+
+class TestFetchUsageLimitsLogging:
+    """Log output never carries secrets (ruling 5)."""
+
+    @staticmethod
+    def _auth() -> MagicMock:
+        """Build a mock auth manager that also exposes a token."""
+        auth = _make_auth(profile_arn=PROFILE_ARN)
+        auth.get_access_token = AsyncMock(return_value=TOKEN)
+        return auth
+
+    @staticmethod
+    async def _run_and_capture(request_mock: AsyncMock) -> list:
+        """
+        Run fetch_usage_limits with a patched request and capture log records.
+
+        Args:
+            request_mock: Replacement for KiroHttpClient.request_with_retry.
+
+        Returns:
+            List of (level_name, message) tuples emitted while fetching.
+        """
+        records: list = []
+        sink_id = logger.add(
+            lambda m: records.append((m.record["level"].name, m.record["message"])),
+            level="DEBUG",
+        )
+        try:
+            with patch.object(KiroHttpClient, "request_with_retry", new=request_mock), \
+                 patch.object(KiroHttpClient, "close", new=AsyncMock()):
+                try:
+                    await fetch_usage_limits(TestFetchUsageLimitsLogging._auth())
+                except UsageLimitsError:
+                    pass
+        finally:
+            logger.remove(sink_id)
+        return records
+
+    @staticmethod
+    def _assert_no_secrets(records: list) -> None:
+        """Assert that no captured message contains secret material."""
+        text = "\n".join(message for _, message in records)
+        for secret in (TOKEN, PROFILE_ARN, "SECRET", RAW_USER_ID, BODY_MARKER, "TEST PLAN"):
+            assert secret not in text
+
+    @pytest.mark.asyncio
+    async def test_success_logs_one_debug_line_without_secrets(self) -> None:
+        """
+        What it does: Captures logs for a successful fetch.
+        Purpose: Verify one DEBUG line with current/total_cap and no secrets.
+        """
+        response = httpx.Response(200, json=_sample())
+
+        records = await self._run_and_capture(AsyncMock(return_value=response))
+
+        debug_lines = [msg for level, msg in records if level == "DEBUG"]
+        assert len(debug_lines) == 1
+        assert "2003.5/2000.0" in debug_lines[0]
+        assert "exhausted=True" in debug_lines[0]
+        assert not [msg for level, msg in records if level == "WARNING"]
+        self._assert_no_secrets(records)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "request_mock",
+        [
+            pytest.param(
+                lambda: AsyncMock(return_value=httpx.Response(
+                    404, text=f"<html>{BODY_MARKER} {PROFILE_ARN}</html>")),
+                id="non200-html",
+            ),
+            pytest.param(
+                lambda: AsyncMock(return_value=httpx.Response(
+                    200, text=f"<html>{BODY_MARKER}</html>")),
+                id="200-html",
+            ),
+            pytest.param(
+                lambda: AsyncMock(side_effect=HTTPException(
+                    status_code=502, detail=f"{BODY_MARKER} {TOKEN}")),
+                id="http-exception",
+            ),
+            pytest.param(
+                lambda: AsyncMock(side_effect=httpx.ConnectTimeout(
+                    f"{BODY_MARKER} {PROFILE_ARN}")),
+                id="connect-timeout",
+            ),
+            pytest.param(
+                lambda: AsyncMock(side_effect=ValueError(
+                    f"Response does not contain accessToken: {{'t': '{TOKEN}', 'b': '{BODY_MARKER}'}}")),
+                id="value-error",
+            ),
+        ],
+    )
+    async def test_failure_logs_one_warning_without_secrets(self, request_mock: Any) -> None:
+        """
+        What it does: Captures logs for each failure path.
+        Purpose: Verify exactly one WARNING and no secrets in any line.
+        """
+        records = await self._run_and_capture(request_mock())
+
+        warnings = [msg for level, msg in records if level == "WARNING"]
+        assert len(warnings) == 1
+        assert not [msg for level, msg in records if level == "DEBUG"]
+        self._assert_no_secrets(records)

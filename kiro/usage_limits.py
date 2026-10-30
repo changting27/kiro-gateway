@@ -347,6 +347,11 @@ async def fetch_usage_limits(auth_manager: KiroAuthManager) -> UsageSnapshot:
         except httpx.HTTPError as e:
             logger.warning(f"Usage limits request failed: {type(e).__name__}")
             raise UsageLimitsError(f"Usage limits request failed: {type(e).__name__}") from None
+        except ValueError as e:
+            # Token acquisition/refresh raises ValueError; its message can embed
+            # upstream response data, so only the class name is reported.
+            logger.warning(f"Usage limits request failed: {type(e).__name__}")
+            raise UsageLimitsError(f"Usage limits request failed: {type(e).__name__}") from None
 
         if response.status_code != 200:
             logger.warning(f"Usage limits request returned HTTP {response.status_code}")
