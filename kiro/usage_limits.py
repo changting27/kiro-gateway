@@ -70,7 +70,11 @@ def _as_number(value: Any) -> Optional[float]:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        # JSON integers can exceed the float range
+        return None
     if not math.isfinite(result):
         return None
     return result

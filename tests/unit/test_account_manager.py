@@ -822,10 +822,21 @@ class TestAccountManagerLoadState:
         What it does: Loads wrongly typed quota fields next to valid legacy state.
         Purpose: One bad field must not drop stats, failures or model mappings.
         """
+        huge = 10 ** 400  # json parses this as an int too large for float
         state_file = tmp_path / "state.json"
         state_file.write_text(json.dumps({
-            "current_account_index": 0,
+            "current_account_index": 1,
             "accounts": {
+                "acc_huge": {
+                    "quota_state": QUOTA_EXHAUSTED,
+                    "quota_until": huge,
+                    "last_probe_at": huge,
+                    "usage_snapshot": {
+                        "current": huge, "limit": 700, "overage_cap": 0,
+                        "overage_enabled": False, "next_reset_at": huge,
+                        "user_id_hash": None, "fetched_at": huge,
+                    },
+                },
                 "acc0": {
                     "failures": 3,
                     "stats": {"total_requests": 7, "successful_requests": 5, "failed_requests": 2},
@@ -844,11 +855,18 @@ class TestAccountManagerLoadState:
             "model_to_accounts": {"claude-sonnet-4.5": {"accounts": ["acc0", "acc1"]}},
         }))
         manager = AccountManager(credentials_file=str(tmp_path / "c.json"), state_file=str(state_file))
+        manager._accounts["acc_huge"] = Account(id="acc_huge")
         manager._accounts["acc0"] = Account(id="acc0")
         manager._accounts["acc1"] = Account(id="acc1")
 
         await manager.load_state()
 
+        acc_huge = manager._accounts["acc_huge"]
+        assert acc_huge.quota_state == QUOTA_EXHAUSTED
+        assert acc_huge.quota_until == 0.0
+        assert acc_huge.last_probe_at == 0.0
+        assert acc_huge.usage_snapshot is None
+        assert manager._current_account_index == 1
         acc0 = manager._accounts["acc0"]
         acc1 = manager._accounts["acc1"]
         assert acc0.failures == 3
@@ -2202,3 +2220,78 @@ class TestAccountManagerQuotaState:
             await manager.handle_quota_exceeded("acc0")
 
         assert lock_states == [False]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reset_at,expected",
+        [
+            (QUOTA_NOW * 1000, QUOTA_BLOCKED),           # millisecond timestamp
+            (QUOTA_NOW + 46 * 86400, QUOTA_BLOCKED),     # beyond the horizon
+            (QUOTA_NOW + 45 * 86400, QUOTA_EXHAUSTED),   # exactly at the horizon
+            (QUOTA_NOW + 30 * 86400, QUOTA_EXHAUSTED),
+        ],
+    )
+    async def test_reset_beyond_horizon_falls_back_to_blocked(self, tmp_path, reset_at, expected):
+        """
+        What it does: Exhausted snapshot with implausibly distant reset times.
+        Purpose: A bad reset time (e.g. milliseconds) cannot park an account for decades.
+        """
+        manager = _make_quota_manager(tmp_path)
+        snap = _snapshot(700.0, 700.0, reset_at)
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits", AsyncMock(return_value=snap)
+        ):
+            await manager.handle_quota_exceeded("acc0")
+
+        account = manager._accounts["acc0"]
+        assert account.quota_state == expected
+        if expected == QUOTA_BLOCKED:
+            assert account.quota_until == 0.0
+            assert account.last_probe_at == QUOTA_NOW
+        else:
+            assert account.quota_until == reset_at + 300
+
+    @pytest.mark.asyncio
+    async def test_failed_usage_query_keeps_active_park(self, tmp_path):
+        """
+        What it does: Usage query fails for an account already parked as exhausted.
+        Purpose: An unknown result never shortens an active exhausted park.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 5000
+        account.last_probe_at = 123.0
+        account.probe_in_flight = True
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits",
+            AsyncMock(side_effect=UsageLimitsError("HTTP 500")),
+        ):
+            await manager.handle_quota_exceeded("acc0")
+
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW + 5000
+        assert account.last_probe_at == 123.0
+        assert account.probe_in_flight is False
+
+    @pytest.mark.asyncio
+    async def test_failed_usage_query_after_park_expired_blocks(self, tmp_path):
+        """
+        What it does: Usage query fails for an exhausted account whose park has ended.
+        Purpose: Only an active park is kept; an expired one falls back to blocked.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits",
+            AsyncMock(side_effect=UsageLimitsError("HTTP 500")),
+        ):
+            await manager.handle_quota_exceeded("acc0")
+
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.last_probe_at == QUOTA_NOW

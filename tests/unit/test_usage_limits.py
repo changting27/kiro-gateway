@@ -672,6 +672,50 @@ class TestParseUsageLimitsNonFinite:
         assert snap.is_exhausted is True
 
 
+class TestParseUsageLimitsOversizedNumbers:
+    """Integers too large for float are unusable, never an OverflowError."""
+
+    HUGE = 10 ** 400
+
+    @pytest.mark.parametrize("name", ["currentUsage", "usageLimit"])
+    def test_oversized_without_precision_raises_usage_error(self, name: str) -> None:
+        """
+        What it does: Required field is a 400-digit integer, precision field absent.
+        Purpose: Verify parsing raises UsageLimitsError, not OverflowError.
+        """
+        data = _sample()
+        e = _entry(data)
+        del e[f"{name}WithPrecision"]
+        e[name] = self.HUGE
+
+        with pytest.raises(UsageLimitsError):
+            parse_usage_limits(data, now=NOW)
+
+    def test_oversized_reset_time_is_unknown(self) -> None:
+        """
+        What it does: nextDateReset is a 400-digit integer in body and entry.
+        Purpose: Verify the reset time counts as unknown.
+        """
+        data = _sample()
+        data["nextDateReset"] = self.HUGE
+        _entry(data)["nextDateReset"] = self.HUGE
+
+        assert parse_usage_limits(data, now=NOW).next_reset_at is None
+
+    @pytest.mark.parametrize(
+        "key", ["current", "limit", "overage_cap", "next_reset_at", "fetched_at"]
+    )
+    def test_from_dict_oversized_field_returns_none(self, key: str) -> None:
+        """
+        What it does: One serialized number is a 400-digit integer.
+        Purpose: Verify from_dict returns None instead of raising.
+        """
+        d = parse_usage_limits(_sample(), now=NOW).to_dict()
+        d[key] = self.HUGE
+
+        assert UsageSnapshot.from_dict(d) is None
+
+
 TOKEN = "TOKEN-SECRET-abc123"
 PROFILE_ARN = "arn:aws:codewhisperer:us-east-1:123:profile/SECRET"
 RAW_USER_ID = "d-test.user-0001"

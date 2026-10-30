@@ -76,6 +76,9 @@ QUOTA_EXHAUSTED = "exhausted"  # Monthly cap reached, parked until quota_until
 QUOTA_BLOCKED = "blocked"  # Quota error, cap not confirmed; probed once per interval
 _QUOTA_STATES = (QUOTA_HEALTHY, QUOTA_EXHAUSTED, QUOTA_BLOCKED)
 
+# A reset time further ahead than this is treated as unknown (e.g. milliseconds)
+_MAX_RESET_HORIZON_SECONDS = 45 * 86400
+
 
 def _load_quota_state(value: object) -> str:
     """
@@ -104,9 +107,14 @@ def _load_timestamp(value: object) -> float:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0.0
-    if not math.isfinite(value) or value < 0:
+    try:
+        number = float(value)
+    except OverflowError:
+        # JSON integers can exceed the float range
         return 0.0
-    return float(value)
+    if not math.isfinite(number) or number < 0:
+        return 0.0
+    return number
 
 
 def _format_utc(timestamp: float) -> Optional[str]:
@@ -869,6 +877,10 @@ class AccountManager:
         """
         Check whether a blocked account may be probed in the normal selection pass.
         
+        This interval only applies while another account is selectable. When no
+        account is selectable, the fallback in get_next_account() probes the
+        longest-unprobed blocked account on every request, ignoring the interval.
+        
         Args:
             account: Blocked account
             now: Current timestamp
@@ -1066,8 +1078,10 @@ class AccountManager:
         """
         Set quota state from a usage snapshot (call with the lock held).
         
-        Exhausted with a future reset time parks the account until reset + grace.
-        Anything else (below cap, query failed, reset unknown or past) blocks it.
+        Exhausted with a reset time in (now, now + _MAX_RESET_HORIZON_SECONDS]
+        parks the account until reset + grace. A failed query (snapshot None)
+        keeps an active exhausted park. Anything else (below cap, query failed,
+        reset unknown, past or implausibly far) blocks it.
         
         Args:
             account: Account that returned a quota error
@@ -1075,9 +1089,19 @@ class AccountManager:
             now: Current timestamp
         """
         reset_at = snapshot.next_reset_at if snapshot is not None else None
-        if snapshot is not None and snapshot.is_exhausted and reset_at is not None and reset_at > now:
+        reset_plausible = (
+            reset_at is not None and now < reset_at <= now + _MAX_RESET_HORIZON_SECONDS
+        )
+        if snapshot is not None and snapshot.is_exhausted and reset_plausible:
             account.quota_state = QUOTA_EXHAUSTED
             account.quota_until = reset_at + ACCOUNT_QUOTA_RESET_GRACE
+        elif (
+            snapshot is None
+            and account.quota_state == QUOTA_EXHAUSTED
+            and account.quota_until > now
+        ):
+            # Unknown result: keep the active park instead of shortening it
+            pass
         else:
             account.quota_state = QUOTA_BLOCKED
             account.last_probe_at = now
