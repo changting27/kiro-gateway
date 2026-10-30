@@ -49,7 +49,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import httpx
 from loguru import logger
 
-from kiro.auth import SQLITE_REGISTRATION_KEYS, KiroAuthManager
+from kiro.auth import SQLITE_TOKEN_KEYS, KiroAuthManager
 from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver, normalize_model_name
 from kiro.config import (
@@ -110,7 +110,7 @@ def _hash_identity(identity: str) -> str:
     Hash a login identity into the short key used for de-duplication and logs.
     
     Args:
-        identity: Raw identity string (client ID or refresh token)
+        identity: Raw identity string (the login's refresh token)
     
     Returns:
         First 12 hex characters of the identity's sha256
@@ -118,18 +118,19 @@ def _hash_identity(identity: str) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
 
 
-def _read_sqlite_client_id(path: Path) -> Optional[str]:
+def _read_sqlite_refresh_token(path: Path) -> Optional[str]:
     """
-    Read the device-registration client ID from a kiro-cli database, read-only.
+    Read the login's refresh token from a kiro-cli database, read-only.
     
-    Uses the first present key among SQLITE_REGISTRATION_KEYS. The database
-    is opened with mode=ro, so a missing file is never created and nothing is written.
+    Rows are checked in SQLITE_TOKEN_KEYS priority order; the first row whose
+    JSON value has a non-empty string refresh_token wins. The database is
+    opened with mode=ro, so a missing file is never created and nothing is written.
     
     Args:
         path: Path to the kiro-cli sqlite database
     
     Returns:
-        The client ID, or None if it cannot be read
+        The refresh token, or None if it cannot be read
     """
     try:
         uri = f"{path.resolve().as_uri()}?mode=ro"
@@ -137,37 +138,40 @@ def _read_sqlite_client_id(path: Path) -> Optional[str]:
     except (sqlite3.Error, OSError):
         return None
     try:
-        row = None
-        for key in SQLITE_REGISTRATION_KEYS:
+        rows = []
+        for key in SQLITE_TOKEN_KEYS:
             row = conn.execute("SELECT value FROM auth_kv WHERE key = ?", (key,)).fetchone()
             if row:
-                break
+                rows.append(row[0])
     except sqlite3.Error:
         return None
     finally:
         conn.close()
     
-    if not row or not isinstance(row[0], (str, bytes)):
-        return None
-    try:
-        registration = json.loads(row[0])
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
-    if not isinstance(registration, dict):
-        return None
-    client_id = registration.get("client_id")
-    return client_id if isinstance(client_id, str) and client_id else None
+    for value in rows:
+        if not isinstance(value, (str, bytes)):
+            continue
+        try:
+            token_data = json.loads(value)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(token_data, dict):
+            continue
+        refresh_token = token_data.get("refresh_token")
+        if isinstance(refresh_token, str) and refresh_token:
+            return refresh_token
+    return None
 
 
-def _read_json_identity(path: Path) -> Optional[str]:
+def _read_json_refresh_token(path: Path) -> Optional[str]:
     """
-    Read the login identity from a JSON credentials file.
+    Read the login's refresh token from a JSON credentials file.
     
     Args:
         path: Path to the JSON credentials file
     
     Returns:
-        clientId if present, else refreshToken, else None
+        The top-level refreshToken, or None if it cannot be read
     """
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -176,28 +180,28 @@ def _read_json_identity(path: Path) -> Optional[str]:
         return None
     if not isinstance(data, dict):
         return None
-    for field_name in ("clientId", "refreshToken"):
-        value = data.get(field_name)
-        if isinstance(value, str) and value:
-            return value
-    return None
+    refresh_token = data.get("refreshToken")
+    return refresh_token if isinstance(refresh_token, str) and refresh_token else None
 
 
 def _identity_key_for_path(path: Path, cred_type: str) -> Optional[str]:
     """
     Get the identity key of a credentials file, to spot two entries for one login.
     
+    The key comes from the per-login refresh token. Device-registration client
+    IDs are not used: one registration can be reused by different logins.
+    
     Args:
         path: Path to the credentials file
         cred_type: "sqlite" or "json"
     
     Returns:
-        12-char sha256 prefix of the identity, or None when nothing can be read
+        12-char sha256 prefix of the refresh token, or None when it cannot be read
     """
     if cred_type == "sqlite":
-        identity = _read_sqlite_client_id(Path(path))
+        identity = _read_sqlite_refresh_token(Path(path))
     elif cred_type == "json":
-        identity = _read_json_identity(Path(path))
+        identity = _read_json_refresh_token(Path(path))
     else:
         identity = None
     return _hash_identity(identity) if identity else None

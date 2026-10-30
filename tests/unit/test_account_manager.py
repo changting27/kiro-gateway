@@ -2592,30 +2592,40 @@ def _capture_logs():
 
 def _make_kiro_db(
     path: Path,
+    refresh_token=None,
+    token_key: str = "kirocli:social:token",
     client_id=None,
-    key: str = "kirocli:odic:device-registration",
-    raw_value=None,
+    extra_rows=None,
 ) -> Path:
     """
     Create a kiro-cli style sqlite database with an auth_kv table.
 
     Args:
         path: Database file path.
-        client_id: client_id stored in the device registration, or None for no row.
-        key: auth_kv key that holds the registration.
-        raw_value: Raw registration value, overriding client_id when given.
+        refresh_token: refresh_token stored in the token row, or None for no token row.
+        token_key: auth_kv key that holds the token row.
+        client_id: client_id stored in a device-registration row, or None for no such row.
+        extra_rows: Additional (key, raw value) rows to insert first.
 
     Returns:
         The database path.
     """
+    rows = list(extra_rows or [])
+    if refresh_token is not None:
+        rows.append(
+            (token_key, json.dumps({"access_token": "access", "refresh_token": refresh_token}))
+        )
+    if client_id is not None:
+        rows.append(
+            (
+                "kirocli:odic:device-registration",
+                json.dumps({"client_id": client_id, "client_secret": "secret"}),
+            )
+        )
     conn = sqlite3.connect(str(path))
     try:
         conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
-        if raw_value is not None:
-            conn.execute("INSERT INTO auth_kv (key, value) VALUES (?, ?)", (key, raw_value))
-        elif client_id is not None:
-            value = json.dumps({"client_id": client_id, "client_secret": "secret"})
-            conn.execute("INSERT INTO auth_kv (key, value) VALUES (?, ?)", (key, value))
+        conn.executemany("INSERT INTO auth_kv (key, value) VALUES (?, ?)", rows)
         conn.commit()
     finally:
         conn.close()
@@ -2645,23 +2655,28 @@ async def _load(tmp_path: Path, entries: list) -> AccountManager:
     return manager
 
 
+def _duplicate_warnings(logs: list) -> list:
+    """Return the duplicate-credentials warnings from captured logs."""
+    return [m for level, m in logs if level == "WARNING" and m.startswith("Skipping duplicate credentials")]
+
+
 class TestAccountManagerIdentityDedup:
     """
-    Tests for skipping credentials entries that point at the same Kiro login.
+    Tests for skipping credentials entries that carry the same refresh token.
     """
 
     @pytest.mark.asyncio
     async def test_duplicate_sqlite_identity_skipped(self, tmp_path):
         """
-        What it does: Loads two sqlite DBs with the same client_id, then two with different ids.
-        Purpose: A copied DB loads as one account with one warning; distinct DBs load as two.
+        What it does: Loads two sqlite DBs with the same refresh token, then two with different tokens.
+        Purpose: A copied DB loads as one account with one warning; distinct logins load as two.
         """
         folder = tmp_path / "kiro #accounts %dir"
         folder.mkdir()
-        first = _make_kiro_db(folder / "acc1.sqlite3", client_id="client-shared")
-        second = _make_kiro_db(folder / "acc2.sqlite3", client_id="client-shared")
-        other = _make_kiro_db(folder / "acc3.sqlite3", client_id="client-other")
-        key = _expected_key("client-shared")
+        first = _make_kiro_db(folder / "acc1.sqlite3", refresh_token="rt-shared")
+        second = _make_kiro_db(folder / "acc2.sqlite3", refresh_token="rt-shared")
+        other = _make_kiro_db(folder / "acc3.sqlite3", refresh_token="rt-other")
+        key = _expected_key("rt-shared")
 
         with _capture_logs() as logs:
             manager = await _load(
@@ -2670,48 +2685,67 @@ class TestAccountManagerIdentityDedup:
             )
 
         assert list(manager._accounts) == [str(first.resolve())]
-        warnings = [m for level, m in logs if level == "WARNING"]
-        assert warnings == [
+        assert _duplicate_warnings(logs) == [
             f"Skipping duplicate credentials {second.resolve()} "
             f"(same identity as {first.resolve()}, id={key})"
         ]
-        assert not any("client-shared" in m for _, m in logs)
+        assert not any("rt-shared" in m for _, m in logs)
         assert list(manager._init_locks) == [str(first.resolve())]
 
-        distinct = await _load(
-            tmp_path,
-            [{"type": "sqlite", "path": str(first)}, {"type": "sqlite", "path": str(other)}],
-        )
+        with _capture_logs() as logs:
+            distinct = await _load(
+                tmp_path,
+                [{"type": "sqlite", "path": str(first)}, {"type": "sqlite", "path": str(other)}],
+            )
         assert len(distinct._accounts) == 2
+        assert _duplicate_warnings(logs) == []
 
     @pytest.mark.asyncio
     async def test_duplicate_sqlite_identity_in_folder_skipped(self, tmp_path):
         """
-        What it does: Scans a folder holding two DBs with the same client_id.
+        What it does: Scans a folder holding two DBs with the same refresh token.
         Purpose: Folder scanning applies the same de-duplication as single entries.
         """
         folder = tmp_path / "accounts"
         folder.mkdir()
-        _make_kiro_db(folder / "a.sqlite3", client_id="client-shared")
-        _make_kiro_db(folder / "b.sqlite3", client_id="client-shared")
+        _make_kiro_db(folder / "a.sqlite3", refresh_token="rt-shared")
+        _make_kiro_db(folder / "b.sqlite3", refresh_token="rt-shared")
 
         with _capture_logs() as logs:
             manager = await _load(tmp_path, [{"type": "sqlite", "path": str(folder)}])
 
         assert len(manager._accounts) == 1
-        assert sum(1 for _, m in logs if m.startswith("Skipping duplicate credentials")) == 1
+        assert len(_duplicate_warnings(logs)) == 1
 
     @pytest.mark.asyncio
-    async def test_duplicate_identity_across_registration_keys(self, tmp_path):
+    async def test_same_client_id_different_refresh_tokens_both_load(self, tmp_path):
         """
-        What it does: One DB stores client_id under the kirocli key, the other under codewhisperer.
-        Purpose: Both registration keys are read, so the same login is still detected.
+        What it does: Two DBs share a device-registration client_id but hold different refresh tokens.
+        Purpose: A reused client registration with two different logins is two real accounts, never dropped.
         """
-        first = _make_kiro_db(tmp_path / "a.sqlite3", client_id="client-shared")
+        first = _make_kiro_db(tmp_path / "acc1.sqlite3", refresh_token="rt-user-a", client_id="client-shared")
+        second = _make_kiro_db(tmp_path / "acc2.sqlite3", refresh_token="rt-user-b", client_id="client-shared")
+
+        with _capture_logs() as logs:
+            manager = await _load(
+                tmp_path,
+                [{"type": "sqlite", "path": str(first)}, {"type": "sqlite", "path": str(second)}],
+            )
+
+        assert list(manager._accounts) == [str(first.resolve()), str(second.resolve())]
+        assert _duplicate_warnings(logs) == []
+
+    @pytest.mark.asyncio
+    async def test_duplicate_identity_across_token_keys(self, tmp_path):
+        """
+        What it does: One DB stores the token under the social key, the other under the legacy OIDC key.
+        Purpose: Every token key is read, so the same login is still detected.
+        """
+        first = _make_kiro_db(tmp_path / "a.sqlite3", refresh_token="rt-shared")
         second = _make_kiro_db(
             tmp_path / "b.sqlite3",
-            client_id="client-shared",
-            key="codewhisperer:odic:device-registration",
+            refresh_token="rt-shared",
+            token_key="codewhisperer:odic:token",
         )
 
         manager = await _load(
@@ -2725,53 +2759,70 @@ class TestAccountManagerIdentityDedup:
     async def test_duplicate_json_identity_skipped(self, tmp_path):
         """
         What it does: Loads JSON files sharing a clientId, and JSON files sharing a refreshToken.
-        Purpose: clientId wins over refreshToken; refreshToken is the fallback identity.
+        Purpose: Only refreshToken identifies a login; a shared clientId never drops an account.
         """
         same_client_a = tmp_path / "a.json"
         same_client_b = tmp_path / "b.json"
         same_client_a.write_text(json.dumps({"clientId": "cid", "refreshToken": "rt-a"}))
         same_client_b.write_text(json.dumps({"clientId": "cid", "refreshToken": "rt-b"}))
-        same_token_a = tmp_path / "c.json"
-        same_token_b = tmp_path / "d.json"
-        same_token_a.write_text(json.dumps({"refreshToken": "rt-shared"}))
-        same_token_b.write_text(json.dumps({"refreshToken": "rt-shared"}))
+        same_token = tmp_path / "c.json"
+        same_token.write_text(json.dumps({"clientId": "cid-other", "refreshToken": "rt-a"}))
 
         manager = await _load(
             tmp_path,
             [
                 {"type": "json", "path": str(same_client_a)},
                 {"type": "json", "path": str(same_client_b)},
-                {"type": "json", "path": str(same_token_a)},
-                {"type": "json", "path": str(same_token_b)},
+                {"type": "json", "path": str(same_token)},
             ],
         )
 
         assert list(manager._accounts) == [
             str(same_client_a.resolve()),
-            str(same_token_a.resolve()),
+            str(same_client_b.resolve()),
         ]
 
     @pytest.mark.asyncio
-    async def test_refresh_token_entry_matches_json_file(self, tmp_path):
+    @pytest.mark.parametrize("json_first", [False, True], ids=["entry-first", "json-first"])
+    async def test_refresh_token_entry_matches_json_file(self, tmp_path, json_first):
         """
-        What it does: A refresh_token entry and a JSON file carry the same refresh token.
-        Purpose: The later JSON entry is skipped; the refresh_token entry is kept.
+        What it does: A refresh_token entry and a JSON file (with a clientId) carry the same token.
+        Purpose: They load as one account in either order; the token is never logged.
         """
         creds = tmp_path / "creds.json"
-        creds.write_text(json.dumps({"refreshToken": "rt-shared"}))
+        creds.write_text(json.dumps({"clientId": "cid", "refreshToken": "rt-shared"}))
+        token_entry = {"type": "refresh_token", "refresh_token": "rt-shared"}
+        json_entry = {"type": "json", "path": str(creds)}
+        entries = [json_entry, token_entry] if json_first else [token_entry, json_entry]
 
         with _capture_logs() as logs:
-            manager = await _load(
-                tmp_path,
-                [
-                    {"type": "refresh_token", "refresh_token": "rt-shared"},
-                    {"type": "json", "path": str(creds)},
-                ],
-            )
+            manager = await _load(tmp_path, entries)
 
         assert len(manager._accounts) == 1
-        assert next(iter(manager._accounts)).startswith("refresh_token_")
+        kept = next(iter(manager._accounts))
+        if json_first:
+            assert kept == str(creds.resolve())
+        else:
+            assert kept.startswith("refresh_token_")
+        assert len(_duplicate_warnings(logs)) == 1
         assert not any("rt-shared" in m for _, m in logs)
+
+    @pytest.mark.asyncio
+    async def test_sqlite_and_json_with_same_token_dedup(self, tmp_path):
+        """
+        What it does: A sqlite DB and a JSON file hold the same refresh token.
+        Purpose: The key does not depend on the credential type.
+        """
+        db = _make_kiro_db(tmp_path / "a.sqlite3", refresh_token="rt-shared")
+        creds = tmp_path / "b.json"
+        creds.write_text(json.dumps({"refreshToken": "rt-shared"}))
+
+        manager = await _load(
+            tmp_path,
+            [{"type": "sqlite", "path": str(db)}, {"type": "json", "path": str(creds)}],
+        )
+
+        assert list(manager._accounts) == [str(db.resolve())]
 
     @pytest.mark.asyncio
     async def test_same_entry_listed_twice_is_not_reported(self, tmp_path):
@@ -2779,7 +2830,7 @@ class TestAccountManagerIdentityDedup:
         What it does: The same file is listed twice.
         Purpose: It maps to one account ID as before, with no duplicate warning.
         """
-        db = _make_kiro_db(tmp_path / "a.sqlite3", client_id="client-1")
+        db = _make_kiro_db(tmp_path / "a.sqlite3", refresh_token="rt-1")
 
         with _capture_logs() as logs:
             manager = await _load(
@@ -2788,47 +2839,83 @@ class TestAccountManagerIdentityDedup:
             )
 
         assert len(manager._accounts) == 1
-        assert not any(m.startswith("Skipping duplicate credentials") for _, m in logs)
+        assert _duplicate_warnings(logs) == []
 
     @pytest.mark.asyncio
     async def test_unreadable_identity_keeps_entry(self, tmp_path):
         """
-        What it does: Loads entries whose identity cannot be read.
+        What it does: Loads entries whose refresh token cannot be read.
         Purpose: Such entries are always kept, never dropped as duplicates.
         """
-        no_row_a = _make_kiro_db(tmp_path / "a.sqlite3")
-        no_row_b = _make_kiro_db(tmp_path / "b.sqlite3")
-        bad_json = _make_kiro_db(tmp_path / "c.sqlite3", raw_value="{not json")
-        not_dict = _make_kiro_db(tmp_path / "d.sqlite3", raw_value="[1, 2]")
-        no_table = tmp_path / "e.sqlite3"
+        token_key = "kirocli:social:token"
+        sqlite_paths = [
+            _make_kiro_db(tmp_path / "empty.sqlite3"),
+            _make_kiro_db(tmp_path / "reg-a.sqlite3", client_id="client-shared"),
+            _make_kiro_db(tmp_path / "reg-b.sqlite3", client_id="client-shared"),
+            _make_kiro_db(tmp_path / "bad-json.sqlite3", extra_rows=[(token_key, "{not json")]),
+            _make_kiro_db(tmp_path / "not-dict.sqlite3", extra_rows=[(token_key, "[1, 2]")]),
+            _make_kiro_db(
+                tmp_path / "empty-token.sqlite3",
+                extra_rows=[(token_key, json.dumps({"refresh_token": ""}))],
+            ),
+            _make_kiro_db(
+                tmp_path / "int-token.sqlite3",
+                extra_rows=[(token_key, json.dumps({"refresh_token": 123}))],
+            ),
+        ]
+        no_table = tmp_path / "no-table.sqlite3"
         sqlite3.connect(str(no_table)).close()
-        not_sqlite = tmp_path / "f.sqlite3"
+        not_sqlite = tmp_path / "not-sqlite.sqlite3"
         not_sqlite.write_text("this is not a database")
-        garbage_a = tmp_path / "g.json"
-        garbage_b = tmp_path / "h.json"
-        garbage_a.write_text("not json {{{")
-        garbage_b.write_text("[]")
-        entries = [{"type": "sqlite", "path": str(p)} for p in (no_row_a, no_row_b, bad_json, not_dict, no_table, not_sqlite)]
-        entries += [{"type": "json", "path": str(p)} for p in (garbage_a, garbage_b)]
+        sqlite_paths += [no_table, not_sqlite]
+        json_contents = {
+            "garbage.json": "not json {{{",
+            "list.json": "[]",
+            "client-a.json": json.dumps({"clientId": "cid"}),
+            "client-b.json": json.dumps({"clientId": "cid"}),
+            "empty-token.json": json.dumps({"refreshToken": ""}),
+        }
+        json_paths = []
+        for name, content in json_contents.items():
+            (tmp_path / name).write_text(content)
+            json_paths.append(tmp_path / name)
+        entries = [{"type": "sqlite", "path": str(p)} for p in sqlite_paths]
+        entries += [{"type": "json", "path": str(p)} for p in json_paths]
 
         with _capture_logs() as logs:
             manager = await _load(tmp_path, entries)
 
-        assert len(manager._accounts) == 8
-        assert not any(m.startswith("Skipping duplicate credentials") for _, m in logs)
+        assert len(manager._accounts) == len(sqlite_paths) + len(json_paths)
+        assert _duplicate_warnings(logs) == []
 
     def test_identity_key_values(self, tmp_path):
         """
         What it does: Reads identity keys directly.
-        Purpose: Keys are the 12-char sha256 prefix; unreadable input returns None.
+        Purpose: Keys are the 12-char sha256 prefix of the refresh token; client IDs are ignored.
         """
-        db = _make_kiro_db(tmp_path / "a.sqlite3", client_id="client-1")
+        db = _make_kiro_db(tmp_path / "a.sqlite3", refresh_token="rt-1", client_id="client-1")
+        priority = _make_kiro_db(
+            tmp_path / "b.sqlite3",
+            refresh_token="rt-legacy",
+            token_key="codewhisperer:odic:token",
+            extra_rows=[("kirocli:social:token", json.dumps({"refresh_token": "rt-social"}))],
+        )
+        fallthrough = _make_kiro_db(
+            tmp_path / "c.sqlite3",
+            refresh_token="rt-oidc",
+            token_key="kirocli:odic:token",
+            extra_rows=[("kirocli:social:token", json.dumps({"access_token": "only-access"}))],
+        )
+        registration_only = _make_kiro_db(tmp_path / "d.sqlite3", client_id="client-1")
         creds = tmp_path / "a.json"
-        creds.write_text(json.dumps({"clientId": "cid-1", "refreshToken": "rt"}))
+        creds.write_text(json.dumps({"clientId": "cid-1", "refreshToken": "rt-json"}))
         missing = tmp_path / "missing.sqlite3"
 
-        assert account_manager_module._identity_key_for_path(db, "sqlite") == _expected_key("client-1")
-        assert account_manager_module._identity_key_for_path(creds, "json") == _expected_key("cid-1")
+        assert account_manager_module._identity_key_for_path(db, "sqlite") == _expected_key("rt-1")
+        assert account_manager_module._identity_key_for_path(priority, "sqlite") == _expected_key("rt-social")
+        assert account_manager_module._identity_key_for_path(fallthrough, "sqlite") == _expected_key("rt-oidc")
+        assert account_manager_module._identity_key_for_path(registration_only, "sqlite") is None
+        assert account_manager_module._identity_key_for_path(creds, "json") == _expected_key("rt-json")
         assert account_manager_module._identity_key_for_path(missing, "sqlite") is None
         assert account_manager_module._identity_key_for_path(tmp_path / "missing.json", "json") is None
         assert account_manager_module._identity_key_for_path(db, "unknown") is None
@@ -2841,13 +2928,13 @@ class TestAccountManagerIdentityDedup:
         """
         folder = tmp_path / "dir with #hash ?query %25"
         folder.mkdir()
-        db = _make_kiro_db(folder / "data.sqlite3", client_id="client-1")
+        db = _make_kiro_db(folder / "data.sqlite3", refresh_token="rt-1")
         before = hashlib.sha256(db.read_bytes()).hexdigest()
         mtime_before = db.stat().st_mtime_ns
 
         key = account_manager_module._identity_key_for_path(db, "sqlite")
 
-        assert key == _expected_key("client-1")
+        assert key == _expected_key("rt-1")
         assert hashlib.sha256(db.read_bytes()).hexdigest() == before
         assert db.stat().st_mtime_ns == mtime_before
 
