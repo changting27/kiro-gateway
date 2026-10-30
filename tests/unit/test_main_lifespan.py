@@ -385,7 +385,10 @@ class TestLifespanAccountManagerInit:
             
             async def save_state_periodically(self):
                 await asyncio.sleep(1000)
-        
+
+            async def poll_usage_periodically(self):
+                return
+
         with patch("main.AccountManager", MockAccountManager):
             with patch("main.httpx.AsyncClient") as mock_client_class:
                 mock_client = AsyncMock()
@@ -961,3 +964,105 @@ class TestLifespanGenerationPathLog:
         logs = self._startup_logs(clean_app, None)
 
         assert not any("Generation request path overridden" in m for m in logs)
+
+
+# =============================================================================
+# Test Class: Background usage poller
+# =============================================================================
+
+def _poller_manager():
+    """
+    Build a mocked AccountManager for poller lifespan tests.
+
+    Returns:
+        AsyncMock manager with one initialized account.
+    """
+    mock_manager = AsyncMock()
+    mock_manager._accounts = {"test": MagicMock()}
+    mock_manager._current_account_index = 0
+    mock_manager._initialize_account = AsyncMock(return_value=True)
+    mock_manager._save_state = AsyncMock()
+    mock_manager.save_state_periodically = AsyncMock()
+    return mock_manager
+
+
+def _patch_lifespan_paths(monkeypatch, tmp_path, account_system: bool) -> None:
+    """
+    Patch main config constants so lifespan runs against tmp_path.
+
+    Args:
+        monkeypatch: pytest monkeypatch fixture.
+        tmp_path: pytest temporary directory.
+        account_system: Value for main.ACCOUNT_SYSTEM.
+    """
+    monkeypatch.setattr("main.ACCOUNT_SYSTEM", account_system)
+    monkeypatch.setattr("main.REFRESH_TOKEN", "test_token")
+    monkeypatch.setattr("main.KIRO_CREDS_FILE", None)
+    monkeypatch.setattr("main.KIRO_CLI_DB_FILE", None)
+    monkeypatch.setattr("main.ACCOUNTS_CONFIG_FILE", str(tmp_path / "credentials.json"))
+    monkeypatch.setattr("main.ACCOUNTS_STATE_FILE", str(tmp_path / "state.json"))
+
+
+class TestLifespanUsagePoller:
+    """
+    Tests for starting and stopping the background usage poller.
+    """
+
+    @pytest.mark.asyncio
+    async def test_poller_started_and_cancelled_in_account_system_mode(self, tmp_path, monkeypatch):
+        """
+        What it does: Runs lifespan with ACCOUNT_SYSTEM=true.
+        Purpose: The poller task starts, and shutdown cancels it cleanly before the final save.
+        """
+        _patch_lifespan_paths(monkeypatch, tmp_path, account_system=True)
+        events = []
+        mock_manager = _poller_manager()
+
+        async def poller():
+            events.append("started")
+            try:
+                await asyncio.sleep(1000)
+            except asyncio.CancelledError:
+                events.append("cancelled")
+                raise
+
+        async def save_state():
+            events.append("save")
+
+        mock_manager.poll_usage_periodically = poller
+        mock_manager._save_state = save_state
+
+        with patch("main.AccountManager", return_value=mock_manager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    await asyncio.sleep(0)
+                    assert "started" in events
+
+        assert events.count("cancelled") == 1
+        assert events.index("cancelled") < len(events) - 1
+        assert events[-1] == "save"
+
+    @pytest.mark.asyncio
+    async def test_poller_not_started_in_legacy_mode(self, tmp_path, monkeypatch):
+        """
+        What it does: Runs lifespan with ACCOUNT_SYSTEM=false.
+        Purpose: Legacy single-account mode never starts the usage poller.
+        """
+        _patch_lifespan_paths(monkeypatch, tmp_path, account_system=False)
+        monkeypatch.setattr("main.PROFILE_ARN", None)
+        monkeypatch.setattr("main.REGION", "us-east-1")
+        mock_manager = _poller_manager()
+        mock_manager.poll_usage_periodically = MagicMock()
+
+        with patch("main.AccountManager", return_value=mock_manager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    await asyncio.sleep(0)
+
+        mock_manager.poll_usage_periodically.assert_not_called()

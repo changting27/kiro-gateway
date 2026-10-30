@@ -34,20 +34,22 @@ Key features:
 
 import asyncio
 import hashlib
+import itertools
 import json
 import math
 import os
 import random
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
 from loguru import logger
 
-from kiro.auth import KiroAuthManager
+from kiro.auth import SQLITE_REGISTRATION_KEYS, KiroAuthManager
 from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver, normalize_model_name
 from kiro.config import (
@@ -60,6 +62,7 @@ from kiro.config import (
     ACCOUNT_CACHE_TTL,
     ACCOUNT_QUOTA_PROBE_INTERVAL,
     ACCOUNT_QUOTA_RESET_GRACE,
+    ACCOUNT_USAGE_POLL_INTERVAL,
     STATE_SAVE_INTERVAL_SECONDS,
     FALLBACK_MODELS,
     DEFAULT_MAX_INPUT_TOKENS,
@@ -79,6 +82,125 @@ _QUOTA_STATES = (QUOTA_HEALTHY, QUOTA_EXHAUSTED, QUOTA_BLOCKED)
 
 # A reset time further ahead than this is treated as unknown (e.g. milliseconds)
 _MAX_RESET_HORIZON_SECONDS = 45 * 86400
+
+# Pause between per-account usage queries in one poller pass
+_USAGE_POLL_ACCOUNT_PAUSE_SECONDS = 1
+
+
+def _is_parkable(snapshot: Optional[UsageSnapshot], now: float) -> bool:
+    """
+    Check whether a usage snapshot justifies parking an account until its reset.
+    
+    Args:
+        snapshot: Usage snapshot, or None if the query failed
+        now: Current timestamp
+    
+    Returns:
+        True if the snapshot is exhausted and its reset time is in
+        (now, now + _MAX_RESET_HORIZON_SECONDS]
+    """
+    if snapshot is None or not snapshot.is_exhausted:
+        return False
+    reset_at = snapshot.next_reset_at
+    return reset_at is not None and now < reset_at <= now + _MAX_RESET_HORIZON_SECONDS
+
+
+def _hash_identity(identity: str) -> str:
+    """
+    Hash a login identity into the short key used for de-duplication and logs.
+    
+    Args:
+        identity: Raw identity string (client ID or refresh token)
+    
+    Returns:
+        First 12 hex characters of the identity's sha256
+    """
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
+
+
+def _read_sqlite_client_id(path: Path) -> Optional[str]:
+    """
+    Read the device-registration client ID from a kiro-cli database, read-only.
+    
+    Uses the first present key among SQLITE_REGISTRATION_KEYS. The database
+    is opened with mode=ro, so a missing file is never created and nothing is written.
+    
+    Args:
+        path: Path to the kiro-cli sqlite database
+    
+    Returns:
+        The client ID, or None if it cannot be read
+    """
+    try:
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        row = None
+        for key in SQLITE_REGISTRATION_KEYS:
+            row = conn.execute("SELECT value FROM auth_kv WHERE key = ?", (key,)).fetchone()
+            if row:
+                break
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    
+    if not row or not isinstance(row[0], (str, bytes)):
+        return None
+    try:
+        registration = json.loads(row[0])
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(registration, dict):
+        return None
+    client_id = registration.get("client_id")
+    return client_id if isinstance(client_id, str) and client_id else None
+
+
+def _read_json_identity(path: Path) -> Optional[str]:
+    """
+    Read the login identity from a JSON credentials file.
+    
+    Args:
+        path: Path to the JSON credentials file
+    
+    Returns:
+        clientId if present, else refreshToken, else None
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for field_name in ("clientId", "refreshToken"):
+        value = data.get(field_name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _identity_key_for_path(path: Path, cred_type: str) -> Optional[str]:
+    """
+    Get the identity key of a credentials file, to spot two entries for one login.
+    
+    Args:
+        path: Path to the credentials file
+        cred_type: "sqlite" or "json"
+    
+    Returns:
+        12-char sha256 prefix of the identity, or None when nothing can be read
+    """
+    if cred_type == "sqlite":
+        identity = _read_sqlite_client_id(Path(path))
+    elif cred_type == "json":
+        identity = _read_json_identity(Path(path))
+    else:
+        identity = None
+    return _hash_identity(identity) if identity else None
 
 
 def _load_quota_state(value: object) -> str:
@@ -241,6 +363,7 @@ class AccountManager:
         Validates each entry and creates Account objects.
         Invalid entries are skipped with warnings.
         Folders are scanned for credential files.
+        Entries for the same Kiro login as an earlier entry are skipped.
         """
         creds_path = Path(self._credentials_file).expanduser()
         
@@ -254,6 +377,9 @@ class AccountManager:
         except Exception as e:
             logger.error(f"Failed to load credentials: {e}")
             return
+        
+        # Identity key -> account ID of the first entry with that identity
+        first_by_identity: Dict[str, str] = {}
         
         # Process each credential entry
         for entry in self._credentials_config:
@@ -285,8 +411,8 @@ class AccountManager:
                 token = entry.get('refresh_token', '')
                 token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
                 account_id = f"refresh_token_{token_hash}"
-                self._accounts[account_id] = Account(id=account_id)
-                logger.debug(f"Added account: {account_id}")
+                if self._register_account(account_id, _hash_identity(token), first_by_identity):
+                    logger.debug(f"Added account: {account_id}")
                 continue  # Skip path processing for refresh_token
             
             # Handle folder scanning for json/sqlite types
@@ -327,8 +453,9 @@ class AccountManager:
                             logger.warning(f"Invalid SQLite database file {file_path.name}: {e}")
                     
                     if is_valid:
-                        self._accounts[account_id] = Account(id=account_id)
-                        logger.debug(f"Added account from folder: {account_id}")
+                        identity_key = _identity_key_for_path(file_path, cred_type)
+                        if self._register_account(account_id, identity_key, first_by_identity):
+                            logger.debug(f"Added account from folder: {account_id}")
                     else:
                         logger.warning(f"Skipping invalid credentials file: {file_path.name}")
             elif expanded_path.is_file() or cred_type == "refresh_token":
@@ -338,10 +465,12 @@ class AccountManager:
                     token = entry.get('refresh_token', '')
                     token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
                     account_id = f"refresh_token_{token_hash}"
+                    identity_key = _hash_identity(token) if token else None
                 else:
                     account_id = str(expanded_path.resolve())
-                self._accounts[account_id] = Account(id=account_id)
-                logger.debug(f"Added account: {account_id}")
+                    identity_key = _identity_key_for_path(expanded_path, cred_type)
+                if self._register_account(account_id, identity_key, first_by_identity):
+                    logger.debug(f"Added account: {account_id}")
             else:
                 logger.warning(f"Credential path not found: {path}")
 
@@ -350,6 +479,37 @@ class AccountManager:
 
         logger.info(f"Loaded {len(self._accounts)} account(s) from credentials")
 
+    def _register_account(
+        self,
+        account_id: str,
+        identity_key: Optional[str],
+        first_by_identity: Dict[str, str],
+    ) -> bool:
+        """
+        Add an account unless an earlier entry has the same login identity.
+        
+        The same account ID listed twice maps to one account, as before.
+        An entry whose identity cannot be read (key None) is always kept.
+        
+        Args:
+            account_id: Account ID (resolved path or refresh_token_<hash>)
+            identity_key: 12-char identity hash, or None if unknown
+            first_by_identity: Identity key -> account ID of its first entry (updated)
+        
+        Returns:
+            True if the account was added, False if it was skipped as a duplicate
+        """
+        if identity_key is not None:
+            first_id = first_by_identity.setdefault(identity_key, account_id)
+            if first_id != account_id:
+                logger.warning(
+                    f"Skipping duplicate credentials {account_id} "
+                    f"(same identity as {first_id}, id={identity_key})"
+                )
+                return False
+        self._accounts[account_id] = Account(id=account_id)
+        return True
+    
     def _get_init_lock(self, account_id: str) -> asyncio.Lock:
         """
         Get the per-account lock that serializes initialization and model refresh.
@@ -484,6 +644,157 @@ class AccountManager:
                 async with self._lock:
                     await self._save_state()
                     self._dirty = False
+    
+    async def poll_usage_periodically(self) -> None:
+        """
+        Background task that polls usage limits for every initialized account.
+        
+        Parks exhausted accounts before a request hits them and restores parked
+        accounts after the reset. The first pass runs at once, then one pass every
+        ACCOUNT_USAGE_POLL_INTERVAL seconds. Returns immediately when there is at
+        most one account or the interval is 0.
+        
+        Raises:
+            asyncio.CancelledError: When the task is cancelled (propagated)
+        """
+        if len(self._accounts) <= 1 or ACCOUNT_USAGE_POLL_INTERVAL <= 0:
+            logger.info(
+                f"Usage poller disabled ({len(self._accounts)} account(s), "
+                f"interval {ACCOUNT_USAGE_POLL_INTERVAL}s)"
+            )
+            return
+        
+        logger.info(f"Usage poller started (interval {ACCOUNT_USAGE_POLL_INTERVAL}s)")
+        warned_pairs: Set[Tuple[str, str]] = set()
+        while True:
+            await self._poll_usage_once(warned_pairs)
+            await asyncio.sleep(ACCOUNT_USAGE_POLL_INTERVAL)
+    
+    async def _poll_usage_once(self, warned_pairs: Set[Tuple[str, str]]) -> None:
+        """
+        Run one poller pass over all initialized accounts.
+        
+        Accounts are queried one at a time, outside the lock, with a short pause
+        between them. A result is applied under the lock only if the account's
+        quota state did not change while the query ran.
+        
+        Args:
+            warned_pairs: Account ID pairs already reported as sharing a user (updated)
+        """
+        async with self._lock:
+            account_ids = [
+                account_id
+                for account_id, account in self._accounts.items()
+                if account.auth_manager is not None
+            ]
+        
+        for index, account_id in enumerate(account_ids):
+            if index > 0:
+                await asyncio.sleep(_USAGE_POLL_ACCOUNT_PAUSE_SECONDS)
+            
+            async with self._lock:
+                account = self._accounts.get(account_id)
+                if account is None or account.auth_manager is None:
+                    continue
+                auth_manager = account.auth_manager
+                state_before = account.quota_state
+            
+            try:
+                snapshot = await fetch_usage_limits(auth_manager)
+            except UsageLimitsError as e:
+                logger.debug(f"Usage poll failed for account {account_id}: {e}")
+                continue
+            
+            async with self._lock:
+                account = self._accounts.get(account_id)
+                if account is None:
+                    continue
+                if account.quota_state != state_before:
+                    logger.debug(
+                        f"Discarding usage poll result for account {account_id} "
+                        f"(quota state changed from {state_before} to {account.quota_state})"
+                    )
+                    continue
+                self._apply_poll_result(account, snapshot, time.time())
+        
+        async with self._lock:
+            self._warn_shared_user_ids(warned_pairs)
+    
+    def _apply_poll_result(self, account: Account, snapshot: UsageSnapshot, now: float) -> None:
+        """
+        Apply a poller snapshot to an account (call with the lock held).
+        
+        Unlike _apply_quota_result, this never touches probe fields and never
+        moves a blocked account to healthy: only a successful request proves a
+        block lifted.
+        
+        Transitions:
+            healthy/blocked -> exhausted: snapshot passes _is_parkable
+            exhausted (now >= quota_until) -> healthy: snapshot not exhausted
+            anything else: state unchanged
+        
+        Args:
+            account: Account that was polled
+            snapshot: Fresh usage snapshot
+            now: Current timestamp
+        """
+        account.usage_snapshot = snapshot
+        self._dirty = True
+        
+        previous = account.quota_state
+        if previous in (QUOTA_HEALTHY, QUOTA_BLOCKED) and _is_parkable(snapshot, now):
+            account.quota_state = QUOTA_EXHAUSTED
+            account.quota_until = snapshot.next_reset_at + ACCOUNT_QUOTA_RESET_GRACE
+        elif (
+            previous == QUOTA_EXHAUSTED
+            and now >= account.quota_until
+            and not snapshot.is_exhausted
+        ):
+            account.quota_state = QUOTA_HEALTHY
+            account.quota_until = 0.0
+        else:
+            logger.debug(
+                f"Usage poll for account {account.id}: quota state {previous} unchanged "
+                f"(usage {snapshot.current_usage:g}/{snapshot.total_cap:g})"
+            )
+            return
+        
+        details = [f"usage {snapshot.current_usage:g}/{snapshot.total_cap:g}"]
+        reset_text = (
+            _format_utc(snapshot.next_reset_at) if snapshot.next_reset_at is not None else None
+        )
+        if reset_text:
+            details.append(f"resets {reset_text}")
+        logger.info(
+            f"Account {account.id} quota state: {account.quota_state} "
+            f"(usage poll, {', '.join(details)})"
+        )
+    
+    def _warn_shared_user_ids(self, warned_pairs: Set[Tuple[str, str]]) -> None:
+        """
+        Warn once per pair of accounts whose snapshots report the same Kiro user.
+        
+        Such accounts share one quota. They are not removed at runtime.
+        Call with the lock held.
+        
+        Args:
+            warned_pairs: Account ID pairs already reported (updated)
+        """
+        by_user: Dict[str, List[str]] = {}
+        for account_id, account in self._accounts.items():
+            snapshot = account.usage_snapshot
+            if snapshot is not None and snapshot.user_id_hash:
+                by_user.setdefault(snapshot.user_id_hash, []).append(account_id)
+        
+        for account_ids in by_user.values():
+            for pair in itertools.combinations(sorted(account_ids), 2):
+                if pair in warned_pairs:
+                    continue
+                warned_pairs.add(pair)
+                logger.warning(
+                    f"Accounts {pair[0]} and {pair[1]} report the same Kiro user "
+                    f"and share one quota; remove one from credentials"
+                )
     
     async def _initialize_account(self, account_id: str) -> bool:
         """
@@ -1122,10 +1433,7 @@ class AccountManager:
             now: Current timestamp
         """
         reset_at = snapshot.next_reset_at if snapshot is not None else None
-        reset_plausible = (
-            reset_at is not None and now < reset_at <= now + _MAX_RESET_HORIZON_SECONDS
-        )
-        if snapshot is not None and snapshot.is_exhausted and reset_plausible:
+        if _is_parkable(snapshot, now):
             account.quota_state = QUOTA_EXHAUSTED
             account.quota_until = reset_at + ACCOUNT_QUOTA_RESET_GRACE
         elif (

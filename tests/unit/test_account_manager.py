@@ -12,11 +12,18 @@ Tests the AccountManager class that manages multiple Kiro accounts with:
 """
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import pytest
+import sqlite3
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+from loguru import logger
+
+import kiro.account_manager as account_manager_module
 
 from kiro.account_manager import (
     Account,
@@ -2556,3 +2563,617 @@ class TestAccountManagerLockScope:
         assert first.probe_in_flight is False
         assert first.failures == 1
         init.assert_awaited_once_with("acc0")
+
+
+# ==================================================================================================
+# Identity de-duplication and background usage poller
+# ==================================================================================================
+
+POLL_INTERVAL = 600
+
+
+@contextlib.contextmanager
+def _capture_logs():
+    """
+    Capture loguru records as (level, message) tuples.
+
+    Yields:
+        List that receives (level name, message) for every record at DEBUG or above.
+    """
+    records = []
+    sink_id = logger.add(
+        lambda m: records.append((m.record["level"].name, m.record["message"])), level="DEBUG"
+    )
+    try:
+        yield records
+    finally:
+        logger.remove(sink_id)
+
+
+def _make_kiro_db(
+    path: Path,
+    client_id=None,
+    key: str = "kirocli:odic:device-registration",
+    raw_value=None,
+) -> Path:
+    """
+    Create a kiro-cli style sqlite database with an auth_kv table.
+
+    Args:
+        path: Database file path.
+        client_id: client_id stored in the device registration, or None for no row.
+        key: auth_kv key that holds the registration.
+        raw_value: Raw registration value, overriding client_id when given.
+
+    Returns:
+        The database path.
+    """
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+        if raw_value is not None:
+            conn.execute("INSERT INTO auth_kv (key, value) VALUES (?, ?)", (key, raw_value))
+        elif client_id is not None:
+            value = json.dumps({"client_id": client_id, "client_secret": "secret"})
+            conn.execute("INSERT INTO auth_kv (key, value) VALUES (?, ?)", (key, value))
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def _expected_key(identity: str) -> str:
+    """Return the 12-char sha256 prefix used as identity key."""
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
+
+
+async def _load(tmp_path: Path, entries: list) -> AccountManager:
+    """
+    Write credentials.json with the given entries and load it.
+
+    Args:
+        tmp_path: pytest temporary directory.
+        entries: credentials.json entries.
+
+    Returns:
+        Loaded AccountManager.
+    """
+    creds_file = tmp_path / "credentials.json"
+    creds_file.write_text(json.dumps(entries))
+    manager = AccountManager(str(creds_file), str(tmp_path / "state.json"))
+    await manager.load_credentials()
+    return manager
+
+
+class TestAccountManagerIdentityDedup:
+    """
+    Tests for skipping credentials entries that point at the same Kiro login.
+    """
+
+    @pytest.mark.asyncio
+    async def test_duplicate_sqlite_identity_skipped(self, tmp_path):
+        """
+        What it does: Loads two sqlite DBs with the same client_id, then two with different ids.
+        Purpose: A copied DB loads as one account with one warning; distinct DBs load as two.
+        """
+        folder = tmp_path / "kiro #accounts %dir"
+        folder.mkdir()
+        first = _make_kiro_db(folder / "acc1.sqlite3", client_id="client-shared")
+        second = _make_kiro_db(folder / "acc2.sqlite3", client_id="client-shared")
+        other = _make_kiro_db(folder / "acc3.sqlite3", client_id="client-other")
+        key = _expected_key("client-shared")
+
+        with _capture_logs() as logs:
+            manager = await _load(
+                tmp_path,
+                [{"type": "sqlite", "path": str(first)}, {"type": "sqlite", "path": str(second)}],
+            )
+
+        assert list(manager._accounts) == [str(first.resolve())]
+        warnings = [m for level, m in logs if level == "WARNING"]
+        assert warnings == [
+            f"Skipping duplicate credentials {second.resolve()} "
+            f"(same identity as {first.resolve()}, id={key})"
+        ]
+        assert not any("client-shared" in m for _, m in logs)
+        assert list(manager._init_locks) == [str(first.resolve())]
+
+        distinct = await _load(
+            tmp_path,
+            [{"type": "sqlite", "path": str(first)}, {"type": "sqlite", "path": str(other)}],
+        )
+        assert len(distinct._accounts) == 2
+
+    @pytest.mark.asyncio
+    async def test_duplicate_sqlite_identity_in_folder_skipped(self, tmp_path):
+        """
+        What it does: Scans a folder holding two DBs with the same client_id.
+        Purpose: Folder scanning applies the same de-duplication as single entries.
+        """
+        folder = tmp_path / "accounts"
+        folder.mkdir()
+        _make_kiro_db(folder / "a.sqlite3", client_id="client-shared")
+        _make_kiro_db(folder / "b.sqlite3", client_id="client-shared")
+
+        with _capture_logs() as logs:
+            manager = await _load(tmp_path, [{"type": "sqlite", "path": str(folder)}])
+
+        assert len(manager._accounts) == 1
+        assert sum(1 for _, m in logs if m.startswith("Skipping duplicate credentials")) == 1
+
+    @pytest.mark.asyncio
+    async def test_duplicate_identity_across_registration_keys(self, tmp_path):
+        """
+        What it does: One DB stores client_id under the kirocli key, the other under codewhisperer.
+        Purpose: Both registration keys are read, so the same login is still detected.
+        """
+        first = _make_kiro_db(tmp_path / "a.sqlite3", client_id="client-shared")
+        second = _make_kiro_db(
+            tmp_path / "b.sqlite3",
+            client_id="client-shared",
+            key="codewhisperer:odic:device-registration",
+        )
+
+        manager = await _load(
+            tmp_path,
+            [{"type": "sqlite", "path": str(first)}, {"type": "sqlite", "path": str(second)}],
+        )
+
+        assert list(manager._accounts) == [str(first.resolve())]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_json_identity_skipped(self, tmp_path):
+        """
+        What it does: Loads JSON files sharing a clientId, and JSON files sharing a refreshToken.
+        Purpose: clientId wins over refreshToken; refreshToken is the fallback identity.
+        """
+        same_client_a = tmp_path / "a.json"
+        same_client_b = tmp_path / "b.json"
+        same_client_a.write_text(json.dumps({"clientId": "cid", "refreshToken": "rt-a"}))
+        same_client_b.write_text(json.dumps({"clientId": "cid", "refreshToken": "rt-b"}))
+        same_token_a = tmp_path / "c.json"
+        same_token_b = tmp_path / "d.json"
+        same_token_a.write_text(json.dumps({"refreshToken": "rt-shared"}))
+        same_token_b.write_text(json.dumps({"refreshToken": "rt-shared"}))
+
+        manager = await _load(
+            tmp_path,
+            [
+                {"type": "json", "path": str(same_client_a)},
+                {"type": "json", "path": str(same_client_b)},
+                {"type": "json", "path": str(same_token_a)},
+                {"type": "json", "path": str(same_token_b)},
+            ],
+        )
+
+        assert list(manager._accounts) == [
+            str(same_client_a.resolve()),
+            str(same_token_a.resolve()),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_refresh_token_entry_matches_json_file(self, tmp_path):
+        """
+        What it does: A refresh_token entry and a JSON file carry the same refresh token.
+        Purpose: The later JSON entry is skipped; the refresh_token entry is kept.
+        """
+        creds = tmp_path / "creds.json"
+        creds.write_text(json.dumps({"refreshToken": "rt-shared"}))
+
+        with _capture_logs() as logs:
+            manager = await _load(
+                tmp_path,
+                [
+                    {"type": "refresh_token", "refresh_token": "rt-shared"},
+                    {"type": "json", "path": str(creds)},
+                ],
+            )
+
+        assert len(manager._accounts) == 1
+        assert next(iter(manager._accounts)).startswith("refresh_token_")
+        assert not any("rt-shared" in m for _, m in logs)
+
+    @pytest.mark.asyncio
+    async def test_same_entry_listed_twice_is_not_reported(self, tmp_path):
+        """
+        What it does: The same file is listed twice.
+        Purpose: It maps to one account ID as before, with no duplicate warning.
+        """
+        db = _make_kiro_db(tmp_path / "a.sqlite3", client_id="client-1")
+
+        with _capture_logs() as logs:
+            manager = await _load(
+                tmp_path,
+                [{"type": "sqlite", "path": str(db)}, {"type": "sqlite", "path": str(db)}],
+            )
+
+        assert len(manager._accounts) == 1
+        assert not any(m.startswith("Skipping duplicate credentials") for _, m in logs)
+
+    @pytest.mark.asyncio
+    async def test_unreadable_identity_keeps_entry(self, tmp_path):
+        """
+        What it does: Loads entries whose identity cannot be read.
+        Purpose: Such entries are always kept, never dropped as duplicates.
+        """
+        no_row_a = _make_kiro_db(tmp_path / "a.sqlite3")
+        no_row_b = _make_kiro_db(tmp_path / "b.sqlite3")
+        bad_json = _make_kiro_db(tmp_path / "c.sqlite3", raw_value="{not json")
+        not_dict = _make_kiro_db(tmp_path / "d.sqlite3", raw_value="[1, 2]")
+        no_table = tmp_path / "e.sqlite3"
+        sqlite3.connect(str(no_table)).close()
+        not_sqlite = tmp_path / "f.sqlite3"
+        not_sqlite.write_text("this is not a database")
+        garbage_a = tmp_path / "g.json"
+        garbage_b = tmp_path / "h.json"
+        garbage_a.write_text("not json {{{")
+        garbage_b.write_text("[]")
+        entries = [{"type": "sqlite", "path": str(p)} for p in (no_row_a, no_row_b, bad_json, not_dict, no_table, not_sqlite)]
+        entries += [{"type": "json", "path": str(p)} for p in (garbage_a, garbage_b)]
+
+        with _capture_logs() as logs:
+            manager = await _load(tmp_path, entries)
+
+        assert len(manager._accounts) == 8
+        assert not any(m.startswith("Skipping duplicate credentials") for _, m in logs)
+
+    def test_identity_key_values(self, tmp_path):
+        """
+        What it does: Reads identity keys directly.
+        Purpose: Keys are the 12-char sha256 prefix; unreadable input returns None.
+        """
+        db = _make_kiro_db(tmp_path / "a.sqlite3", client_id="client-1")
+        creds = tmp_path / "a.json"
+        creds.write_text(json.dumps({"clientId": "cid-1", "refreshToken": "rt"}))
+        missing = tmp_path / "missing.sqlite3"
+
+        assert account_manager_module._identity_key_for_path(db, "sqlite") == _expected_key("client-1")
+        assert account_manager_module._identity_key_for_path(creds, "json") == _expected_key("cid-1")
+        assert account_manager_module._identity_key_for_path(missing, "sqlite") is None
+        assert account_manager_module._identity_key_for_path(tmp_path / "missing.json", "json") is None
+        assert account_manager_module._identity_key_for_path(db, "unknown") is None
+        assert not missing.exists()
+
+    def test_identity_read_does_not_modify_db(self, tmp_path):
+        """
+        What it does: Hashes the DB file before and after reading its identity.
+        Purpose: The read-only open never writes to the kiro-cli database.
+        """
+        folder = tmp_path / "dir with #hash ?query %25"
+        folder.mkdir()
+        db = _make_kiro_db(folder / "data.sqlite3", client_id="client-1")
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        mtime_before = db.stat().st_mtime_ns
+
+        key = account_manager_module._identity_key_for_path(db, "sqlite")
+
+        assert key == _expected_key("client-1")
+        assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+        assert db.stat().st_mtime_ns == mtime_before
+
+
+def _poll_sleep(calls: list, stop_after_passes: int = 1):
+    """
+    Build a fake asyncio.sleep that records delays and stops the poller.
+
+    Args:
+        calls: List that receives every requested delay.
+        stop_after_passes: Raise CancelledError on this interval sleep.
+
+    Returns:
+        Async function to use as the asyncio.sleep side effect.
+    """
+    async def fake_sleep(seconds: float) -> None:
+        calls.append(seconds)
+        if seconds == POLL_INTERVAL and calls.count(POLL_INTERVAL) >= stop_after_passes:
+            raise asyncio.CancelledError()
+
+    return fake_sleep
+
+
+async def _run_poller(manager: AccountManager, fetch, now: float = QUOTA_NOW, passes: int = 1) -> list:
+    """
+    Run the poller for a number of passes with patched sleep, clock and fetch.
+
+    Args:
+        manager: Account manager under test.
+        fetch: Mock used as fetch_usage_limits.
+        now: Fixed clock value.
+        passes: Number of passes before the poller is cancelled.
+
+    Returns:
+        Recorded sleep delays.
+    """
+    calls = []
+    with _at(now), patch("kiro.account_manager.fetch_usage_limits", fetch), patch(
+        "kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", POLL_INTERVAL
+    ), patch("kiro.account_manager.asyncio.sleep", side_effect=_poll_sleep(calls, passes)):
+        with pytest.raises(asyncio.CancelledError):
+            await manager.poll_usage_periodically()
+    return calls
+
+
+class TestAccountManagerUsagePoller:
+    """
+    Tests for the background usage poller.
+    """
+
+    @pytest.mark.asyncio
+    async def test_poller_marks_exhausted(self, tmp_path):
+        """
+        What it does: Polls a healthy account whose snapshot is exhausted with a near reset.
+        Purpose: The account is parked before a request hits it; probe fields are untouched.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        exhausted = _snapshot(700.0, 700.0, QUOTA_NOW + 86400)
+        fine = _snapshot(10.0, 700.0, QUOTA_NOW + 86400)
+        fetch = AsyncMock(side_effect=[exhausted, fine])
+
+        calls = await _run_poller(manager, fetch)
+
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW + 86400 + 300
+        assert account.usage_snapshot == exhausted
+        assert account.last_probe_at == 0.0
+        assert account.probe_in_flight is False
+        assert manager._accounts["acc1"].quota_state == QUOTA_HEALTHY
+        assert manager._accounts["acc1"].usage_snapshot == fine
+        assert calls == [1, POLL_INTERVAL]
+        assert fetch.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_poller_marks_blocked_exhausted_without_touching_probe(self, tmp_path):
+        """
+        What it does: Polls a blocked account whose snapshot confirms the cap with a near reset.
+        Purpose: blocked moves to exhausted; probe_in_flight and last_probe_at stay as they were.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_BLOCKED
+        account.last_probe_at = QUOTA_NOW - 5
+        account.probe_in_flight = True
+        snap = _snapshot(700.0, 700.0, QUOTA_NOW + 3600)
+
+        await _run_poller(manager, AsyncMock(return_value=snap))
+
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW + 3600 + 300
+        assert account.last_probe_at == QUOTA_NOW - 5
+        assert account.probe_in_flight is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "reset_offset",
+        [None, -1.0, 0.0, 45 * 86400 + 1.0],
+        ids=["no-reset", "past", "now", "too-far"],
+    )
+    async def test_poller_ignores_unparkable_exhausted_snapshot(self, tmp_path, reset_offset):
+        """
+        What it does: Polls a healthy account with an exhausted snapshot whose reset is unusable.
+        Purpose: The shared horizon check fails, so the state is unchanged and only the snapshot updates.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        reset_at = None if reset_offset is None else QUOTA_NOW + reset_offset
+        snap = _snapshot(700.0, 700.0, reset_at)
+
+        await _run_poller(manager, AsyncMock(return_value=snap))
+
+        assert account.quota_state == QUOTA_HEALTHY
+        assert account.quota_until == 0.0
+        assert account.usage_snapshot == snap
+
+    @pytest.mark.asyncio
+    async def test_poller_restores_exhausted_after_reset(self, tmp_path):
+        """
+        What it does: Polls an exhausted account past quota_until with a non-exhausted snapshot.
+        Purpose: The account comes back to healthy after the monthly reset.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW - 1
+        snap = _snapshot(0.0, 700.0, QUOTA_NOW + 30 * 86400)
+
+        await _run_poller(manager, AsyncMock(return_value=snap))
+
+        assert account.quota_state == QUOTA_HEALTHY
+        assert account.quota_until == 0.0
+        assert account.usage_snapshot == snap
+        assert account.last_probe_at == 0.0
+
+    @pytest.mark.asyncio
+    async def test_poller_keeps_exhausted_before_quota_until(self, tmp_path):
+        """
+        What it does: Polls an exhausted account still inside its park with a non-exhausted snapshot.
+        Purpose: The park is not cut short; it ends at quota_until.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 100
+        snap = _snapshot(0.0, 700.0, QUOTA_NOW + 30 * 86400)
+
+        await _run_poller(manager, AsyncMock(return_value=snap))
+
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW + 100
+        assert account.usage_snapshot == snap
+
+    @pytest.mark.asyncio
+    async def test_poller_keeps_exhausted_past_until_when_still_exhausted(self, tmp_path):
+        """
+        What it does: Polls an exhausted account past quota_until whose snapshot is still exhausted.
+        Purpose: It is neither restored nor re-parked by the poller.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW - 1
+        snap = _snapshot(700.0, 700.0, QUOTA_NOW + 86400)
+
+        await _run_poller(manager, AsyncMock(return_value=snap))
+
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW - 1
+
+    @pytest.mark.asyncio
+    async def test_poller_never_unblocks_blocked(self, tmp_path):
+        """
+        What it does: Polls a blocked account whose snapshot is well below the cap.
+        Purpose: Only a successful request proves a stage block lifted, so it stays blocked.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_BLOCKED
+        account.last_probe_at = QUOTA_NOW - 5
+        snap = _snapshot(1.0, 700.0, QUOTA_NOW + 86400)
+
+        await _run_poller(manager, AsyncMock(return_value=snap))
+
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.last_probe_at == QUOTA_NOW - 5
+        assert account.usage_snapshot == snap
+
+    @pytest.mark.asyncio
+    async def test_poller_skips_failed_account(self, tmp_path):
+        """
+        What it does: The first account's usage query fails, the second succeeds.
+        Purpose: The failure is logged at DEBUG and skipped; the pass continues.
+        """
+        manager = _make_quota_manager(tmp_path)
+        first = manager._accounts["acc0"]
+        second = manager._accounts["acc1"]
+        snap = _snapshot(700.0, 700.0, QUOTA_NOW + 86400)
+        fetch = AsyncMock(side_effect=[UsageLimitsError("HTTP 500"), snap])
+
+        with _capture_logs() as logs:
+            await _run_poller(manager, fetch)
+
+        assert first.quota_state == QUOTA_HEALTHY
+        assert first.usage_snapshot is None
+        assert second.quota_state == QUOTA_EXHAUSTED
+        failures = [(level, m) for level, m in logs if "acc0" in m and "HTTP 500" in m]
+        assert failures and all(level == "DEBUG" for level, _ in failures)
+
+    @pytest.mark.asyncio
+    async def test_poller_skips_uninitialized_accounts(self, tmp_path):
+        """
+        What it does: One account has no auth manager yet.
+        Purpose: Only initialized accounts are queried, and no pause precedes a lone query.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc1"].auth_manager = None
+        fetch = AsyncMock(return_value=_snapshot(1.0, 700.0, QUOTA_NOW + 86400))
+
+        calls = await _run_poller(manager, fetch)
+
+        fetch.assert_awaited_once_with(manager._accounts["acc0"].auth_manager)
+        assert calls == [POLL_INTERVAL]
+
+    @pytest.mark.asyncio
+    async def test_poller_discards_result_when_state_changed(self, tmp_path):
+        """
+        What it does: A request changes the account's quota state while its usage fetch runs.
+        Purpose: The stale poll result is discarded instead of overwriting the newer state.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        snap = _snapshot(700.0, 700.0, QUOTA_NOW + 86400)
+
+        async def fetch_while_blocked(auth_manager):
+            if auth_manager is account.auth_manager:
+                account.quota_state = QUOTA_BLOCKED
+                account.last_probe_at = QUOTA_NOW
+            return snap
+
+        with _capture_logs() as logs:
+            await _run_poller(manager, AsyncMock(side_effect=fetch_while_blocked))
+
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.usage_snapshot is None
+        assert manager._accounts["acc1"].quota_state == QUOTA_EXHAUSTED
+        assert any(level == "DEBUG" and "acc0" in m for level, m in logs)
+
+    @pytest.mark.asyncio
+    async def test_poller_does_not_hold_lock_during_fetch(self, tmp_path):
+        """
+        What it does: Checks the manager lock from inside the usage fetch.
+        Purpose: Network I/O runs outside self._lock.
+        """
+        manager = _make_quota_manager(tmp_path)
+        lock_states = []
+
+        async def fetch(auth_manager):
+            lock_states.append(manager._lock.locked())
+            return _snapshot(1.0, 700.0, QUOTA_NOW + 86400)
+
+        await _run_poller(manager, AsyncMock(side_effect=fetch))
+
+        assert lock_states == [False, False]
+
+    @pytest.mark.asyncio
+    async def test_poller_runs_every_interval(self, tmp_path):
+        """
+        What it does: Runs three passes.
+        Purpose: The first pass starts at once, then one pass per interval with 1 s pauses.
+        """
+        manager = _make_quota_manager(tmp_path, count=3)
+        fetch = AsyncMock(return_value=_snapshot(1.0, 700.0, QUOTA_NOW + 86400))
+
+        calls = await _run_poller(manager, fetch, passes=3)
+
+        assert fetch.await_count == 9
+        assert calls == [1, 1, POLL_INTERVAL] * 3
+
+    @pytest.mark.asyncio
+    async def test_poller_disabled_for_single_account(self, tmp_path):
+        """
+        What it does: Starts the poller with one account, and with the interval set to 0.
+        Purpose: It returns immediately without querying or sleeping.
+        """
+        fetch = AsyncMock()
+        sleep = AsyncMock()
+        single = _make_quota_manager(tmp_path, count=1)
+        pair = _make_quota_manager(tmp_path, count=2)
+
+        with patch("kiro.account_manager.fetch_usage_limits", fetch), patch(
+            "kiro.account_manager.asyncio.sleep", sleep
+        ):
+            with patch("kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", POLL_INTERVAL):
+                await single.poll_usage_periodically()
+            with patch("kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", 0):
+                await pair.poll_usage_periodically()
+
+        fetch.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_poller_warns_on_shared_user_id(self, tmp_path):
+        """
+        What it does: Two accounts report the same user_id_hash over two passes.
+        Purpose: One WARNING names both accounts; neither account is removed.
+        """
+        manager = _make_quota_manager(tmp_path, count=3)
+        shared = _snapshot(1.0, 700.0, QUOTA_NOW + 86400)
+        distinct = UsageSnapshot(
+            current_usage=1.0,
+            usage_limit=700.0,
+            overage_cap=0.0,
+            overage_enabled=False,
+            next_reset_at=QUOTA_NOW + 86400,
+            user_id_hash="def456",
+            fetched_at=QUOTA_NOW,
+        )
+        fetch = AsyncMock(side_effect=[shared, shared, distinct] * 2)
+
+        with _capture_logs() as logs:
+            await _run_poller(manager, fetch, passes=2)
+
+        warnings = [m for level, m in logs if level == "WARNING"]
+        assert len(warnings) == 1
+        assert "acc0" in warnings[0] and "acc1" in warnings[0]
+        assert "acc2" not in warnings[0]
+        assert "abc123" not in warnings[0]
+        assert set(manager._accounts) == {"acc0", "acc1", "acc2"}

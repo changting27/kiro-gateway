@@ -524,6 +524,13 @@ async def lifespan(app: FastAPI):
         app.state.account_manager.save_state_periodically()
     )
     
+    # Start background usage poller (account system only)
+    poll_task = None
+    if ACCOUNT_SYSTEM:
+        poll_task = asyncio.create_task(
+            app.state.account_manager.poll_usage_periodically()
+        )
+    
     logger.info("Account system initialized successfully")
     
     yield
@@ -531,12 +538,19 @@ async def lifespan(app: FastAPI):
     # Graceful shutdown
     logger.info("Shutting down application...")
     
-    # Cancel background task
+    # Cancel background tasks
     save_task.cancel()
     try:
         await save_task
     except asyncio.CancelledError:
         pass
+    
+    if poll_task is not None:
+        poll_task.cancel()
+        try:
+            await poll_task
+        except asyncio.CancelledError:
+            pass
     
     # Final state save
     await app.state.account_manager._save_state()
