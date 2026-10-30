@@ -1001,7 +1001,7 @@ class TestAnthropicHTTPClientSelection:
     requests use shared client for connection pooling.
     """
     
-    @patch('kiro.routes_anthropic.KiroHttpClient')
+    @patch('kiro.routes_common.KiroHttpClient')
     def test_streaming_uses_per_request_client(
         self,
         mock_kiro_http_client_class,
@@ -1045,7 +1045,7 @@ class TestAnthropicHTTPClientSelection:
             "Streaming should use per-request client"
         print("✅ Anthropic streaming correctly uses per-request client")
     
-    @patch('kiro.routes_anthropic.KiroHttpClient')
+    @patch('kiro.routes_common.KiroHttpClient')
     def test_non_streaming_uses_shared_client(
         self,
         mock_kiro_http_client_class,
@@ -2529,7 +2529,7 @@ class TestAnthropicNonStreamingInterruptionRecovery:
     """
 
     @patch('kiro.routes_anthropic.collect_anthropic_response', new_callable=AsyncMock)
-    @patch('kiro.routes_anthropic.KiroHttpClient')
+    @patch('kiro.routes_common.KiroHttpClient')
     def test_non_streaming_recovers_after_one_interruption(
         self, mock_client_class, mock_collect, test_client, valid_proxy_api_key
     ):
@@ -2584,7 +2584,7 @@ class TestAnthropicNonStreamingInterruptionRecovery:
         assert mock_client.request_with_retry.await_count >= 2  # initial + re-issue
 
     @patch('kiro.routes_anthropic.collect_anthropic_response', new_callable=AsyncMock)
-    @patch('kiro.routes_anthropic.KiroHttpClient')
+    @patch('kiro.routes_common.KiroHttpClient')
     def test_non_streaming_surfaces_error_after_exhausting_retries(
         self, mock_client_class, mock_collect, test_client, valid_proxy_api_key
     ):
@@ -2626,8 +2626,8 @@ class TestAnthropicNonStreamingInterruptionRecovery:
         assert response.status_code >= 400  # surfaced as an error, not a silent hang
         assert mock_collect.await_count >= 2  # retried before giving up
 
-    @patch('kiro.routes_anthropic.collect_nonstreaming_with_retry', new_callable=AsyncMock)
-    @patch('kiro.routes_anthropic.KiroHttpClient')
+    @patch('kiro.routes_common.collect_nonstreaming_with_retry', new_callable=AsyncMock)
+    @patch('kiro.routes_common.KiroHttpClient')
     def test_streaming_does_not_use_nonstreaming_retry(
         self, mock_client_class, mock_retry, test_client, valid_proxy_api_key
     ):
@@ -2724,3 +2724,107 @@ class TestAnthropicContextOverflow:
         )
         assert response.status_code == 400
         assert response.json()["error"]["type"] == "api_error"
+
+
+# =============================================================================
+# Tests for Anthropic error shapes through the shared executor
+# =============================================================================
+
+class TestMessagesSharedExecutorErrors:
+    """
+    Tests that /v1/messages keeps its Anthropic error wire format after being
+    routed through routes_common.execute_kiro_request.
+    """
+
+    @patch('kiro.routes_anthropic.collect_anthropic_response', new_callable=AsyncMock)
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_messages_internal_error_keeps_anthropic_envelope(
+        self, mock_client_class, mock_collect, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: An exploding collector yields a 500 in the Anthropic envelope.
+        Purpose: The shared executor must not fall back to the OpenAI-style
+                 HTTPException body ({"detail": ...}) for Anthropic clients.
+        """
+        # Arrange
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+        mock_collect.side_effect = RuntimeError("collector exploded")
+
+        # Act
+        response = test_client.post(
+            "/v1/messages",
+            headers={"x-api-key": valid_proxy_api_key},
+            json={
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": False,
+            },
+        )
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}")
+        assert response.status_code == 500
+        body = response.json()
+        assert "detail" not in body
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "api_error"
+        assert body["error"]["message"] == "Internal Server Error: collector exploded"
+        mock_client.close.assert_awaited()
+
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_messages_stream_failure_emits_anthropic_error_event(
+        self, mock_client_class, clean_app, valid_proxy_api_key
+    ):
+        """
+        What it does: A stream that raises RuntimeError mid-way ends with an
+                      Anthropic `event: error` frame instead of `data: [DONE]`.
+        Purpose: Anthropic SDKs parse `event: error`; the OpenAI terminator would
+                 leave them without a readable failure.
+        """
+        # Arrange
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+
+        async def failing_stream(*args, **kwargs):
+            yield 'event: message_start\ndata: {"type":"message_start"}\n\n'
+            raise RuntimeError("stream broke")
+
+        # Act: the wrapper re-raises after the terminal frame, so let the
+        # TestClient return the partial body instead of raising.
+        with patch('kiro.routes_anthropic.stream_with_first_token_retry_anthropic', failing_stream), \
+             TestClient(clean_app, raise_server_exceptions=False) as client:
+            response = client.post(
+                "/v1/messages",
+                headers={"x-api-key": valid_proxy_api_key},
+                json={
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 100,
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "stream": True,
+                },
+            )
+            text = response.text
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {text!r}")
+        frames = [f + "\n\n" for f in text.split("\n\n") if f]
+        assert frames[0].startswith("event: message_start")
+        assert frames[-1].startswith("event: error")
+        error_data = json.loads(frames[-1].split("data: ", 1)[1])
+        assert error_data == {
+            "type": "error",
+            "error": {"type": "api_error", "message": "stream broke"},
+        }
+        assert "data: [DONE]" not in text
+        assert response.headers["cache-control"] == "no-cache"
+        mock_client.close.assert_awaited()

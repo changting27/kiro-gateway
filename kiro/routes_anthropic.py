@@ -26,20 +26,14 @@ Reference: https://docs.anthropic.com/en/api/messages
 """
 
 import json
-import functools
-from typing import Optional
+from typing import Any, Dict, Optional
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Security, Header
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from loguru import logger
 
-from kiro.config import (
-    PROXY_API_KEY,
-    PROFILE_ARN,
-    get_kiro_generate_assistant_response_url,
-)
+from kiro.config import PROXY_API_KEY
 from kiro.models_anthropic import (
     AnthropicMessagesRequest,
     AnthropicCountTokensRequest,
@@ -55,14 +49,12 @@ from kiro.streaming_anthropic import (
     collect_anthropic_response,
     stream_with_first_token_retry_anthropic,
 )
-from kiro.streaming_core import collect_nonstreaming_with_retry
 from kiro.observability import enrich_current_metrics
-from kiro.http_client import KiroHttpClient
-from kiro.utils import generate_conversation_id
+from kiro.routes_common import execute_kiro_request
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
-from kiro.kiro_errors import build_anthropic_error_body, parse_upstream_error
+from kiro.kiro_errors import build_anthropic_error_body
 
 # Import debug_logger
 try:
@@ -111,6 +103,39 @@ def _estimate_anthropic_input_tokens(request_data) -> Optional[int]:
             f"Anthropic input-token estimate failed, using clamp fallback: {exc}"
         )
         return None
+
+
+def _anthropic_client_error(status_code: int, message: str) -> Dict[str, Any]:
+    """
+    Build the Anthropic error body for a gateway-generated error.
+
+    A payload-conversion failure (400) is an ``invalid_request_error``; every
+    other gateway error (no account, internal error, all accounts failed) is an
+    ``api_error``.
+
+    Args:
+        status_code: HTTP status the executor will return.
+        message: Human-readable error message.
+
+    Returns:
+        Anthropic-format error body.
+    """
+    error_type = "invalid_request_error" if status_code == 400 else "api_error"
+    return {"type": "error", "error": {"type": error_type, "message": message}}
+
+
+def _anthropic_stream_error_chunk(error: Exception) -> str:
+    """
+    Build the terminal ``event: error`` SSE frame for a mid-stream failure.
+
+    Args:
+        error: The exception that ended the stream.
+
+    Returns:
+        SSE text for an Anthropic ``error`` event.
+    """
+    payload = {"type": "error", "error": {"type": "api_error", "message": str(error)}}
+    return f"event: error\ndata: {json.dumps(payload)}\n\n"
 
 
 # --- Security scheme ---
@@ -367,618 +392,78 @@ async def messages(
                 logger.info("Detected native Anthropic web_search (Path A), routing to MCP API")
                 return await handle_native_web_search(request, request_data, auth_manager, api_format="anthropic")
     
-    # ==============================================================================
-    # Account System: Account System Failover or Legacy Mode
-    # ==============================================================================
-    
-    if request.app.state.account_system:
-        # ==============================================================================
-        # ACCOUNT SYSTEM ENABLED: Failover Loop
-        # ==============================================================================
-        from kiro.account_errors import classify_error, ErrorType
-        
-        account_manager = request.app.state.account_manager
-        all_accounts = list(account_manager._accounts.keys())
-        MAX_ATTEMPTS = len(all_accounts) * 2  # Full circle with margin
-        
-        last_error_message = None
-        last_error_status = None
-        tried_accounts = set()  # Track tried accounts in current failover loop
-        
-        for attempt in range(MAX_ATTEMPTS):
-            # Get next available account (excluding already tried)
-            account = await account_manager.get_next_account(
-                request_data.model,
-                exclude_accounts=tried_accounts
-            )
-            
-            if account is None:
-                # All accounts unavailable
-                if len(all_accounts) == 1:
-                    # Single account - return original error with original status code
-                    return JSONResponse(
-                        status_code=last_error_status or 503,
-                        content={
-                            "type": "error",
-                            "error": {
-                                "type": "api_error",
-                                "message": last_error_message or "Account unavailable"
-                            }
-                        }
-                    )
-                else:
-                    # Multiple accounts - generic error with context
-                    detail = "No available accounts for this model."
-                    if last_error_message:
-                        detail += f" Error from last account: {last_error_message}"
-                    return JSONResponse(
-                        status_code=503,
-                        content={
-                            "type": "error",
-                            "error": {
-                                "type": "api_error",
-                                "message": detail
-                            }
-                        }
-                    )
-            
-            # Mark account as tried in current failover loop
-            tried_accounts.add(account.id)
-            
-            # Use objects from account
-            auth_manager = account.auth_manager
-            model_cache = account.model_cache
-            model_resolver = account.model_resolver
-            
-            # Generate conversation ID
-            conversation_id = generate_conversation_id()
-            
-            # Build payload for Kiro
-            # profileArn is required by runtime.kiro.dev for all auth types
-            profile_arn_for_payload = auth_manager.profile_arn or PROFILE_ARN or ""
-            
-            try:
-                kiro_payload = anthropic_to_kiro(
-                    request_data,
-                    conversation_id,
-                    profile_arn_for_payload
-                )
-            except ValueError as e:
-                logger.error(f"Conversion error: {e}")
-                return JSONResponse(
-                    status_code=400,
-                    content={
-                        "type": "error",
-                        "error": {
-                            "type": "invalid_request_error",
-                            "message": str(e)
-                        }
-                    }
-                )
-            
-            # Log Kiro payload
-            try:
-                kiro_request_body = json.dumps(kiro_payload, ensure_ascii=False, indent=2).encode('utf-8')
-                if debug_logger:
-                    debug_logger.log_kiro_request_body(kiro_request_body)
-            except Exception as e:
-                logger.warning(f"Failed to log Kiro request: {e}")
-            
-            # Create HTTP client
-            url = get_kiro_generate_assistant_response_url(auth_manager.api_host)
-            logger.debug(f"Kiro API URL: {url} (account: {account.id})")
-            
-            if request_data.stream:
-                http_client = KiroHttpClient(auth_manager, shared_client=None)
-            else:
-                shared_client = request.app.state.http_client
-                http_client = KiroHttpClient(auth_manager, shared_client=shared_client)
-            
-            # Prepare data for token counting
-            messages_for_tokenizer = [msg.model_dump() for msg in request_data.messages]
-            tools_for_tokenizer = [tool.model_dump() for tool in request_data.tools] if request_data.tools else None
-            if isinstance(request_data.system, list):
-                system_for_tokenizer = [b.model_dump() if hasattr(b, "model_dump") else b for b in request_data.system]
-            else:
-                system_for_tokenizer = request_data.system
-            
-            try:
-                # Make request to Kiro API
-                response = await http_client.request_with_retry(
-                    "POST",
-                    url,
-                    kiro_payload,
-                    stream=True
-                )
-                
-                if response.status_code == 200:
-                    # SUCCESS - report and return
-                    await account_manager.report_success(account.id, request_data.model)
-                    
-                    if request_data.stream:
-                        # Streaming mode
-                        async def stream_wrapper():
-                            streaming_error = None
-                            client_disconnected = False
-                            try:
-                                async def make_retry_request():
-                                    return await http_client.request_with_retry(
-                                        "POST", url, kiro_payload, stream=True
-                                    )
-                                
-                                async for chunk in stream_with_first_token_retry_anthropic(
-                                    make_request=make_retry_request,
-                                    model=request_data.model,
-                                    model_cache=model_cache,
-                                    auth_manager=auth_manager,
-                                    initial_response=response,
-                                    request_messages=messages_for_tokenizer,
-                                    request_tools=tools_for_tokenizer,
-                                    request_system=system_for_tokenizer,
-                                ):
-                                    yield chunk
-                            except GeneratorExit:
-                                client_disconnected = True
-                                logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
-                            except Exception as e:
-                                streaming_error = e
-                                try:
-                                    error_event = f'event: error\ndata: {json.dumps({"type": "error", "error": {"type": "api_error", "message": str(e)}})}\n\n'
-                                    yield error_event
-                                except Exception:
-                                    pass
-                            finally:
-                                await http_client.close()
-                                if streaming_error:
-                                    error_type = type(streaming_error).__name__
-                                    error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                                    logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
-                                elif client_disconnected:
-                                    logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
-                                else:
-                                    logger.info(f"HTTP 200 - POST /v1/messages (streaming) - completed")
-                                
-                                if debug_logger:
-                                    if streaming_error:
-                                        debug_logger.flush_on_error(500, str(streaming_error))
-                                    else:
-                                        debug_logger.discard_buffers()
-                        
-                        return StreamingResponse(
-                            stream_wrapper(),
-                            media_type="text/event-stream",
-                            headers={
-                                "Cache-Control": "no-cache",
-                                "Connection": "keep-alive",
-                            }
-                        )
-                    
-                    else:
-                        # Non-streaming mode. A mid-response disconnect
-                        # (UpstreamStreamError) is safe to retry here because no bytes
-                        # have reached the client yet - the JSONResponse below is only
-                        # built after the upstream stream is fully collected.
-                        anthropic_response = await collect_nonstreaming_with_retry(
-                            initial_response=response,
-                            make_request=functools.partial(
-                                http_client.request_with_retry,
-                                "POST", url, kiro_payload, stream=True
-                            ),
-                            collect=lambda _resp: collect_anthropic_response(
-                                _resp,
-                                request_data.model,
-                                model_cache,
-                                auth_manager,
-                                request_messages=messages_for_tokenizer,
-                                request_tools=tools_for_tokenizer,
-                                request_system=system_for_tokenizer,
-                            ),
-                        )
-                        
-                        await http_client.close()
-                        logger.info(f"HTTP 200 - POST /v1/messages (non-streaming) - completed")
-                        
-                        if debug_logger:
-                            debug_logger.discard_buffers()
-                        
-                        return JSONResponse(content=anthropic_response)
-                
-                else:
-                    # ERROR - classify and decide
-                    try:
-                        error_content = await response.aread()
-                    except Exception:
-                        error_content = b"Unknown error"
-                    
-                    await http_client.close()
-                    error_text = error_content.decode('utf-8', errors='replace')
-                    
-                    # Extract error reason and save for final return. The shared
-                    # parser also runs non-JSON bodies through the enhancer (so the
-                    # text-based context-overflow fallback can still fire) and
-                    # recognizes responses produced by network intermediaries.
-                    error_info = parse_upstream_error(
-                        response.status_code, response.headers, error_text
-                    )
-                    error_reason = error_info.reason
-                    last_error_message = error_info.user_message
-                    last_error_status = response.status_code
-                    logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
-                    
-                    # Classify error
-                    error_type = classify_error(response.status_code, error_reason)
-                    
-                    if error_type == ErrorType.FATAL:
-                        # FATAL - return to client immediately
-                        await account_manager.report_failure(
-                            account.id, request_data.model, error_type,
-                            response.status_code, error_reason
-                        )
-                        
-                        logger.warning(f"HTTP {response.status_code} - POST /v1/messages - {last_error_message[:100]}")
-                        
-                        if debug_logger:
-                            debug_logger.flush_on_error(response.status_code, last_error_message)
-                        
-                        # Context-overflow is re-shaped into the canonical Anthropic
-                        # invalid_request_error so Claude Code auto-compacts + retries.
-                        overflow_status, error_body = build_anthropic_error_body(
-                            error_info,
-                            response.status_code,
-                            context_limit=account_manager.get_model_max_input_tokens(request_data.model),
-                            max_tokens=request_data.max_tokens or 0,
-                            estimated_input_tokens=_estimate_anthropic_input_tokens(request_data),
-                        )
-                        return JSONResponse(
-                            status_code=overflow_status,
-                            content=error_body,
-                        )
-                    
-                    else:  # ErrorType.RECOVERABLE
-                        # RECOVERABLE - try next account
-                        await account_manager.report_failure(
-                            account.id, request_data.model, error_type,
-                            response.status_code, error_reason
-                        )
-                        
-                        # Single account - no point in failover, break immediately
-                        if len(all_accounts) == 1:
-                            break
-                        
-                        continue  # Next iteration
-            
-            except HTTPException as e:
-                await http_client.close()
-                
-                # Network errors (502/504 from request_with_retry) = RECOVERABLE
-                # These are thrown ONLY for network-level issues (timeouts, connection errors)
-                # NOT for HTTP-level errors (which are returned as response objects)
-                if e.status_code in (502, 504):
-                    # Network error → try next account
-                    await account_manager.report_failure(
-                        account.id, request_data.model, ErrorType.RECOVERABLE,
-                        e.status_code, None
-                    )
-                    
-                    last_error_message = str(e.detail)
-                    last_error_status = e.status_code
-                    
-                    # Single account - no point in failover, break immediately
-                    if len(all_accounts) == 1:
-                        break
-                    
-                    logger.warning(f"Network error on account {account.id}, trying next account")
-                    continue  # Try next account
-                
-                # All other HTTPException (400, 500, etc.) = application errors
-                # These come from build_kiro_payload() or other places → re-raise immediately
-                logger.error(f"HTTP {e.status_code} - POST /v1/messages - {e.detail}")
-                if debug_logger:
-                    debug_logger.flush_on_error(e.status_code, str(e.detail))
-                raise
-            except Exception as e:
-                await http_client.close()
-                logger.error(f"Internal error: {e}", exc_info=True)
-                logger.error(f"HTTP 500 - POST /v1/messages - {str(e)[:100]}")
-                if debug_logger:
-                    debug_logger.flush_on_error(500, str(e))
-                
-                return JSONResponse(
-                    status_code=500,
-                    content={
-                        "type": "error",
-                        "error": {
-                            "type": "api_error",
-                            "message": f"Internal Server Error: {str(e)}"
-                        }
-                    }
-                )
-        
-        # All attempts exhausted
-        if len(all_accounts) == 1:
-            # Single account - return its original error
-            # last_error_status and last_error_message are guaranteed to be set
-            return JSONResponse(
-                status_code=last_error_status,
-                content={
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": last_error_message
-                    }
-                }
-            )
-        else:
-            # Multiple accounts - generic error with context
-            detail = "All accounts failed after full circle."
-            if last_error_message:
-                detail += f" Error from last account: {last_error_message}"
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": detail
-                    }
-                }
-            )
-    
-    else:
-        # ==============================================================================
-        # LEGACY MODE: Single Account (no failover)
-        # ==============================================================================
-        account = request.app.state.account_manager.get_first_account()
-        if not account.auth_manager:
-            logger.error("No initialized accounts available (legacy mode)")
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": "No initialized accounts available"
-                    }
-                }
-            )
-        auth_manager = account.auth_manager
-        model_cache = account.model_cache
-        model_resolver = account.model_resolver
-    
-    # ==============================================================================
-    # Normal Flow (Path B will be intercepted in streaming, or no web_search)
-    # ==============================================================================
-    
-    # Generate conversation ID for Kiro API (random UUID, not used for tracking)
-    conversation_id = generate_conversation_id()
-    
-    # Build payload for Kiro
-    # profileArn is required by runtime.kiro.dev for all auth types
-    profile_arn_for_payload = auth_manager.profile_arn or PROFILE_ARN or ""
-    
-    try:
-        kiro_payload = anthropic_to_kiro(
-            request_data,
-            conversation_id,
-            profile_arn_for_payload
-        )
-    except ValueError as e:
-        logger.error(f"Conversion error: {e}")
-        return JSONResponse(
-            status_code=400,
-            content={
-                "type": "error",
-                "error": {
-                    "type": "invalid_request_error",
-                    "message": str(e)
-                }
-            }
-        )
-    
-    # Log Kiro payload
-    try:
-        kiro_request_body = json.dumps(kiro_payload, ensure_ascii=False, indent=2).encode('utf-8')
-        if debug_logger:
-            debug_logger.log_kiro_request_body(kiro_request_body)
-    except Exception as e:
-        logger.warning(f"Failed to log Kiro request: {e}")
-    
-    # Create HTTP client with retry logic
-    # For streaming: use per-request client to avoid CLOSE_WAIT leak on VPN disconnect (issue #54)
-    # For non-streaming: use shared client for connection pooling
-    url = get_kiro_generate_assistant_response_url(auth_manager.api_host)
-    logger.debug(f"Kiro API URL: {url}")
-    
-    if request_data.stream:
-        # Streaming mode: per-request client prevents orphaned connections
-        # when network interface changes (VPN disconnect/reconnect)
-        http_client = KiroHttpClient(auth_manager, shared_client=None)
-    else:
-        # Non-streaming mode: shared client for efficient connection reuse
-        shared_client = request.app.state.http_client
-        http_client = KiroHttpClient(auth_manager, shared_client=shared_client)
-    
-    # Prepare data for token counting
-    # Convert Pydantic models to dicts for tokenizer
+    # ------------------------------------------------------------------------------
+    # Delegate to the shared Kiro request executor (routes_common.execute_kiro_request).
+    # Only the payload builder, SSE formatter, response collector, and error-body
+    # shapers are Anthropic-specific; the account-failover / legacy / error-handling
+    # machinery is shared with the OpenAI endpoints (single source of truth).
+    # ------------------------------------------------------------------------------
     messages_for_tokenizer = [msg.model_dump() for msg in request_data.messages]
     tools_for_tokenizer = [tool.model_dump() for tool in request_data.tools] if request_data.tools else None
-    # Serialize system prompt (may be a list of Pydantic objects)
     if isinstance(request_data.system, list):
         system_for_tokenizer = [b.model_dump() if hasattr(b, "model_dump") else b for b in request_data.system]
     else:
         system_for_tokenizer = request_data.system
-    
-    try:
-        # Make request to Kiro API (for both streaming and non-streaming modes)
-        # Important: we wait for Kiro response BEFORE returning StreamingResponse,
-        # so that we can return proper HTTP error codes if Kiro fails
-        response = await http_client.request_with_retry(
-            "POST",
-            url,
-            kiro_payload,
-            stream=True
+
+    def _build_payload(conversation_id: str, profile_arn: str) -> dict:
+        """Build the Kiro payload from the Anthropic Messages request."""
+        try:
+            return anthropic_to_kiro(request_data, conversation_id, profile_arn)
+        except ValueError as e:
+            logger.error(f"Conversion error: {e}")
+            raise
+
+    def _make_stream(*, http_client, initial_response, make_retry_request, auth_manager, model_cache):
+        """Produce the Anthropic SSE stream (with first-token retry)."""
+        return stream_with_first_token_retry_anthropic(
+            make_request=make_retry_request,
+            model=request_data.model,
+            model_cache=model_cache,
+            auth_manager=auth_manager,
+            initial_response=initial_response,
+            request_messages=messages_for_tokenizer,
+            request_tools=tools_for_tokenizer,
+            request_system=system_for_tokenizer,
         )
-        
-        if response.status_code != 200:
-            try:
-                error_content = await response.aread()
-            except Exception:
-                error_content = b"Unknown error"
-            
-            await http_client.close()
-            error_text = error_content.decode('utf-8', errors='replace')
-            
-            # Parse the upstream error through the shared parser (Kiro errors,
-            # text-based context-overflow fallback, and network intermediaries).
-            error_info = parse_upstream_error(
-                response.status_code, response.headers, error_text
-            )
-            error_message = error_info.user_message
-            logger.debug(f"Original Kiro error: {error_info.original_message} (reason: {error_info.reason})")
-            
-            # Log access log for error (before flush, so it gets into app_logs)
-            logger.warning(
-                f"HTTP {response.status_code} - POST /v1/messages - {error_message[:100]}"
-            )
-            
-            # Flush debug logs on error
-            if debug_logger:
-                debug_logger.flush_on_error(response.status_code, error_message)
-            
-            # Context-overflow is re-shaped into the canonical Anthropic
-            # invalid_request_error so Claude Code auto-compacts + retries.
-            overflow_status, error_body = build_anthropic_error_body(
-                error_info,
-                response.status_code,
-                context_limit=request.app.state.account_manager.get_model_max_input_tokens(request_data.model),
-                max_tokens=request_data.max_tokens or 0,
-                estimated_input_tokens=_estimate_anthropic_input_tokens(request_data),
-            )
-            return JSONResponse(
-                status_code=overflow_status,
-                content=error_body,
-            )
-        
-        if request_data.stream:
-            # Streaming mode with first token retry
-            async def stream_wrapper():
-                streaming_error = None
-                client_disconnected = False
-                try:
-                    # Create retry request function for retries
-                    async def make_retry_request():
-                        return await http_client.request_with_retry(
-                            "POST", url, kiro_payload, stream=True
-                        )
-                    
-                    # Use retry wrapper with initial response
-                    async for chunk in stream_with_first_token_retry_anthropic(
-                        make_request=make_retry_request,
-                        model=request_data.model,
-                        model_cache=model_cache,
-                        auth_manager=auth_manager,
-                        initial_response=response,
-                        request_messages=messages_for_tokenizer,
-                        request_tools=tools_for_tokenizer,
-                        request_system=system_for_tokenizer,
-                    ):
-                        yield chunk
-                except GeneratorExit:
-                    client_disconnected = True
-                    logger.debug("Client disconnected during streaming (GeneratorExit in routes)")
-                except Exception as e:
-                    streaming_error = e
-                    # Send error event to client, then gracefully end the stream
-                    try:
-                        error_event = f'event: error\ndata: {json.dumps({"type": "error", "error": {"type": "api_error", "message": str(e)}})}\n\n'
-                        yield error_event
-                    except Exception:
-                        pass
-                finally:
-                    await http_client.close()
-                    if streaming_error:
-                        error_type = type(streaming_error).__name__
-                        error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
-                        logger.error(f"HTTP 500 - POST /v1/messages (streaming) - [{error_type}] {error_msg[:100]}")
-                    elif client_disconnected:
-                        logger.info(f"HTTP 200 - POST /v1/messages (streaming) - client disconnected")
-                    else:
-                        logger.info(f"HTTP 200 - POST /v1/messages (streaming) - completed")
-                    
-                    if debug_logger:
-                        if streaming_error:
-                            debug_logger.flush_on_error(500, str(streaming_error))
-                        else:
-                            debug_logger.discard_buffers()
-            
-            return StreamingResponse(
-                stream_wrapper(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                }
-            )
-        
-        else:
-            # Non-streaming mode - collect entire response. A mid-response disconnect
-            # (UpstreamStreamError) is safe to retry here because no bytes have reached
-            # the client yet - the JSONResponse below is only built after full collection.
-            anthropic_response = await collect_nonstreaming_with_retry(
-                initial_response=response,
-                make_request=functools.partial(
-                    http_client.request_with_retry,
-                    "POST", url, kiro_payload, stream=True
-                ),
-                collect=lambda _resp: collect_anthropic_response(
-                    _resp,
-                    request_data.model,
-                    model_cache,
-                    auth_manager,
-                    request_messages=messages_for_tokenizer,
-                    request_tools=tools_for_tokenizer,
-                    request_system=system_for_tokenizer,
-                ),
-            )
-            
-            await http_client.close()
-            
-            logger.info(f"HTTP 200 - POST /v1/messages (non-streaming) - completed")
-            
-            if debug_logger:
-                debug_logger.discard_buffers()
-            
-            return JSONResponse(content=anthropic_response)
-    
-    except HTTPException as e:
-        await http_client.close()
-        
-        # Network errors (502/504 from request_with_retry) = RECOVERABLE
-        # In legacy mode, we still log them but re-raise (no failover available)
-        if e.status_code in (502, 504):
-            logger.warning(f"Network error (legacy mode, no failover available)")
-        
-        logger.error(f"HTTP {e.status_code} - POST /v1/messages - {e.detail}")
-        if debug_logger:
-            debug_logger.flush_on_error(e.status_code, str(e.detail))
-        raise
-    except Exception as e:
-        await http_client.close()
-        logger.error(f"Internal error: {e}", exc_info=True)
-        logger.error(f"HTTP 500 - POST /v1/messages - {str(e)[:100]}")
-        if debug_logger:
-            debug_logger.flush_on_error(500, str(e))
-        
-        return JSONResponse(
-            status_code=500,
-            content={
-                "type": "error",
-                "error": {
-                    "type": "api_error",
-                    "message": f"Internal Server Error: {str(e)}"
-                }
-            }
+
+    async def _collect(*, http_client, response, auth_manager, model_cache):
+        """Collect a full non-streaming Anthropic response."""
+        return await collect_anthropic_response(
+            response,
+            request_data.model,
+            model_cache,
+            auth_manager,
+            request_messages=messages_for_tokenizer,
+            request_tools=tools_for_tokenizer,
+            request_system=system_for_tokenizer,
         )
+
+    def _build_error(error_info, status_code: int, context_limit: int):
+        """Shape a Kiro error into an Anthropic error body (canonical overflow included)."""
+        return build_anthropic_error_body(
+            error_info,
+            status_code,
+            context_limit=context_limit,
+            max_tokens=request_data.max_tokens or 0,
+            estimated_input_tokens=_estimate_anthropic_input_tokens(request_data),
+        )
+
+    return await execute_kiro_request(
+        request=request,
+        model=request_data.model,
+        stream=request_data.stream,
+        endpoint="/v1/messages",
+        build_payload=_build_payload,
+        make_stream=_make_stream,
+        collect_response=_collect,
+        build_error_response=_build_error,
+        build_client_error=_anthropic_client_error,
+        stream_error_chunk=_anthropic_stream_error_chunk,
+        stream_headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @router.post("/v1/messages/count_tokens", dependencies=[Depends(verify_anthropic_api_key)])

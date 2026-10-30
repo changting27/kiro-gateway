@@ -18,25 +18,26 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 """
-Shared request-execution machinery for the OpenAI-compatible endpoints.
+Shared request-execution machinery for every generation endpoint.
 
-Both ``/v1/chat/completions`` and ``/v1/responses`` translate a client request
+``/v1/chat/completions``, ``/v1/responses`` and ``/v1/messages`` translate a client request
 into a single Kiro ``generateAssistantResponse`` call and then re-stream (or
 collect) the Kiro event stream back to the client. The surrounding plumbing is
-identical for both endpoints:
+identical for all endpoints:
 
 * Account-System failover loop (try each account, classify errors as FATAL vs
   RECOVERABLE, honour Circuit Breaker) **or** the legacy single-account path.
 * Per-request ``KiroHttpClient`` selection (per-request client for streaming to
   avoid CLOSE_WAIT leaks, shared pooled client for non-streaming).
-* Uniform error shaping (Kiro error → enhanced error → OpenAI-style body) and
-  debug-log flushing.
+* Uniform error shaping (Kiro error → enhanced error → endpoint-specific body)
+  and debug-log flushing.
 * The streaming wrapper that owns client-disconnect handling, upstream cleanup,
   access logging, and debug-buffer flushing.
 
-Only three things differ between the two endpoints: how the Kiro payload is
-built, how the Kiro stream is formatted for the client (SSE), and how a
-non-streaming response is collected. Those are injected as callables so this
+Only the endpoint-specific concerns differ: how the Kiro payload is built, how
+the Kiro stream is formatted for the client (SSE), how a non-streaming response
+is collected, and how error bodies and terminal stream frames are shaped. Those
+are injected as callables so this
 module stays endpoint-agnostic. This is the single source of truth for the
 failover/error behaviour — endpoints must not re-implement it.
 """
@@ -86,6 +87,41 @@ ResponseCollector = Callable[..., Awaitable[Dict[str, Any]]]
 # sharing the executor's context-limit lookup.
 ErrorResponseBuilder = Callable[[Any, int, int], Tuple[int, Dict[str, Any]]]
 
+# (http_status, message) -> client error body for gateway-generated errors (no
+# account, bad payload, internal error, all accounts failed). When omitted the
+# executor raises HTTPException instead (OpenAI behaviour).
+ClientErrorBuilder = Callable[[int, str], Dict[str, Any]]
+
+# Exception -> terminal SSE text emitted when a stream fails mid-way. When
+# omitted the stream wrapper emits ``data: [DONE]``.
+StreamErrorChunk = Callable[[Exception], str]
+
+
+def _gateway_error(
+    build_client_error: Optional[ClientErrorBuilder],
+    status_code: int,
+    message: str,
+) -> JSONResponse:
+    """
+    Produce the client response for a gateway-generated error.
+
+    Args:
+        build_client_error: Endpoint-specific error body builder, or ``None``.
+        status_code: HTTP status to return.
+        message: Human-readable error message.
+
+    Returns:
+        A JSONResponse carrying the endpoint-specific error body.
+
+    Raises:
+        HTTPException: When ``build_client_error`` is ``None`` (OpenAI behaviour).
+    """
+    if build_client_error is None:
+        raise HTTPException(status_code=status_code, detail=message)
+    return JSONResponse(
+        status_code=status_code, content=build_client_error(status_code, message)
+    )
+
 
 def _build_kiro_url(auth_manager: Any) -> str:
     """
@@ -125,13 +161,14 @@ def _make_stream_wrapper(
     endpoint: str,
     http_client: KiroHttpClient,
     stream_source: AsyncGenerator[str, None],
+    stream_error_chunk: Optional[StreamErrorChunk] = None,
 ) -> Callable[[], AsyncGenerator[str, None]]:
     """
     Wrap a client-facing SSE generator with the shared lifecycle handling.
 
     The wrapper is responsible for the concerns that are identical across every
     streaming endpoint: swallowing client disconnects (GeneratorExit), emitting a
-    terminal ``data: [DONE]`` marker on error so clients do not hang, always
+    terminal frame (``data: [DONE]`` by default) on error so clients do not hang, always
     closing the per-request HTTP client, writing the access log line, and
     flushing or discarding debug buffers.
 
@@ -139,6 +176,8 @@ def _make_stream_wrapper(
         endpoint: Endpoint label for log lines (e.g. ``/v1/responses``).
         http_client: The per-request Kiro HTTP client to close when done.
         stream_source: The already-constructed API-specific SSE generator.
+        stream_error_chunk: Builds the terminal SSE text from the failure;
+            ``None`` emits ``data: [DONE]``.
 
     Returns:
         A zero-argument async generator function suitable for StreamingResponse.
@@ -158,7 +197,10 @@ def _make_stream_wrapper(
             streaming_error = e
             # Best-effort terminal marker so the client stops waiting.
             try:
-                yield "data: [DONE]\n\n"
+                if stream_error_chunk is None:
+                    yield "data: [DONE]\n\n"
+                else:
+                    yield stream_error_chunk(e)
             except (GeneratorExit, RuntimeError):
                 pass
             raise
@@ -194,6 +236,8 @@ async def _dispatch_success(
     model_cache: Any,
     make_stream: StreamFactory,
     collect_response: ResponseCollector,
+    stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     """
     Turn a successful (HTTP 200) Kiro response into a client response.
@@ -213,6 +257,8 @@ async def _dispatch_success(
         model_cache: Account model cache (passed through to callbacks).
         make_stream: API-specific SSE stream factory.
         collect_response: API-specific single-response collector.
+        stream_error_chunk: Terminal SSE text builder for mid-stream failures.
+        stream_headers: Extra headers for the StreamingResponse.
 
     Returns:
         A StreamingResponse (streaming) or JSONResponse (non-streaming).
@@ -229,8 +275,11 @@ async def _dispatch_success(
             endpoint=endpoint,
             http_client=http_client,
             stream_source=stream_source,
+            stream_error_chunk=stream_error_chunk,
         )
-        return StreamingResponse(wrapper(), media_type="text/event-stream")
+        return StreamingResponse(
+            wrapper(), media_type="text/event-stream", headers=stream_headers
+        )
 
     # Non-streaming: collect the whole response. A mid-response disconnect
     # (UpstreamStreamError) is safe to retry here because no bytes have reached
@@ -262,12 +311,15 @@ async def execute_kiro_request(
     make_stream: StreamFactory,
     collect_response: ResponseCollector,
     build_error_response: ErrorResponseBuilder,
+    build_client_error: Optional[ClientErrorBuilder] = None,
+    stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     """
     Execute a Kiro generateAssistantResponse call with full failover + error handling.
 
-    This is the shared engine behind ``/v1/chat/completions`` and
-    ``/v1/responses``. It reproduces the Account-System failover loop and the
+    This is the shared engine behind ``/v1/chat/completions``,
+    ``/v1/responses`` and ``/v1/messages``. It reproduces the Account-System failover loop and the
     legacy single-account path exactly, delegating only the three
     endpoint-specific concerns (payload build, SSE formatting, response
     collection) plus error-body shaping to the injected callables.
@@ -283,15 +335,21 @@ async def execute_kiro_request(
         collect_response: API-specific single-response collector (wrapped in
             mid-stream retry by this executor).
         build_error_response: ``(error_info, status, context_limit) -> (status, body)``
-            producing the OpenAI-style error payload for the client.
+            producing the endpoint-specific error payload for the client.
+        build_client_error: ``(status, message) -> body`` for gateway-generated
+            errors (bad payload, no account, internal error, all accounts
+            failed). ``None`` raises ``HTTPException`` instead.
+        stream_error_chunk: ``exception -> SSE text`` emitted when a stream
+            fails mid-way. ``None`` emits ``data: [DONE]``.
+        stream_headers: Extra headers for streaming responses.
 
     Returns:
         A FastAPI ``StreamingResponse`` or ``JSONResponse``.
 
     Raises:
-        HTTPException: For 400 (bad request shape), auth/availability failures,
-            and unrecoverable upstream/internal errors, mirroring the original
-            per-endpoint behaviour.
+        HTTPException: For non-network upstream HTTP exceptions, and, when
+            ``build_client_error`` is ``None``, for 400 (bad request shape),
+            availability failures and internal errors.
     """
     if request.app.state.account_system:
         return await _execute_with_account_system(
@@ -303,6 +361,9 @@ async def execute_kiro_request(
             make_stream=make_stream,
             collect_response=collect_response,
             build_error_response=build_error_response,
+            build_client_error=build_client_error,
+            stream_error_chunk=stream_error_chunk,
+            stream_headers=stream_headers,
         )
     return await _execute_legacy(
         request=request,
@@ -313,6 +374,9 @@ async def execute_kiro_request(
         make_stream=make_stream,
         collect_response=collect_response,
         build_error_response=build_error_response,
+        build_client_error=build_client_error,
+        stream_error_chunk=stream_error_chunk,
+        stream_headers=stream_headers,
     )
 
 
@@ -326,6 +390,9 @@ async def _execute_with_account_system(
     make_stream: StreamFactory,
     collect_response: ResponseCollector,
     build_error_response: ErrorResponseBuilder,
+    build_client_error: Optional[ClientErrorBuilder] = None,
+    stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     """
     Account-System failover path: try each available account until one succeeds.
@@ -353,14 +420,15 @@ async def _execute_with_account_system(
         if account is None:
             # All accounts unavailable in this loop.
             if len(all_accounts) == 1:
-                raise HTTPException(
-                    status_code=last_error_status or 503,
-                    detail=last_error_message or "Account unavailable",
+                return _gateway_error(
+                    build_client_error,
+                    last_error_status or 503,
+                    last_error_message or "Account unavailable",
                 )
             detail = "No available accounts for this model."
             if last_error_message:
                 detail += f" Error from last account: {last_error_message}"
-            raise HTTPException(status_code=503, detail=detail)
+            return _gateway_error(build_client_error, 503, detail)
 
         tried_accounts.add(account.id)
         auth_manager = account.auth_manager
@@ -372,7 +440,7 @@ async def _execute_with_account_system(
         try:
             kiro_payload = build_payload(conversation_id, profile_arn_for_payload)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+            return _gateway_error(build_client_error, 400, str(e))
 
         _log_kiro_payload(kiro_payload)
 
@@ -407,6 +475,8 @@ async def _execute_with_account_system(
                     model_cache=model_cache,
                     make_stream=make_stream,
                     collect_response=collect_response,
+                    stream_error_chunk=stream_error_chunk,
+                    stream_headers=stream_headers,
                 )
 
             # Non-200: classify and decide failover vs. return.
@@ -472,15 +542,17 @@ async def _execute_with_account_system(
             logger.error(f"HTTP 500 - POST {endpoint} - {str(e)[:100]}")
             if debug_logger:
                 debug_logger.flush_on_error(500, str(e))
-            raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
+            return _gateway_error(
+                build_client_error, 500, f"Internal Server Error: {str(e)}"
+            )
 
     # All attempts exhausted.
     if len(all_accounts) == 1:
-        raise HTTPException(status_code=last_error_status, detail=last_error_message)
+        return _gateway_error(build_client_error, last_error_status, last_error_message)
     detail = "All accounts failed after full circle."
     if last_error_message:
         detail += f" Error from last account: {last_error_message}"
-    raise HTTPException(status_code=503, detail=detail)
+    return _gateway_error(build_client_error, 503, detail)
 
 
 async def _execute_legacy(
@@ -493,6 +565,9 @@ async def _execute_legacy(
     make_stream: StreamFactory,
     collect_response: ResponseCollector,
     build_error_response: ErrorResponseBuilder,
+    build_client_error: Optional[ClientErrorBuilder] = None,
+    stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     """
     Legacy single-account path (Account System disabled): no failover.
@@ -504,7 +579,7 @@ async def _execute_legacy(
     account = request.app.state.account_manager.get_first_account()
     if not account.auth_manager:
         logger.error("No initialized accounts available (legacy mode)")
-        raise HTTPException(503, "No initialized accounts available")
+        return _gateway_error(build_client_error, 503, "No initialized accounts available")
 
     auth_manager = account.auth_manager
     model_cache = account.model_cache
@@ -515,7 +590,7 @@ async def _execute_legacy(
     try:
         kiro_payload = build_payload(conversation_id, profile_arn_for_payload)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return _gateway_error(build_client_error, 400, str(e))
 
     _log_kiro_payload(kiro_payload)
 
@@ -572,6 +647,8 @@ async def _execute_legacy(
             model_cache=model_cache,
             make_stream=make_stream,
             collect_response=collect_response,
+            stream_error_chunk=stream_error_chunk,
+            stream_headers=stream_headers,
         )
 
     except HTTPException as e:
@@ -588,7 +665,9 @@ async def _execute_legacy(
         logger.error(f"HTTP 500 - POST {endpoint} - {str(e)[:100]}")
         if debug_logger:
             debug_logger.flush_on_error(500, str(e))
-        raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
+        return _gateway_error(
+            build_client_error, 500, f"Internal Server Error: {str(e)}"
+        )
 
 
 def _log_kiro_payload(kiro_payload: Dict[str, Any]) -> None:
