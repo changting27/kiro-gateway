@@ -336,3 +336,48 @@ class TestClassifyErrorUpstreamIntermediary:
         Purpose: The intermediary rule must not change Kiro failover behavior.
         """
         assert classify_error(status_code, None) == ErrorType.RECOVERABLE
+
+
+class TestClassifyErrorQuota:
+    """Quota-exhausted accounts are RECOVERABLE so the request fails over."""
+
+    def test_overage_reason_is_recoverable(self):
+        """What it does: the real Kiro quota error (400 + OVERAGE_REQUEST_LIMIT_EXCEEDED).
+
+        Purpose: Before this fix it fell into the generic 400 FATAL branch and
+        never failed over to another account.
+        """
+        assert classify_error(400, "OVERAGE_REQUEST_LIMIT_EXCEEDED") == ErrorType.RECOVERABLE
+
+    def test_flag_alone_is_recoverable(self):
+        """What it does: a quota __type with no known reason."""
+        assert classify_error(400, "UNKNOWN", is_quota_exceeded=True) == ErrorType.RECOVERABLE
+
+    def test_monthly_request_count_402_is_recoverable(self):
+        """What it does: the legacy 402 quota error stays RECOVERABLE."""
+        assert classify_error(402, "MONTHLY_REQUEST_COUNT") == ErrorType.RECOVERABLE
+
+    @pytest.mark.parametrize("status_code", [400, 500, 422])
+    def test_quota_reason_recoverable_for_any_kiro_status(self, status_code):
+        """What it does: the quota rule runs before the status rules."""
+        assert classify_error(status_code, "MONTHLY_REQUEST_COUNT") == ErrorType.RECOVERABLE
+        assert classify_error(status_code, None, is_quota_exceeded=True) == ErrorType.RECOVERABLE
+
+    def test_intermediary_wins_over_quota_flag(self):
+        """What it does: the intermediary rule runs before the quota rule.
+
+        Purpose: All accounts share the network path; failover cannot help.
+        """
+        from kiro.kiro_errors import UPSTREAM_INTERMEDIARY_REASON
+
+        assert (
+            classify_error(400, UPSTREAM_INTERMEDIARY_REASON, is_quota_exceeded=True)
+            == ErrorType.FATAL
+        )
+
+    def test_non_quota_400s_unchanged(self):
+        """What it does: regression guard for the existing 400 FATAL branch."""
+        assert classify_error(400, None) == ErrorType.FATAL
+        assert classify_error(400, "CONTENT_LENGTH_EXCEEDS_THRESHOLD") == ErrorType.FATAL
+        assert classify_error(400, "OVERAGE_REQUEST_LIMIT") == ErrorType.FATAL
+        assert classify_error(400, "overage_request_limit_exceeded") == ErrorType.FATAL

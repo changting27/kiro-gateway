@@ -1017,3 +1017,175 @@ class TestErrorBodiesForIntermediary:
         assert status == 502
         assert body["error"]["code"] == 502
         assert body["error"]["type"] == "kiro_api_error"
+
+
+# Exact quota body captured from Kiro (HTTP 400) when an account ran out of quota.
+_QUOTA_PROBE_BODY = {
+    "__type": "com.amazon.kiro.runtimeservice#ServiceQuotaExceededException",
+    "message": "You have reached the limit for overages.",
+    "reason": "OVERAGE_REQUEST_LIMIT_EXCEEDED",
+}
+
+
+class TestQuotaExceededDetection:
+    """is_quota_exceeded flag on KiroErrorInfo."""
+
+    def test_probe_body_sets_quota_flag(self):
+        """What it does: parses the real captured quota body.
+
+        Purpose: OVERAGE_REQUEST_LIMIT_EXCEEDED must be recognized as quota
+        exhaustion so the account system can fail over.
+        """
+        info = enhance_kiro_error(dict(_QUOTA_PROBE_BODY))
+
+        assert info.is_quota_exceeded is True
+        assert info.reason == "OVERAGE_REQUEST_LIMIT_EXCEEDED"
+        assert "quota" in info.user_message
+        assert info.user_message == (
+            "Account quota exhausted (reason: OVERAGE_REQUEST_LIMIT_EXCEEDED). "
+            "This account has reached its usage limit for the current period."
+        )
+        assert info.original_message == "You have reached the limit for overages."
+        assert info.is_context_overflow is False
+
+    def test_type_only_body_sets_quota_flag(self):
+        """What it does: a body with only the quota __type (no reason).
+
+        Purpose: The __type suffix alone is enough; reason keeps its default.
+        """
+        info = enhance_kiro_error({
+            "__type": "com.amazon.kiro.runtimeservice#ServiceQuotaExceededException",
+            "message": "You have reached the limit for overages.",
+        })
+
+        assert info.is_quota_exceeded is True
+        assert info.reason == "UNKNOWN"
+        assert "quota" in info.user_message
+        assert "(reason: UNKNOWN)" in info.user_message
+
+    def test_bare_type_suffix_sets_quota_flag(self):
+        """What it does: __type equal to the bare suffix, no namespace."""
+        info = enhance_kiro_error({"__type": "ServiceQuotaExceededException"})
+
+        assert info.is_quota_exceeded is True
+
+    @pytest.mark.parametrize(
+        "type_value",
+        [
+            123,
+            None,
+            "com.amazon.kiro.runtimeservice#ValidationException",
+            "",
+            ["ServiceQuotaExceededException"],
+            "ServiceQuotaExceededExceptionX",
+        ],
+    )
+    def test_non_quota_type_does_not_set_flag(self, type_value):
+        """What it does: non-string or unrelated __type values.
+
+        Purpose: Only a string ending in the quota suffix counts; anything else
+        must not crash or trip the flag.
+        """
+        info = enhance_kiro_error({"__type": type_value, "message": "Bad request."})
+
+        assert info.is_quota_exceeded is False
+
+    def test_monthly_request_count_sets_flag_and_keeps_message(self):
+        """What it does: MONTHLY_REQUEST_COUNT is a quota reason.
+
+        Purpose: The flag is set while the existing user message is unchanged.
+        """
+        info = enhance_kiro_error({"message": "Monthly limit.", "reason": "MONTHLY_REQUEST_COUNT"})
+
+        assert info.is_quota_exceeded is True
+        assert info.user_message == "Monthly request limit exceeded. Account has reached its monthly quota."
+
+    def test_context_overflow_is_not_quota(self):
+        """What it does: CONTENT_LENGTH_EXCEEDS_THRESHOLD stays overflow only."""
+        info = enhance_kiro_error({
+            "message": "Input is too long.",
+            "reason": "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+        })
+
+        assert info.is_context_overflow is True
+        assert info.is_quota_exceeded is False
+
+    def test_context_overflow_wins_over_quota_type(self):
+        """What it does: overflow reason combined with the quota __type.
+
+        Purpose: Overflow drives client auto-compaction and is FATAL; it must
+        never be reclassified as quota exhaustion.
+        """
+        info = enhance_kiro_error({
+            "__type": "com.amazon.kiro.runtimeservice#ServiceQuotaExceededException",
+            "message": "Input is too long.",
+            "reason": "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+        })
+
+        assert info.is_context_overflow is True
+        assert info.is_quota_exceeded is False
+        assert info.user_message == "Model context limit reached. Conversation size exceeds model capacity."
+
+    @pytest.mark.parametrize(
+        "error_json",
+        [
+            {"message": "Bad model.", "reason": "INVALID_MODEL_ID"},
+            {"message": "Improperly formed request."},
+            {"message": "Something else.", "reason": "UNKNOWN"},
+            {"message": "You have reached the limit for overages."},
+        ],
+    )
+    def test_unrelated_errors_are_not_quota(self, error_json):
+        """What it does: other errors, including quota-like text without signals.
+
+        Purpose: Detection uses reason and __type only, never free text.
+        """
+        info = enhance_kiro_error(error_json)
+
+        assert info.is_quota_exceeded is False
+
+    def test_parse_upstream_error_propagates_quota_flag(self):
+        """What it does: the real body through the shared upstream parser."""
+        import json
+
+        from kiro.kiro_errors import parse_upstream_error
+
+        info = parse_upstream_error(
+            400, {"x-amzn-requestid": "abc"}, json.dumps(_QUOTA_PROBE_BODY)
+        )
+
+        assert info.is_quota_exceeded is True
+        assert info.reason == "OVERAGE_REQUEST_LIMIT_EXCEEDED"
+        assert info.is_upstream_intermediary is False
+
+    def test_intermediary_error_is_never_quota(self):
+        """What it does: an HTML proxy page that mentions the quota reason.
+
+        Purpose: Intermediary errors build their own KiroErrorInfo and must keep
+        is_quota_exceeded False so they stay FATAL.
+        """
+        from kiro.kiro_errors import parse_upstream_error
+
+        info = parse_upstream_error(
+            402,
+            {"content-type": "text/html"},
+            "<html>OVERAGE_REQUEST_LIMIT_EXCEEDED ServiceQuotaExceededException</html>",
+        )
+
+        assert info.is_upstream_intermediary is True
+        assert info.is_quota_exceeded is False
+
+    def test_dataclass_default_is_false(self):
+        """What it does: KiroErrorInfo defaults the new flag to False."""
+        info = KiroErrorInfo(reason="X", user_message="m", original_message="o")
+
+        assert info.is_quota_exceeded is False
+
+    def test_quota_constants(self):
+        """What it does: pins the public quota constants."""
+        from kiro.kiro_errors import QUOTA_EXCEEDED_REASONS, QUOTA_EXCEEDED_TYPE_SUFFIX
+
+        assert QUOTA_EXCEEDED_REASONS == frozenset(
+            {"OVERAGE_REQUEST_LIMIT_EXCEEDED", "MONTHLY_REQUEST_COUNT"}
+        )
+        assert QUOTA_EXCEEDED_TYPE_SUFFIX == "ServiceQuotaExceededException"

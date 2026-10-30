@@ -31,7 +31,7 @@ requests that will fail on all accounts.
 from enum import Enum
 from typing import Optional
 
-from kiro.kiro_errors import UPSTREAM_INTERMEDIARY_REASON
+from kiro.kiro_errors import QUOTA_EXCEEDED_REASONS, UPSTREAM_INTERMEDIARY_REASON
 
 
 class ErrorType(Enum):
@@ -48,14 +48,23 @@ class ErrorType(Enum):
     RECOVERABLE = "recoverable"
 
 
-def classify_error(status_code: int, reason: Optional[str]) -> ErrorType:
+def classify_error(
+    status_code: int,
+    reason: Optional[str],
+    is_quota_exceeded: bool = False,
+) -> ErrorType:
     """
     Classify Kiro API error for failover decision.
     
     Determines whether an error is account-specific (RECOVERABLE) or
     request-specific (FATAL) based on HTTP status code and error reason.
+
+    Rules are checked in this order: the intermediary rule, then the quota
+    rule, then the status-code rules below.
     
     RECOVERABLE errors (try next account):
+    - Any status + quota exhausted: is_quota_exceeded is True or the reason is
+      in QUOTA_EXCEEDED_REASONS (e.g. 400 + OVERAGE_REQUEST_LIMIT_EXCEEDED)
     - 400 + INVALID_MODEL_ID: Could be invalid model or insufficient subscription
     - 402: Payment required (monthly quota exceeded, billing issues)
     - 403: Token expired/invalid
@@ -72,12 +81,18 @@ def classify_error(status_code: int, reason: Optional[str]) -> ErrorType:
     Args:
         status_code: HTTP status code from Kiro API
         reason: Error reason from Kiro API response (may be None)
+        is_quota_exceeded: True when the parsed error marks the account's quota
+            as exhausted (see KiroErrorInfo.is_quota_exceeded)
     
     Returns:
         ErrorType.RECOVERABLE if should try next account
         ErrorType.FATAL if should return error to client
     
     Examples:
+        >>> classify_error(400, "OVERAGE_REQUEST_LIMIT_EXCEEDED")
+        ErrorType.RECOVERABLE
+        >>> classify_error(400, "UNKNOWN", is_quota_exceeded=True)
+        ErrorType.RECOVERABLE
         >>> classify_error(400, "INVALID_MODEL_ID")
         ErrorType.RECOVERABLE
         >>> classify_error(402, "MONTHLY_REQUEST_COUNT")
@@ -90,6 +105,8 @@ def classify_error(status_code: int, reason: Optional[str]) -> ErrorType:
         ErrorType.FATAL
         >>> classify_error(400, None)
         ErrorType.FATAL
+        >>> classify_error(400, "UPSTREAM_INTERMEDIARY", is_quota_exceeded=True)
+        ErrorType.FATAL
         >>> classify_error(422, None)
         ErrorType.FATAL
         >>> classify_error(500, None)
@@ -100,6 +117,12 @@ def classify_error(status_code: int, reason: Optional[str]) -> ErrorType:
     # account is healthy, so it must not be penalized by the circuit breaker.
     if reason == UPSTREAM_INTERMEDIARY_REASON:
         return ErrorType.FATAL
+
+    # RECOVERABLE: This account's quota is exhausted. Kiro returns 400 +
+    # OVERAGE_REQUEST_LIMIT_EXCEEDED, which would otherwise hit the generic 400
+    # FATAL branch below; other accounts may still have quota left.
+    if is_quota_exceeded or reason in QUOTA_EXCEEDED_REASONS:
+        return ErrorType.RECOVERABLE
 
     # RECOVERABLE: Payment required (quota/billing issues)
     # Kiro API returns 402 for MONTHLY_REQUEST_COUNT

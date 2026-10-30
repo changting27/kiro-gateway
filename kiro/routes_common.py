@@ -509,11 +509,20 @@ async def _execute_with_account_system(
                 f"(reason: {error_info.reason})"
             )
 
-            error_type = classify_error(response.status_code, error_reason)
+            error_type = classify_error(
+                response.status_code,
+                error_reason,
+                is_quota_exceeded=error_info.is_quota_exceeded,
+            )
 
             if error_type == ErrorType.FATAL:
                 await account_manager.report_failure(
-                    account.id, model, error_type, response.status_code, error_reason
+                    account.id,
+                    model,
+                    error_type,
+                    response.status_code,
+                    error_reason,
+                    is_quota_exceeded=error_info.is_quota_exceeded,
                 )
                 logger.warning(
                     f"HTTP {response.status_code} - POST {endpoint} - {last_error_message[:100]}"
@@ -528,8 +537,18 @@ async def _execute_with_account_system(
                 return JSONResponse(status_code=overflow_status, content=error_body)
 
             # RECOVERABLE - try next account.
+            if error_info.is_quota_exceeded:
+                logger.warning(
+                    f"Account {account.id} quota exhausted "
+                    f"(reason: {error_reason}), trying next account"
+                )
             await account_manager.report_failure(
-                account.id, model, error_type, response.status_code, error_reason
+                account.id,
+                model,
+                error_type,
+                response.status_code,
+                error_reason,
+                is_quota_exceeded=error_info.is_quota_exceeded,
             )
             if len(all_accounts) == 1:
                 break

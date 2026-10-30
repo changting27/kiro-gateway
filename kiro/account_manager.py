@@ -776,7 +776,8 @@ class AccountManager:
         model: str,
         error_type: ErrorType,
         status_code: int,
-        reason: Optional[str]
+        reason: Optional[str],
+        is_quota_exceeded: bool = False,
     ) -> None:
         """
         Report failed request (update failures, stats, failover).
@@ -787,6 +788,8 @@ class AccountManager:
             error_type: Error classification (FATAL or RECOVERABLE)
             status_code: HTTP status code
             reason: Error reason from Kiro API
+            is_quota_exceeded: True when the error means this account's quota
+                is exhausted. Currently accounted like any RECOVERABLE failure.
         """
         async with self._lock:
             account = self._accounts.get(account_id)

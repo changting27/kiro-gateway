@@ -67,6 +67,16 @@ INTERMEDIARY_CLIENT_STATUS_CODE: int = 502
 # Number of characters of the intermediary body kept for debug logging only.
 _INTERMEDIARY_BODY_SNIPPET_LENGTH: int = 200
 
+# Kiro reasons meaning the account has used up its quota for the current period.
+# Such errors are account-specific, so account classification fails over on them.
+QUOTA_EXCEEDED_REASONS: frozenset = frozenset(
+    {"OVERAGE_REQUEST_LIMIT_EXCEEDED", "MONTHLY_REQUEST_COUNT"}
+)
+
+# Suffix of the AWS JSON-protocol "__type" field for quota exhaustion, e.g.
+# "com.amazon.kiro.runtimeservice#ServiceQuotaExceededException".
+QUOTA_EXCEEDED_TYPE_SUFFIX: str = "ServiceQuotaExceededException"
+
 
 @dataclass
 class KiroErrorInfo:
@@ -88,12 +98,17 @@ class KiroErrorInfo:
             network intermediary (reverse proxy, firewall, captive portal) rather
             than by the Kiro/AWS service. The original status code is then not a
             statement about the request or model, so builders remap it.
+        is_quota_exceeded: True when the account has exhausted its quota: the
+            reason is in QUOTA_EXCEEDED_REASONS or the JSON "__type" ends with
+            QUOTA_EXCEEDED_TYPE_SUFFIX. Never set together with
+            is_context_overflow, which takes precedence.
     """
     reason: str
     user_message: str
     original_message: str
     is_context_overflow: bool = False
     is_upstream_intermediary: bool = False
+    is_quota_exceeded: bool = False
 
 
 def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
@@ -125,6 +140,13 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
         >>> error_info = enhance_kiro_error(error_json)
         >>> print(error_info.user_message)
         "Something went wrong. (reason: UNKNOWN_REASON)"
+
+    Example (quota exhausted):
+        >>> error_json = {"message": "You have reached the limit for overages.",
+        ...               "reason": "OVERAGE_REQUEST_LIMIT_EXCEEDED"}
+        >>> error_info = enhance_kiro_error(error_json)
+        >>> print(error_info.is_quota_exceeded)
+        True
     """
     # Extract original message and reason from Kiro API response
     # Handle None values explicitly (preserve empty strings)
@@ -136,6 +158,33 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
     if reason is None:
         reason = "UNKNOWN"
     
+    # Detect context-window overflow. Kiro signals this primarily via the reason
+    # code, but older/edge responses only carry it in the free-text message, so we
+    # add a conservative text fallback (only when the reason is unknown) to avoid
+    # false positives on unrelated errors.
+    is_context_overflow = reason == "CONTENT_LENGTH_EXCEEDS_THRESHOLD"
+    if not is_context_overflow and reason == "UNKNOWN":
+        lowered = original_message.lower()
+        if (
+            "content length exceeds" in lowered
+            or "exceeds threshold" in lowered
+            or "input is too long" in lowered
+            or "prompt is too long" in lowered
+        ):
+            is_context_overflow = True
+
+    # Detect quota exhaustion from the reason code or the AWS "__type" field.
+    # Context overflow wins: it is a request problem that fails on every account.
+    error_type = error_json.get("__type")
+    has_quota_type = isinstance(error_type, str) and error_type.endswith(
+        QUOTA_EXCEEDED_TYPE_SUFFIX
+    )
+    is_quota_exceeded = not is_context_overflow and (
+        reason in QUOTA_EXCEEDED_REASONS or has_quota_type
+    )
+    if is_quota_exceeded:
+        logger.debug(f"Kiro error classified as quota exhausted (reason: {reason})")
+
     # Map known reasons to user-friendly messages
     if reason == "CONTENT_LENGTH_EXCEEDS_THRESHOLD":
         # Context limit exceeded - conversation is too long
@@ -144,6 +193,13 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
     elif reason == "MONTHLY_REQUEST_COUNT":
         # Monthly request limit exceeded - account quota exhausted
         user_message = "Monthly request limit exceeded. Account has reached its monthly quota."
+
+    elif is_quota_exceeded:
+        # Overage limit or a quota __type without a dedicated message
+        user_message = (
+            f"Account quota exhausted (reason: {reason}). "
+            f"This account has reached its usage limit for the current period."
+        )
     
     elif reason == "INVALID_MODEL_ID":
         # Invalid model name or subscription tier insufficient
@@ -170,26 +226,12 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
         else:
             user_message = original_message
     
-    # Detect context-window overflow. Kiro signals this primarily via the reason
-    # code, but older/edge responses only carry it in the free-text message, so we
-    # add a conservative text fallback (only when the reason is unknown) to avoid
-    # false positives on unrelated errors.
-    is_context_overflow = reason == "CONTENT_LENGTH_EXCEEDS_THRESHOLD"
-    if not is_context_overflow and reason == "UNKNOWN":
-        lowered = original_message.lower()
-        if (
-            "content length exceeds" in lowered
-            or "exceeds threshold" in lowered
-            or "input is too long" in lowered
-            or "prompt is too long" in lowered
-        ):
-            is_context_overflow = True
-
     return KiroErrorInfo(
         reason=reason,
         user_message=user_message,
         original_message=original_message,
         is_context_overflow=is_context_overflow,
+        is_quota_exceeded=is_quota_exceeded,
     )
 
 
