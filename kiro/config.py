@@ -745,6 +745,31 @@ ACCOUNT_PROBABILISTIC_RETRY_CHANCE: float = float(os.getenv("ACCOUNT_PROBABILIST
 ACCOUNT_CACHE_TTL: int = int(os.getenv("ACCOUNT_CACHE_TTL", "43200"))
 
 # ==================================================================================================
+# Account Quota Settings
+# ==================================================================================================
+
+# Interval in seconds for background usage polling of every account (0 disables polling)
+ACCOUNT_USAGE_POLL_INTERVAL: int = max(
+    0, int(os.getenv("ACCOUNT_USAGE_POLL_INTERVAL", "600"))
+)
+
+# Minimum seconds between real-request probes of a "blocked" account
+# (quota error but monthly cap not confirmed reached, e.g. a stage limit)
+ACCOUNT_QUOTA_PROBE_INTERVAL: int = max(
+    60, int(os.getenv("ACCOUNT_QUOTA_PROBE_INTERVAL", "3600"))
+)
+
+# Extra seconds an "exhausted" account stays parked after its reported reset time
+ACCOUNT_QUOTA_RESET_GRACE: int = max(
+    0, int(os.getenv("ACCOUNT_QUOTA_RESET_GRACE", "300"))
+)
+
+# Upper bound in seconds for one request's multi-account failover loop
+ACCOUNT_FAILOVER_MAX_SECONDS: int = max(
+    10, int(os.getenv("ACCOUNT_FAILOVER_MAX_SECONDS", "120"))
+)
+
+# ==================================================================================================
 # State Persistence Settings
 # ==================================================================================================
 

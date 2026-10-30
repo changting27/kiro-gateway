@@ -1424,3 +1424,82 @@ class TestDescribeGenerateAssistantResponsePathOverride:
 
         with patch.object(config_module, "KIRO_GENERATE_ASSISTANT_RESPONSE_PATH", "/"):
             assert config_module.describe_generate_assistant_response_path_override() is None
+
+
+class TestAccountQuotaConfig:
+    """Tests for quota-aware account pool settings."""
+
+    _NAMES = (
+        "ACCOUNT_USAGE_POLL_INTERVAL",
+        "ACCOUNT_QUOTA_PROBE_INTERVAL",
+        "ACCOUNT_QUOTA_RESET_GRACE",
+        "ACCOUNT_FAILOVER_MAX_SECONDS",
+    )
+
+    def test_account_quota_defaults(self) -> None:
+        """
+        What it does: Reloads config without the quota variables set.
+        Purpose: Defaults are 600 / 3600 / 300 / 120 seconds.
+        """
+        import importlib
+        import kiro.config as config_module
+
+        with patch.dict(os.environ, {}, clear=False), patch("dotenv.load_dotenv"):
+            for name in self._NAMES:
+                os.environ.pop(name, None)
+            importlib.reload(config_module)
+
+            assert config_module.ACCOUNT_USAGE_POLL_INTERVAL == 600
+            assert config_module.ACCOUNT_QUOTA_PROBE_INTERVAL == 3600
+            assert config_module.ACCOUNT_QUOTA_RESET_GRACE == 300
+            assert config_module.ACCOUNT_FAILOVER_MAX_SECONDS == 120
+
+        importlib.reload(config_module)
+
+    def test_account_quota_clamps(self) -> None:
+        """
+        What it does: Sets values below each minimum.
+        Purpose: Clamps keep the probe interval >= 60, failover >= 10, others >= 0.
+        """
+        import importlib
+        import kiro.config as config_module
+
+        env = {
+            "ACCOUNT_USAGE_POLL_INTERVAL": "-1",
+            "ACCOUNT_QUOTA_PROBE_INTERVAL": "5",
+            "ACCOUNT_QUOTA_RESET_GRACE": "-30",
+            "ACCOUNT_FAILOVER_MAX_SECONDS": "1",
+        }
+        with patch.dict(os.environ, env), patch("dotenv.load_dotenv"):
+            importlib.reload(config_module)
+
+            assert config_module.ACCOUNT_USAGE_POLL_INTERVAL == 0
+            assert config_module.ACCOUNT_QUOTA_PROBE_INTERVAL == 60
+            assert config_module.ACCOUNT_QUOTA_RESET_GRACE == 0
+            assert config_module.ACCOUNT_FAILOVER_MAX_SECONDS == 10
+
+        importlib.reload(config_module)
+
+    def test_account_quota_custom_values(self) -> None:
+        """
+        What it does: Sets valid custom values, including 0 to disable polling.
+        Purpose: Values at or above the minimums pass through unchanged.
+        """
+        import importlib
+        import kiro.config as config_module
+
+        env = {
+            "ACCOUNT_USAGE_POLL_INTERVAL": "0",
+            "ACCOUNT_QUOTA_PROBE_INTERVAL": "60",
+            "ACCOUNT_QUOTA_RESET_GRACE": "0",
+            "ACCOUNT_FAILOVER_MAX_SECONDS": "45",
+        }
+        with patch.dict(os.environ, env), patch("dotenv.load_dotenv"):
+            importlib.reload(config_module)
+
+            assert config_module.ACCOUNT_USAGE_POLL_INTERVAL == 0
+            assert config_module.ACCOUNT_QUOTA_PROBE_INTERVAL == 60
+            assert config_module.ACCOUNT_QUOTA_RESET_GRACE == 0
+            assert config_module.ACCOUNT_FAILOVER_MAX_SECONDS == 45
+
+        importlib.reload(config_module)

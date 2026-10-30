@@ -35,10 +35,12 @@ Key features:
 import asyncio
 import hashlib
 import json
+import math
 import os
 import random
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -56,6 +58,8 @@ from kiro.config import (
     ACCOUNT_MAX_BACKOFF_MULTIPLIER,
     ACCOUNT_PROBABILISTIC_RETRY_CHANCE,
     ACCOUNT_CACHE_TTL,
+    ACCOUNT_QUOTA_PROBE_INTERVAL,
+    ACCOUNT_QUOTA_RESET_GRACE,
     STATE_SAVE_INTERVAL_SECONDS,
     FALLBACK_MODELS,
     DEFAULT_MAX_INPUT_TOKENS,
@@ -63,6 +67,62 @@ from kiro.config import (
 from kiro.utils import get_kiro_headers
 from kiro.account_errors import ErrorType
 from kiro.http_client import KiroHttpClient
+from kiro.usage_limits import UsageLimitsError, UsageSnapshot, fetch_usage_limits
+
+
+# Quota states. Independent of the circuit breaker (failures/last_failure_time).
+QUOTA_HEALTHY = "healthy"
+QUOTA_EXHAUSTED = "exhausted"  # Monthly cap reached, parked until quota_until
+QUOTA_BLOCKED = "blocked"  # Quota error, cap not confirmed; probed once per interval
+_QUOTA_STATES = (QUOTA_HEALTHY, QUOTA_EXHAUSTED, QUOTA_BLOCKED)
+
+
+def _load_quota_state(value: object) -> str:
+    """
+    Validate a quota_state value read from state.json.
+    
+    Args:
+        value: Raw value from state.json
+    
+    Returns:
+        The value if it is a known quota state, else QUOTA_HEALTHY
+    """
+    if isinstance(value, str) and value in _QUOTA_STATES:
+        return value
+    return QUOTA_HEALTHY
+
+
+def _load_timestamp(value: object) -> float:
+    """
+    Validate an epoch timestamp read from state.json.
+    
+    Args:
+        value: Raw value from state.json
+    
+    Returns:
+        The value as float if it is a finite non-negative number (bool rejected), else 0.0
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    if not math.isfinite(value) or value < 0:
+        return 0.0
+    return float(value)
+
+
+def _format_utc(timestamp: float) -> Optional[str]:
+    """
+    Format an epoch timestamp as "YYYY-MM-DD HH:MM UTC".
+    
+    Args:
+        timestamp: Epoch seconds
+    
+    Returns:
+        Formatted string, or None if the timestamp is out of range
+    """
+    try:
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _format_duration(seconds: float) -> str:
@@ -124,6 +184,11 @@ class Account:
         last_failure_time: Timestamp of last failure
         models_cached_at: Timestamp of last model cache update
         stats: Usage statistics
+        quota_state: QUOTA_HEALTHY, QUOTA_EXHAUSTED or QUOTA_BLOCKED
+        quota_until: End of the exhausted park (reset time + grace)
+        last_probe_at: Timestamp of the last probe or quota failure (blocked state)
+        usage_snapshot: Last known usage limits snapshot
+        probe_in_flight: A probe request is running (runtime only, not persisted)
     """
     id: str
     auth_manager: Optional[KiroAuthManager] = None
@@ -133,6 +198,11 @@ class Account:
     last_failure_time: float = 0.0
     models_cached_at: float = 0.0
     stats: AccountStats = field(default_factory=AccountStats)
+    quota_state: str = QUOTA_HEALTHY
+    quota_until: float = 0.0
+    last_probe_at: float = 0.0
+    usage_snapshot: Optional[UsageSnapshot] = None
+    probe_in_flight: bool = False
 
 
 @dataclass
@@ -336,6 +406,17 @@ class AccountManager:
                         successful_requests=stats_data.get("successful_requests", 0),
                         failed_requests=stats_data.get("failed_requests", 0)
                     )
+                    
+                    # Quota fields are validated one by one so a bad value falls back
+                    # to its default instead of dropping the whole state file
+                    account.quota_state = _load_quota_state(data.get("quota_state"))
+                    account.quota_until = _load_timestamp(data.get("quota_until"))
+                    account.last_probe_at = _load_timestamp(data.get("last_probe_at"))
+                    snapshot_data = data.get("usage_snapshot")
+                    account.usage_snapshot = (
+                        UsageSnapshot.from_dict(snapshot_data)
+                        if isinstance(snapshot_data, dict) else None
+                    )
             
             logger.info(f"Loaded state: {len(self._model_to_accounts)} model mappings, {len(self._accounts)} accounts")
         
@@ -359,7 +440,13 @@ class AccountManager:
                         "total_requests": account.stats.total_requests,
                         "successful_requests": account.stats.successful_requests,
                         "failed_requests": account.stats.failed_requests
-                    }
+                    },
+                    "quota_state": account.quota_state,
+                    "quota_until": account.quota_until,
+                    "last_probe_at": account.last_probe_at,
+                    "usage_snapshot": (
+                        account.usage_snapshot.to_dict() if account.usage_snapshot else None
+                    ),
                 }
                 for account_id, account in self._accounts.items()
             },
@@ -679,6 +766,19 @@ class AccountManager:
                 if exclude_accounts and account_id in exclude_accounts:
                     continue
                 
+                # Quota state (independent of the Circuit Breaker)
+                now = time.time()
+                if account.quota_state == QUOTA_EXHAUSTED:
+                    if now < account.quota_until:
+                        continue
+                    # Reset time passed: probe it on this pass
+                    logger.info(f"Quota reset time passed for {account_id}, probing")
+                    account.quota_state = QUOTA_BLOCKED
+                    account.last_probe_at = 0.0
+                    self._dirty = True
+                if account.quota_state == QUOTA_BLOCKED and not self._is_probe_due(account, now):
+                    continue
+                
                 # Check Circuit Breaker (Half-Open state with exponential backoff)
                 if account.failures > 0:
                     time_since_failure = time.time() - account.last_failure_time
@@ -721,10 +821,78 @@ class AccountManager:
                 
                 # No model validation - let Kiro API decide (gateway, not gatekeeper)
                 # Account is suitable!
+                if account.quota_state == QUOTA_BLOCKED:
+                    self._mark_probe(account, now)
+                return account
+            
+            # Nothing selectable: probe the blocked account waiting longest
+            now = time.time()
+            candidates = sorted(
+                (
+                    account for account in self._accounts.values()
+                    if account.quota_state == QUOTA_BLOCKED
+                    and not (exclude_accounts and account.id in exclude_accounts)
+                    and not self._is_probe_busy(account, now)
+                ),
+                key=lambda account: account.last_probe_at,
+            )
+            for account in candidates:
+                if account.auth_manager is None:
+                    success = await self._initialize_account(account.id)
+                    if not success:
+                        account.failures += 1
+                        self._dirty = True
+                        continue
+                self._mark_probe(account, now)
                 return account
             
             # All accounts unavailable
             return None
+    
+    def _is_probe_busy(self, account: Account, now: float) -> bool:
+        """
+        Check whether a blocked account's probe slot is taken.
+        
+        A slot older than ACCOUNT_QUOTA_PROBE_INTERVAL is stale and counts as free,
+        so a probe that never reported back cannot park the account forever.
+        
+        Args:
+            account: Account to check
+            now: Current timestamp
+        
+        Returns:
+            True if a non-stale probe is in flight
+        """
+        return account.probe_in_flight and now - account.last_probe_at < ACCOUNT_QUOTA_PROBE_INTERVAL
+    
+    def _is_probe_due(self, account: Account, now: float) -> bool:
+        """
+        Check whether a blocked account may be probed in the normal selection pass.
+        
+        Args:
+            account: Blocked account
+            now: Current timestamp
+        
+        Returns:
+            True if no live probe runs and the probe interval has passed
+        """
+        return (
+            not self._is_probe_busy(account, now)
+            and now - account.last_probe_at >= ACCOUNT_QUOTA_PROBE_INTERVAL
+        )
+    
+    def _mark_probe(self, account: Account, now: float) -> None:
+        """
+        Mark a blocked account as probing (call with the lock held).
+        
+        Args:
+            account: Blocked account chosen for a request
+            now: Current timestamp
+        """
+        account.probe_in_flight = True
+        account.last_probe_at = now
+        self._dirty = True
+        logger.info(f"Probing quota-blocked account {account.id}")
     
     async def report_success(self, account_id: str, model: str) -> None:
         """
@@ -743,6 +911,13 @@ class AccountManager:
             if account.failures > 0:
                 account.failures = 0
                 self._dirty = True
+            
+            # A successful request proves the quota is available
+            if account.quota_state != QUOTA_HEALTHY:
+                logger.info(f"Account {account_id} quota state: {QUOTA_HEALTHY} (request succeeded)")
+            account.quota_state = QUOTA_HEALTHY
+            account.quota_until = 0.0
+            account.probe_in_flight = False
             
             # Update stats
             account.stats.total_requests += 1
@@ -789,7 +964,8 @@ class AccountManager:
             status_code: HTTP status code
             reason: Error reason from Kiro API
             is_quota_exceeded: True when the error means this account's quota
-                is exhausted. Currently accounted like any RECOVERABLE failure.
+                is exhausted. Only stats are updated and the account is pre-marked
+                blocked; the caller runs handle_quota_exceeded() next to refine it.
         """
         async with self._lock:
             account = self._accounts.get(account_id)
@@ -800,10 +976,31 @@ class AccountManager:
             # Account is healthy, model is just not available on this account
             # Log for user visibility but don't penalize account statistics
             if reason == "INVALID_MODEL_ID":
+                account.probe_in_flight = False
                 account.stats.total_requests += 1
                 self._dirty = True
                 logger.warning(
                     f"Model '{model}' not available on account {account_id}: "
+                    f"status={status_code}, reason={reason}"
+                )
+                return
+            
+            # Any finished request releases the probe slot
+            account.probe_in_flight = False
+            
+            # Quota errors are not Circuit Breaker failures: update stats only
+            if is_quota_exceeded:
+                account.stats.total_requests += 1
+                account.stats.failed_requests += 1
+                now = time.time()
+                # Pre-mark blocked so concurrent requests skip this account until
+                # handle_quota_exceeded() refines the state (keep an active park)
+                if not (account.quota_state == QUOTA_EXHAUSTED and account.quota_until > now):
+                    account.quota_state = QUOTA_BLOCKED
+                    account.last_probe_at = now
+                self._dirty = True
+                logger.warning(
+                    f"Account {account_id} quota exceeded: "
                     f"status={status_code}, reason={reason}"
                 )
                 return
@@ -831,6 +1028,103 @@ class AccountManager:
             # GLOBAL STICKY: Do NOT change _current_account_index on failure
             # It only changes on success (GLOBAL sticky behavior)
             # Failover happens through exclude_accounts in get_next_account()
+    
+    async def handle_quota_exceeded(self, account_id: str) -> None:
+        """
+        Query usage limits after a quota error and set the account's quota state.
+        
+        The usage query runs outside the lock; the result is applied under it.
+        
+        Args:
+            account_id: Account ID that returned a quota error
+        """
+        async with self._lock:
+            account = self._accounts.get(account_id)
+            if account is None:
+                return
+            auth_manager = account.auth_manager
+        
+        snapshot: Optional[UsageSnapshot] = None
+        if auth_manager is not None:
+            try:
+                snapshot = await fetch_usage_limits(auth_manager)
+            except UsageLimitsError as e:
+                logger.warning(f"Usage limits query failed for account {account_id}: {e}")
+        
+        async with self._lock:
+            account = self._accounts.get(account_id)
+            if account is None:
+                return
+            self._apply_quota_result(account, snapshot, time.time())
+    
+    def _apply_quota_result(
+        self,
+        account: Account,
+        snapshot: Optional[UsageSnapshot],
+        now: float,
+    ) -> None:
+        """
+        Set quota state from a usage snapshot (call with the lock held).
+        
+        Exhausted with a future reset time parks the account until reset + grace.
+        Anything else (below cap, query failed, reset unknown or past) blocks it.
+        
+        Args:
+            account: Account that returned a quota error
+            snapshot: Usage snapshot, or None if the query failed
+            now: Current timestamp
+        """
+        reset_at = snapshot.next_reset_at if snapshot is not None else None
+        if snapshot is not None and snapshot.is_exhausted and reset_at is not None and reset_at > now:
+            account.quota_state = QUOTA_EXHAUSTED
+            account.quota_until = reset_at + ACCOUNT_QUOTA_RESET_GRACE
+        else:
+            account.quota_state = QUOTA_BLOCKED
+            account.last_probe_at = now
+        
+        account.probe_in_flight = False
+        if snapshot is not None:
+            account.usage_snapshot = snapshot
+        self._dirty = True
+        
+        details = []
+        if snapshot is not None:
+            details.append(f"usage {snapshot.current_usage:g}/{snapshot.total_cap:g}")
+        reset_text = _format_utc(reset_at) if reset_at is not None else None
+        if reset_text:
+            details.append(f"resets {reset_text}")
+        suffix = f" ({', '.join(details)})" if details else " (usage unknown)"
+        logger.info(f"Account {account.id} quota state: {account.quota_state}{suffix}")
+    
+    def get_earliest_recovery(self, now: float) -> Optional[float]:
+        """
+        Get the earliest time a quota-limited account may become usable.
+        
+        Args:
+            now: Current timestamp
+        
+        Returns:
+            Earliest of quota_until (exhausted) and last_probe_at + probe interval
+            (blocked), never earlier than now. None if all accounts are healthy.
+        """
+        times = []
+        for account in self._accounts.values():
+            if account.quota_state == QUOTA_EXHAUSTED:
+                times.append(account.quota_until)
+            elif account.quota_state == QUOTA_BLOCKED:
+                times.append(account.last_probe_at + ACCOUNT_QUOTA_PROBE_INTERVAL)
+        if not times:
+            return None
+        return max(now, min(times))
+    
+    def has_quota_limited_accounts(self) -> bool:
+        """
+        Check whether any account is quota-limited.
+        
+        Returns:
+            True if any account is not QUOTA_HEALTHY
+        """
+        return any(account.quota_state != QUOTA_HEALTHY for account in self._accounts.values())
     
     def get_first_account(self) -> Account:
         """

@@ -23,8 +23,12 @@ from kiro.account_manager import (
     AccountStats,
     ModelAccountList,
     AccountManager,
+    QUOTA_BLOCKED,
+    QUOTA_EXHAUSTED,
+    QUOTA_HEALTHY,
     _format_duration
 )
+from kiro.usage_limits import UsageLimitsError, UsageSnapshot
 from kiro.account_errors import ErrorType
 from kiro.auth import KiroAuthManager, AuthType
 from kiro.cache import ModelInfoCache
@@ -715,6 +719,149 @@ class TestAccountManagerLoadState:
         
         assert len(manager._model_to_accounts) == 0
 
+
+
+    @pytest.mark.asyncio
+    async def test_load_legacy_state_defaults_healthy(self, tmp_path):
+        """
+        What it does: Loads a state.json written before quota tracking existed.
+        Purpose: Legacy files load with healthy defaults and keep all other state.
+        """
+        state_data = {
+            "current_account_index": 1,
+            "accounts": {
+                "acc0": {
+                    "failures": 2,
+                    "last_failure_time": 1700000000.0,
+                    "models_cached_at": 1700000100.0,
+                    "stats": {"total_requests": 10, "successful_requests": 8, "failed_requests": 2},
+                }
+            },
+            "model_to_accounts": {"claude-sonnet-4.5": {"accounts": ["acc0"]}},
+        }
+        state_file = tmp_path / "state.json"
+        state_file.write_text(json.dumps(state_data))
+        manager = AccountManager(credentials_file=str(tmp_path / "c.json"), state_file=str(state_file))
+        manager._accounts["acc0"] = Account(id="acc0")
+
+        await manager.load_state()
+
+        account = manager._accounts["acc0"]
+        assert account.quota_state == QUOTA_HEALTHY
+        assert account.quota_until == 0.0
+        assert account.last_probe_at == 0.0
+        assert account.usage_snapshot is None
+        assert account.probe_in_flight is False
+        assert account.failures == 2
+        assert account.stats.total_requests == 10
+        assert manager._model_to_accounts["claude-sonnet-4.5"].accounts == ["acc0"]
+
+    @pytest.mark.asyncio
+    async def test_quota_fields_round_trip(self, tmp_path):
+        """
+        What it does: Saves quota fields and loads them into a fresh manager.
+        Purpose: Quota state survives restarts; probe_in_flight does not persist.
+        """
+        state_file = tmp_path / "state.json"
+        snap = UsageSnapshot(
+            current_usage=700.0, usage_limit=700.0, overage_cap=0.0,
+            overage_enabled=False, next_reset_at=1800086400.0,
+            user_id_hash="abc123", fetched_at=1800000000.0,
+        )
+        manager = AccountManager(credentials_file=str(tmp_path / "c.json"), state_file=str(state_file))
+        manager._accounts["acc0"] = Account(
+            id="acc0", quota_state=QUOTA_EXHAUSTED, quota_until=1800086700.0,
+            last_probe_at=1799990000.0, usage_snapshot=snap, probe_in_flight=True,
+        )
+        manager._accounts["acc1"] = Account(id="acc1")
+        await manager._save_state()
+
+        saved = json.loads(state_file.read_text())
+        assert saved["accounts"]["acc0"]["quota_state"] == QUOTA_EXHAUSTED
+        assert saved["accounts"]["acc0"]["usage_snapshot"] == snap.to_dict()
+        assert saved["accounts"]["acc1"]["usage_snapshot"] is None
+        assert "probe_in_flight" not in saved["accounts"]["acc0"]
+
+        loaded = AccountManager(credentials_file=str(tmp_path / "c.json"), state_file=str(state_file))
+        loaded._accounts["acc0"] = Account(id="acc0")
+        loaded._accounts["acc1"] = Account(id="acc1")
+        await loaded.load_state()
+
+        account = loaded._accounts["acc0"]
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == 1800086700.0
+        assert account.last_probe_at == 1799990000.0
+        assert account.usage_snapshot == snap
+        assert account.probe_in_flight is False
+        assert loaded._accounts["acc1"].quota_state == QUOTA_HEALTHY
+        assert loaded._accounts["acc1"].usage_snapshot is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_state", ["throttled", "", 1, None, ["blocked"]])
+    async def test_unknown_quota_state_becomes_healthy(self, tmp_path, bad_state):
+        """
+        What it does: Loads an unknown or non-string quota_state.
+        Purpose: Unknown values fall back to healthy instead of failing the load.
+        """
+        state_file = tmp_path / "state.json"
+        state_file.write_text(json.dumps({
+            "current_account_index": 0,
+            "accounts": {"acc0": {"quota_state": bad_state}},
+            "model_to_accounts": {},
+        }))
+        manager = AccountManager(credentials_file=str(tmp_path / "c.json"), state_file=str(state_file))
+        manager._accounts["acc0"] = Account(id="acc0")
+
+        await manager.load_state()
+
+        assert manager._accounts["acc0"].quota_state == QUOTA_HEALTHY
+
+    @pytest.mark.asyncio
+    async def test_bad_quota_field_types_keep_other_state(self, tmp_path):
+        """
+        What it does: Loads wrongly typed quota fields next to valid legacy state.
+        Purpose: One bad field must not drop stats, failures or model mappings.
+        """
+        state_file = tmp_path / "state.json"
+        state_file.write_text(json.dumps({
+            "current_account_index": 0,
+            "accounts": {
+                "acc0": {
+                    "failures": 3,
+                    "stats": {"total_requests": 7, "successful_requests": 5, "failed_requests": 2},
+                    "quota_state": QUOTA_BLOCKED,
+                    "quota_until": "tomorrow",
+                    "last_probe_at": True,
+                    "usage_snapshot": {"current": "x"},
+                },
+                "acc1": {
+                    "quota_state": QUOTA_EXHAUSTED,
+                    "quota_until": -5,
+                    "last_probe_at": [1],
+                    "usage_snapshot": "not-a-dict",
+                },
+            },
+            "model_to_accounts": {"claude-sonnet-4.5": {"accounts": ["acc0", "acc1"]}},
+        }))
+        manager = AccountManager(credentials_file=str(tmp_path / "c.json"), state_file=str(state_file))
+        manager._accounts["acc0"] = Account(id="acc0")
+        manager._accounts["acc1"] = Account(id="acc1")
+
+        await manager.load_state()
+
+        acc0 = manager._accounts["acc0"]
+        acc1 = manager._accounts["acc1"]
+        assert acc0.failures == 3
+        assert acc0.stats.total_requests == 7
+        assert acc0.quota_state == QUOTA_BLOCKED
+        assert acc0.quota_until == 0.0
+        assert acc0.last_probe_at == 0.0
+        assert acc0.usage_snapshot is None
+        assert acc1.quota_state == QUOTA_EXHAUSTED
+        assert acc1.quota_until == 0.0
+        assert acc1.last_probe_at == 0.0
+        assert acc1.usage_snapshot is None
+        assert manager._model_to_accounts["claude-sonnet-4.5"].accounts == ["acc0", "acc1"]
 
 
 class TestAccountManagerInitializeAccount:
@@ -1578,3 +1725,480 @@ class TestAccountManagerModelsHostFetch:
         assert mock_client.request_with_retry.await_args.kwargs["url"].startswith(
             "https://q.us-east-1.amazonaws.com"
         )
+
+
+# ==================================================================================================
+# Quota-aware account state
+# ==================================================================================================
+
+QUOTA_NOW = 1_800_000_000.0
+
+
+def _make_quota_manager(tmp_path, count: int = 2) -> AccountManager:
+    """
+    Build a manager with pre-initialized fake accounts (no network, no init).
+
+    Args:
+        tmp_path: pytest temporary directory.
+        count: Number of accounts to create.
+
+    Returns:
+        AccountManager whose accounts are named "acc0", "acc1", ...
+    """
+    manager = AccountManager(
+        credentials_file=str(tmp_path / "credentials.json"),
+        state_file=str(tmp_path / "state.json"),
+    )
+    for i in range(count):
+        account_id = f"acc{i}"
+        manager._accounts[account_id] = Account(id=account_id, auth_manager=MagicMock())
+    return manager
+
+
+def _snapshot(current: float, limit: float, next_reset_at, fetched_at: float = QUOTA_NOW) -> UsageSnapshot:
+    """
+    Build a UsageSnapshot with overage disabled.
+
+    Args:
+        current: Credits used.
+        limit: Credit limit.
+        next_reset_at: Reset epoch seconds or None.
+        fetched_at: Fetch time.
+
+    Returns:
+        UsageSnapshot instance.
+    """
+    return UsageSnapshot(
+        current_usage=current,
+        usage_limit=limit,
+        overage_cap=0.0,
+        overage_enabled=False,
+        next_reset_at=next_reset_at,
+        user_id_hash="abc123",
+        fetched_at=fetched_at,
+    )
+
+
+def _at(now: float):
+    """Patch the account manager clock to a fixed time."""
+    return patch("kiro.account_manager.time.time", return_value=now)
+
+
+class TestAccountManagerQuotaState:
+    """
+    Tests for quota states (healthy / exhausted / blocked) and probe scheduling.
+    """
+
+    @pytest.mark.asyncio
+    async def test_quota_exhausted_parks_until_reset(self, tmp_path):
+        """
+        What it does: Applies an exhausted snapshot with a future reset time.
+        Purpose: The account is parked until reset + grace and selection moves on.
+        """
+        manager = _make_quota_manager(tmp_path)
+        snap = _snapshot(700.0, 700.0, QUOTA_NOW + 86400)
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits", AsyncMock(return_value=snap)
+        ):
+            await manager.handle_quota_exceeded("acc0")
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        account = manager._accounts["acc0"]
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW + 86400 + 300
+        assert account.usage_snapshot == snap
+        assert account.probe_in_flight is False
+        assert chosen.id == "acc1"
+
+        # Still parked one second before the grace window ends
+        with _at(QUOTA_NOW + 86400 + 299):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+        assert chosen.id == "acc1"
+        assert manager._accounts["acc0"].quota_state == QUOTA_EXHAUSTED
+
+    @pytest.mark.asyncio
+    async def test_quota_below_cap_blocks_and_probes_hourly(self, tmp_path):
+        """
+        What it does: Applies a snapshot below the cap.
+        Purpose: Account becomes blocked and is probed once per probe interval.
+        """
+        manager = _make_quota_manager(tmp_path)
+        snap = _snapshot(400.0, 700.0, QUOTA_NOW + 86400)
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits", AsyncMock(return_value=snap)
+        ):
+            await manager.handle_quota_exceeded("acc0")
+
+        account = manager._accounts["acc0"]
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.last_probe_at == QUOTA_NOW
+
+        with _at(QUOTA_NOW + 3599):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+        assert chosen.id == "acc1"
+        assert account.probe_in_flight is False
+
+        with _at(QUOTA_NOW + 3600):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+        assert chosen.id == "acc0"
+        assert account.probe_in_flight is True
+        assert account.last_probe_at == QUOTA_NOW + 3600
+
+    @pytest.mark.asyncio
+    async def test_usage_query_failure_blocks_not_exhausts(self, tmp_path):
+        """
+        What it does: fetch_usage_limits raises UsageLimitsError.
+        Purpose: An unconfirmed cap means blocked, never exhausted.
+        """
+        manager = _make_quota_manager(tmp_path)
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits",
+            AsyncMock(side_effect=UsageLimitsError("HTTP 500")),
+        ):
+            await manager.handle_quota_exceeded("acc0")
+
+        account = manager._accounts["acc0"]
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.last_probe_at == QUOTA_NOW
+        assert account.quota_until == 0.0
+        assert account.usage_snapshot is None
+
+    @pytest.mark.asyncio
+    async def test_usage_query_unexpected_error_propagates(self, tmp_path):
+        """
+        What it does: fetch_usage_limits raises a non-UsageLimitsError.
+        Purpose: Only UsageLimitsError is caught; other errors are not swallowed.
+        """
+        manager = _make_quota_manager(tmp_path)
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits",
+            AsyncMock(side_effect=RuntimeError("bug")),
+        ):
+            with pytest.raises(RuntimeError):
+                await manager.handle_quota_exceeded("acc0")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reset_offset", [None, -10.0, 0.0])
+    async def test_reset_missing_or_past_falls_back_to_blocked(self, tmp_path, reset_offset):
+        """
+        What it does: Exhausted snapshot whose reset time is missing, past, or now.
+        Purpose: Without a future reset the account is blocked, not parked forever.
+        """
+        manager = _make_quota_manager(tmp_path)
+        reset = None if reset_offset is None else QUOTA_NOW + reset_offset
+        snap = _snapshot(700.0, 700.0, reset)
+
+        with _at(QUOTA_NOW), patch(
+            "kiro.account_manager.fetch_usage_limits", AsyncMock(return_value=snap)
+        ):
+            await manager.handle_quota_exceeded("acc0")
+
+        account = manager._accounts["acc0"]
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.last_probe_at == QUOTA_NOW
+        assert account.quota_until == 0.0
+        assert account.usage_snapshot == snap
+
+    @pytest.mark.asyncio
+    async def test_exhausted_after_reset_becomes_probe_candidate(self, tmp_path):
+        """
+        What it does: Selects after quota_until has passed.
+        Purpose: Exhausted accounts turn into probe candidates after the reset.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 10
+
+        with _at(QUOTA_NOW + 5):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+        assert chosen.id == "acc1"
+        assert account.quota_state == QUOTA_EXHAUSTED
+
+        with _at(QUOTA_NOW + 11):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+        assert chosen.id == "acc0"
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.probe_in_flight is True
+        assert account.last_probe_at == QUOTA_NOW + 11
+
+    @pytest.mark.asyncio
+    async def test_all_blocked_single_probe_in_flight(self, tmp_path):
+        """
+        What it does: Two blocked accounts not yet due, three selections, no reports.
+        Purpose: Fallback hands out each blocked account once, then returns None.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].quota_state = QUOTA_BLOCKED
+        manager._accounts["acc0"].last_probe_at = QUOTA_NOW - 100
+        manager._accounts["acc1"].quota_state = QUOTA_BLOCKED
+        manager._accounts["acc1"].last_probe_at = QUOTA_NOW - 200
+
+        with _at(QUOTA_NOW):
+            first = await manager.get_next_account("claude-sonnet-4.5")
+            second = await manager.get_next_account("claude-sonnet-4.5")
+            third = await manager.get_next_account("claude-sonnet-4.5")
+
+        # Smallest last_probe_at first
+        assert first.id == "acc1"
+        assert second.id == "acc0"
+        assert third is None
+        assert manager._accounts["acc0"].probe_in_flight is True
+        assert manager._accounts["acc1"].probe_in_flight is True
+
+    @pytest.mark.asyncio
+    async def test_fallback_respects_exclude_accounts(self, tmp_path):
+        """
+        What it does: Only blocked account is in exclude_accounts.
+        Purpose: Fallback never returns an already-tried account.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].quota_state = QUOTA_BLOCKED
+        manager._accounts["acc0"].last_probe_at = QUOTA_NOW
+        manager._accounts["acc1"].quota_state = QUOTA_EXHAUSTED
+        manager._accounts["acc1"].quota_until = QUOTA_NOW + 1000
+
+        with _at(QUOTA_NOW + 1):
+            chosen = await manager.get_next_account("claude-sonnet-4.5", exclude_accounts={"acc0"})
+
+        assert chosen is None
+        assert manager._accounts["acc0"].probe_in_flight is False
+
+    @pytest.mark.asyncio
+    async def test_stale_probe_slot_is_reclaimed_after_interval(self, tmp_path):
+        """
+        What it does: Marks a probe and never reports success or failure.
+        Purpose: A leaked probe slot frees itself after one probe interval, not before.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_BLOCKED
+        account.last_probe_at = QUOTA_NOW - 3600
+
+        with _at(QUOTA_NOW):
+            chosen = await manager.get_next_account("claude-sonnet-4.5", exclude_accounts={"acc1"})
+        assert chosen.id == "acc0"
+        assert account.probe_in_flight is True
+
+        with _at(QUOTA_NOW + 3599):
+            chosen = await manager.get_next_account("claude-sonnet-4.5", exclude_accounts={"acc1"})
+        assert chosen is None
+
+        with _at(QUOTA_NOW + 3600):
+            chosen = await manager.get_next_account("claude-sonnet-4.5", exclude_accounts={"acc1"})
+        assert chosen.id == "acc0"
+        assert account.probe_in_flight is True
+        assert account.last_probe_at == QUOTA_NOW + 3600
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error_type,status_code,reason,is_quota",
+        [
+            (ErrorType.FATAL, 400, "VALIDATION", False),
+            (ErrorType.RECOVERABLE, 502, None, False),
+            (ErrorType.RECOVERABLE, 429, "MONTHLY_REQUEST_COUNT", True),
+            (ErrorType.FATAL, 400, "INVALID_MODEL_ID", False),
+        ],
+    )
+    async def test_probe_slot_released_on_any_failure(
+        self, tmp_path, error_type, status_code, reason, is_quota
+    ):
+        """
+        What it does: Reports different failure kinds on a probing account.
+        Purpose: Every failure releases the probe slot.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_BLOCKED
+        account.probe_in_flight = True
+        account.last_probe_at = QUOTA_NOW
+
+        with _at(QUOTA_NOW + 1):
+            await manager.report_failure(
+                "acc0", "claude-sonnet-4.5", error_type, status_code, reason,
+                is_quota_exceeded=is_quota,
+            )
+
+        assert account.probe_in_flight is False
+
+    @pytest.mark.asyncio
+    async def test_quota_error_does_not_touch_circuit_breaker(self, tmp_path):
+        """
+        What it does: Reports a quota failure.
+        Purpose: Quota errors update stats only, never failures/last_failure_time.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+
+        with _at(QUOTA_NOW):
+            await manager.report_failure(
+                "acc0", "claude-sonnet-4.5", ErrorType.RECOVERABLE, 429,
+                "MONTHLY_REQUEST_COUNT", is_quota_exceeded=True,
+            )
+
+        assert account.failures == 0
+        assert account.last_failure_time == 0.0
+        assert account.stats.total_requests == 1
+        assert account.stats.failed_requests == 1
+
+    @pytest.mark.asyncio
+    async def test_quota_failure_premarks_blocked_before_usage_query(self, tmp_path):
+        """
+        What it does: Selects right after report_failure(is_quota_exceeded=True).
+        Purpose: Concurrent requests skip the account before handle_quota_exceeded runs.
+        """
+        manager = _make_quota_manager(tmp_path)
+
+        with _at(QUOTA_NOW):
+            await manager.report_failure(
+                "acc0", "claude-sonnet-4.5", ErrorType.RECOVERABLE, 429,
+                "MONTHLY_REQUEST_COUNT", is_quota_exceeded=True,
+            )
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        account = manager._accounts["acc0"]
+        assert account.quota_state == QUOTA_BLOCKED
+        assert account.last_probe_at == QUOTA_NOW
+        assert chosen.id == "acc1"
+
+    @pytest.mark.asyncio
+    async def test_quota_failure_keeps_active_exhausted_state(self, tmp_path):
+        """
+        What it does: Quota failure on an account already parked as exhausted.
+        Purpose: Pre-marking never downgrades an active exhausted park to blocked.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 5000
+
+        with _at(QUOTA_NOW):
+            await manager.report_failure(
+                "acc0", "claude-sonnet-4.5", ErrorType.RECOVERABLE, 429,
+                "MONTHLY_REQUEST_COUNT", is_quota_exceeded=True,
+            )
+
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.quota_until == QUOTA_NOW + 5000
+
+    @pytest.mark.asyncio
+    async def test_success_restores_healthy(self, tmp_path):
+        """
+        What it does: Reports success on a probing blocked account.
+        Purpose: Success returns the account to healthy and frees the slot.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 100
+        account.probe_in_flight = True
+
+        await manager.report_success("acc0", "claude-sonnet-4.5")
+
+        assert account.quota_state == QUOTA_HEALTHY
+        assert account.quota_until == 0.0
+        assert account.probe_in_flight is False
+        assert manager.has_quota_limited_accounts() is False
+
+    def test_get_earliest_recovery(self, tmp_path):
+        """
+        What it does: Computes the earliest recovery over mixed states.
+        Purpose: Task 5 needs a retry hint; None when all accounts are healthy.
+        """
+        manager = _make_quota_manager(tmp_path, count=3)
+        assert manager.get_earliest_recovery(QUOTA_NOW) is None
+        assert manager.has_quota_limited_accounts() is False
+
+        manager._accounts["acc0"].quota_state = QUOTA_EXHAUSTED
+        manager._accounts["acc0"].quota_until = QUOTA_NOW + 900
+        manager._accounts["acc1"].quota_state = QUOTA_BLOCKED
+        manager._accounts["acc1"].last_probe_at = QUOTA_NOW - 3000  # due at +600
+
+        assert manager.get_earliest_recovery(QUOTA_NOW) == QUOTA_NOW + 600
+        assert manager.has_quota_limited_accounts() is True
+
+        manager._accounts["acc1"].last_probe_at = QUOTA_NOW - 2000  # due at +1600
+        assert manager.get_earliest_recovery(QUOTA_NOW) == QUOTA_NOW + 900
+
+    def test_get_earliest_recovery_never_before_now(self, tmp_path):
+        """
+        What it does: Recovery time already in the past.
+        Purpose: The result is clamped to now so callers never compute a negative wait.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].quota_state = QUOTA_BLOCKED
+        manager._accounts["acc0"].last_probe_at = QUOTA_NOW - 10_000
+
+        assert manager.get_earliest_recovery(QUOTA_NOW) == QUOTA_NOW
+
+    @pytest.mark.asyncio
+    async def test_single_account_ignores_quota_state(self, tmp_path):
+        """
+        What it does: Single exhausted account.
+        Purpose: Single-account mode returns the account regardless of quota state.
+        """
+        manager = _make_quota_manager(tmp_path, count=1)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 86400
+
+        with _at(QUOTA_NOW):
+            chosen = await manager.get_next_account("claude-sonnet-4.5")
+
+        assert chosen.id == "acc0"
+        assert account.quota_state == QUOTA_EXHAUSTED
+        assert account.probe_in_flight is False
+
+    @pytest.mark.asyncio
+    async def test_handle_quota_exceeded_unknown_account(self, tmp_path):
+        """
+        What it does: Unknown account id.
+        Purpose: Returns silently without querying usage.
+        """
+        manager = _make_quota_manager(tmp_path)
+        fetch = AsyncMock()
+
+        with patch("kiro.account_manager.fetch_usage_limits", fetch):
+            await manager.handle_quota_exceeded("nope")
+
+        fetch.assert_not_awaited()
+        assert manager.has_quota_limited_accounts() is False
+
+    @pytest.mark.asyncio
+    async def test_handle_quota_exceeded_without_auth_manager_blocks(self, tmp_path):
+        """
+        What it does: Account has no auth manager.
+        Purpose: No usage query is possible, so the account is blocked.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc0"].auth_manager = None
+        fetch = AsyncMock()
+
+        with _at(QUOTA_NOW), patch("kiro.account_manager.fetch_usage_limits", fetch):
+            await manager.handle_quota_exceeded("acc0")
+
+        fetch.assert_not_awaited()
+        assert manager._accounts["acc0"].quota_state == QUOTA_BLOCKED
+        assert manager._accounts["acc0"].last_probe_at == QUOTA_NOW
+
+    @pytest.mark.asyncio
+    async def test_handle_quota_exceeded_fetches_outside_lock(self, tmp_path):
+        """
+        What it does: Checks the lock state while the usage query runs.
+        Purpose: The network call must not hold the manager lock.
+        """
+        manager = _make_quota_manager(tmp_path)
+        lock_states = []
+
+        async def fake_fetch(auth_manager):
+            lock_states.append(manager._lock.locked())
+            return _snapshot(10.0, 700.0, QUOTA_NOW + 100)
+
+        with _at(QUOTA_NOW), patch("kiro.account_manager.fetch_usage_limits", fake_fetch):
+            await manager.handle_quota_exceeded("acc0")
+
+        assert lock_states == [False]
