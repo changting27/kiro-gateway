@@ -2828,3 +2828,64 @@ class TestMessagesSharedExecutorErrors:
         assert "data: [DONE]" not in text
         assert response.headers["cache-control"] == "no-cache"
         mock_client.close.assert_awaited()
+
+    @patch('kiro.routes_common.debug_logger')
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_messages_stream_upstream_disconnect_emits_anthropic_error_event(
+        self, mock_client_class, mock_debug_logger, clean_app, valid_proxy_api_key
+    ):
+        """
+        What it does: A mid-stream UpstreamStreamError (upstream closed the
+                      connection) ends the stream with an `event: error` frame.
+        Purpose: UpstreamStreamError subclasses Exception directly; the shared
+                 wrapper must still treat it as a failure (500 log, debug flush)
+                 instead of ending the stream silently as "completed".
+        """
+        from loguru import logger
+        from kiro.streaming_core import UpstreamStreamError
+
+        # Arrange
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+
+        async def disconnecting_stream(*args, **kwargs):
+            yield 'event: message_start\ndata: {"type":"message_start"}\n\n'
+            raise UpstreamStreamError("The server closed the connection.", is_retryable=True)
+
+        log_lines = []
+        sink_id = logger.add(log_lines.append, format="{message}")
+
+        # Act
+        try:
+            with patch('kiro.routes_anthropic.stream_with_first_token_retry_anthropic', disconnecting_stream), \
+                 TestClient(clean_app, raise_server_exceptions=False) as client:
+                response = client.post(
+                    "/v1/messages",
+                    headers={"x-api-key": valid_proxy_api_key},
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 100,
+                        "messages": [{"role": "user", "content": "Hi"}],
+                        "stream": True,
+                    },
+                )
+                text = response.text
+        finally:
+            logger.remove(sink_id)
+
+        # Assert
+        print(f"Body: {text!r}")
+        frames = [f for f in text.split("\n\n") if f]
+        assert frames[-1].startswith("event: error")
+        error_data = json.loads(frames[-1].split("data: ", 1)[1])
+        assert error_data["error"]["type"] == "api_error"
+        assert error_data["error"]["message"] == "The server closed the connection."
+        mock_debug_logger.flush_on_error.assert_called_once_with(500, "The server closed the connection.")
+        mock_debug_logger.discard_buffers.assert_not_called()
+        assert not any("HTTP 200" in line and "completed" in line for line in log_lines)
+        assert any("HTTP 500 - POST /v1/messages (streaming)" in line for line in log_lines)
+        mock_client.close.assert_awaited()

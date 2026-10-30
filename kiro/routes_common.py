@@ -53,7 +53,7 @@ from loguru import logger
 
 from kiro.config import PROFILE_ARN, get_kiro_generate_assistant_response_url
 from kiro.http_client import KiroHttpClient
-from kiro.streaming_core import collect_nonstreaming_with_retry
+from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.utils import generate_conversation_id
 from kiro.kiro_errors import parse_upstream_error
 
@@ -193,7 +193,11 @@ def _make_stream_wrapper(
             # Client disconnected - normal, not an error.
             client_disconnected = True
             logger.debug(f"Client disconnected during streaming (GeneratorExit, {endpoint})")
-        except (httpx.HTTPError, HTTPException, ValueError, RuntimeError) as e:
+        except (
+            httpx.HTTPError, HTTPException, ValueError, RuntimeError, UpstreamStreamError
+        ) as e:
+            # UpstreamStreamError (upstream closed mid-response) subclasses
+            # Exception directly, so it must be listed explicitly.
             streaming_error = e
             # Best-effort terminal marker so the client stops waiting.
             try:

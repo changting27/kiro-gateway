@@ -2509,3 +2509,70 @@ class TestOpenAIContextOverflow:
         )
         assert response.status_code == 400
         assert response.json()["error"]["type"] == "kiro_api_error"
+
+
+# =============================================================================
+# Tests for mid-stream upstream disconnects in the shared stream wrapper
+# =============================================================================
+
+class TestChatCompletionsStreamUpstreamDisconnect:
+    """
+    Tests that a mid-stream UpstreamStreamError on /v1/chat/completions is treated as a
+    stream failure by routes_common's shared wrapper.
+    """
+
+    @patch('kiro.routes_common.debug_logger')
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_chat_stream_upstream_disconnect_ends_with_done(
+        self, mock_client_class, mock_debug_logger, clean_app, valid_proxy_api_key
+    ):
+        """
+        What it does: When the upstream closes the connection mid-stream, the
+                      stream ends with `data: [DONE]`, logs a 500 and flushes
+                      debug buffers.
+        Purpose: UpstreamStreamError subclasses Exception directly; it must not
+                 be logged as a completed 200 with debug buffers discarded.
+        """
+        from fastapi.testclient import TestClient
+        from loguru import logger
+        from kiro.streaming_core import UpstreamStreamError
+
+        # Arrange
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.client = AsyncMock()
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+
+        def disconnecting_stream(*args, **kwargs):
+            async def _gen():
+                yield 'data: {"id": "chatcmpl-1", "object": "chat.completion.chunk"}\n\n'
+                raise UpstreamStreamError("The server closed the connection.", is_retryable=True)
+            return _gen()
+
+        log_lines = []
+        sink_id = logger.add(log_lines.append, format="{message}")
+
+        # Act
+        try:
+            with patch('kiro.routes_openai.stream_with_first_token_retry', disconnecting_stream), \
+                 TestClient(clean_app, raise_server_exceptions=False) as client:
+                response = client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                    json={"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}], "stream": True},
+                )
+                text = response.text
+        finally:
+            logger.remove(sink_id)
+
+        # Assert
+        print(f"Body: {text!r}")
+        assert text.endswith("data: [DONE]\n\n")
+        mock_debug_logger.flush_on_error.assert_called_once_with(500, "The server closed the connection.")
+        mock_debug_logger.discard_buffers.assert_not_called()
+        assert not any("HTTP 200" in line and "completed" in line for line in log_lines)
+        assert any("HTTP 500 - POST /v1/chat/completions (streaming)" in line for line in log_lines)
+        mock_client.close.assert_awaited()
