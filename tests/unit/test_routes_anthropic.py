@@ -2889,3 +2889,118 @@ class TestMessagesSharedExecutorErrors:
         assert not any("HTTP 200" in line and "completed" in line for line in log_lines)
         assert any("HTTP 500 - POST /v1/messages (streaming)" in line for line in log_lines)
         mock_client.close.assert_awaited()
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    def test_messages_single_account_invalid_model_exhaustion_keeps_api_error(
+        self, stream, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: In account-system mode with one account, an upstream 400
+                      INVALID_MODEL_ID that outlasts the retry budget is
+                      forwarded as 400 with error.type "api_error".
+        Purpose: The forwarded upstream 400 is not a client request error. The
+                 Anthropic builder must not infer invalid_request_error from the
+                 status alone (regression guard for identical bodies).
+        """
+        import httpx
+        from kiro.http_client import KiroHttpClient
+
+        # Arrange
+        app = test_client.app
+        account_manager = app.state.account_manager
+        assert len(account_manager._accounts) == 1
+        upstream_body = b'{"message": "Invalid model. Please select a different model.", "reason": "INVALID_MODEL_ID"}'
+        sent = []
+
+        def record(method, url, **kwargs):
+            sent.append(str(url))
+            return Mock()
+
+        async def send(*args, **kwargs):
+            return httpx.Response(400, headers={"content-type": "application/json"}, content=upstream_body)
+
+        async def request(method, url, **kwargs):
+            sent.append(str(url))
+            return httpx.Response(400, headers={"content-type": "application/json"}, content=upstream_body)
+
+        transport = AsyncMock(spec=httpx.AsyncClient)
+        transport.is_closed = False
+        transport.build_request = Mock(side_effect=record)
+        transport.send = AsyncMock(side_effect=send)
+        transport.request = AsyncMock(side_effect=request)
+
+        previous_account_system = app.state.account_system
+        app.state.account_system = True
+
+        # Act
+        try:
+            with patch.object(KiroHttpClient, "_get_client", new=AsyncMock(return_value=transport)), \
+                 patch("kiro.http_client.asyncio.sleep", new=AsyncMock()), \
+                 patch.object(account_manager, "report_failure", new=AsyncMock()) as report_failure:
+                response = test_client.post(
+                    "/v1/messages",
+                    headers={"x-api-key": valid_proxy_api_key},
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 100,
+                        "messages": [{"role": "user", "content": "Hi"}],
+                        "stream": stream,
+                    },
+                )
+        finally:
+            app.state.account_system = previous_account_system
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}, sends: {len(sent)}")
+        assert response.status_code == 400
+        body = response.json()
+        assert body["type"] == "error"
+        assert body["error"]["type"] == "api_error"
+        assert "detail" not in body
+        assert len(sent) >= 2, "INVALID_MODEL_ID must be retried before exhaustion"
+        report_failure.assert_awaited_once()
+        assert report_failure.await_args.args[3] == 400
+        assert report_failure.await_args.args[4] == "INVALID_MODEL_ID"
+
+    @pytest.mark.parametrize("account_system", [False, True], ids=["legacy", "account-system"])
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    def test_messages_payload_conversion_error_is_invalid_request_error(
+        self, stream, account_system, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: A ValueError from anthropic_to_kiro returns 400 with
+                      error.type "invalid_request_error" on both executor paths.
+        Purpose: The payload-conversion path is the only gateway error that is
+                 an invalid_request_error; it must keep that type.
+        """
+        # Arrange
+        app = test_client.app
+        previous_account_system = app.state.account_system
+        app.state.account_system = account_system
+
+        # Act
+        try:
+            with patch("kiro.routes_anthropic.anthropic_to_kiro",
+                       side_effect=ValueError("messages must not be empty")), \
+                 patch("kiro.routes_common.KiroHttpClient") as mock_client_class:
+                response = test_client.post(
+                    "/v1/messages",
+                    headers={"x-api-key": valid_proxy_api_key},
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 100,
+                        "messages": [{"role": "user", "content": "Hi"}],
+                        "stream": stream,
+                    },
+                )
+        finally:
+            app.state.account_system = previous_account_system
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}")
+        assert response.status_code == 400
+        assert response.json() == {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "messages must not be empty"},
+        }
+        mock_client_class.assert_not_called()

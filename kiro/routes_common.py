@@ -87,10 +87,13 @@ ResponseCollector = Callable[..., Awaitable[Dict[str, Any]]]
 # sharing the executor's context-limit lookup.
 ErrorResponseBuilder = Callable[[Any, int, int], Tuple[int, Dict[str, Any]]]
 
-# (http_status, message) -> client error body for gateway-generated errors (no
-# account, bad payload, internal error, all accounts failed). When omitted the
-# executor raises HTTPException instead (OpenAI behaviour).
-ClientErrorBuilder = Callable[[int, str], Dict[str, Any]]
+# (http_status, message, *, invalid_request) -> client error body for
+# gateway-generated errors (no account, bad payload, internal error, all
+# accounts failed). ``invalid_request`` is True only for a payload-conversion
+# failure; a forwarded upstream status (e.g. a single-account 400 after
+# exhaustion) is not a client request error. When omitted the executor raises
+# HTTPException instead (OpenAI behaviour).
+ClientErrorBuilder = Callable[..., Dict[str, Any]]
 
 # Exception -> terminal SSE text emitted when a stream fails mid-way. When
 # omitted the stream wrapper emits ``data: [DONE]``.
@@ -101,6 +104,8 @@ def _gateway_error(
     build_client_error: Optional[ClientErrorBuilder],
     status_code: int,
     message: str,
+    *,
+    invalid_request: bool = False,
 ) -> JSONResponse:
     """
     Produce the client response for a gateway-generated error.
@@ -109,6 +114,9 @@ def _gateway_error(
         build_client_error: Endpoint-specific error body builder, or ``None``.
         status_code: HTTP status to return.
         message: Human-readable error message.
+        invalid_request: True only when the client request itself could not be
+            converted (payload ``ValueError``). The status alone cannot tell
+            this apart from a forwarded upstream 400.
 
     Returns:
         A JSONResponse carrying the endpoint-specific error body.
@@ -119,7 +127,10 @@ def _gateway_error(
     if build_client_error is None:
         raise HTTPException(status_code=status_code, detail=message)
     return JSONResponse(
-        status_code=status_code, content=build_client_error(status_code, message)
+        status_code=status_code,
+        content=build_client_error(
+            status_code, message, invalid_request=invalid_request
+        ),
     )
 
 
@@ -444,7 +455,7 @@ async def _execute_with_account_system(
         try:
             kiro_payload = build_payload(conversation_id, profile_arn_for_payload)
         except ValueError as e:
-            return _gateway_error(build_client_error, 400, str(e))
+            return _gateway_error(build_client_error, 400, str(e), invalid_request=True)
 
         _log_kiro_payload(kiro_payload)
 
@@ -594,7 +605,7 @@ async def _execute_legacy(
     try:
         kiro_payload = build_payload(conversation_id, profile_arn_for_payload)
     except ValueError as e:
-        return _gateway_error(build_client_error, 400, str(e))
+        return _gateway_error(build_client_error, 400, str(e), invalid_request=True)
 
     _log_kiro_payload(kiro_payload)
 

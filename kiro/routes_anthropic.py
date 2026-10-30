@@ -26,8 +26,9 @@ Reference: https://docs.anthropic.com/en/api/messages
 """
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, Tuple
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Security, Header
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
@@ -50,11 +51,12 @@ from kiro.streaming_anthropic import (
     stream_with_first_token_retry_anthropic,
 )
 from kiro.observability import enrich_current_metrics
+from kiro.http_client import KiroHttpClient
 from kiro.routes_common import execute_kiro_request
 from kiro.tokenizer import estimate_request_tokens
 from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
-from kiro.kiro_errors import build_anthropic_error_body
+from kiro.kiro_errors import KiroErrorInfo, build_anthropic_error_body
 
 # Import debug_logger
 try:
@@ -105,22 +107,27 @@ def _estimate_anthropic_input_tokens(request_data) -> Optional[int]:
         return None
 
 
-def _anthropic_client_error(status_code: int, message: str) -> Dict[str, Any]:
+def _anthropic_client_error(
+    status_code: int, message: str, *, invalid_request: bool = False
+) -> Dict[str, Any]:
     """
     Build the Anthropic error body for a gateway-generated error.
 
-    A payload-conversion failure (400) is an ``invalid_request_error``; every
+    Only a payload-conversion failure is an ``invalid_request_error``. Every
     other gateway error (no account, internal error, all accounts failed) is an
-    ``api_error``.
+    ``api_error``, including a forwarded upstream 400 such as single-account
+    ``INVALID_MODEL_ID`` exhaustion.
 
     Args:
-        status_code: HTTP status the executor will return.
+        status_code: HTTP status the executor will return (not used to pick
+            the type; kept for the builder contract).
         message: Human-readable error message.
+        invalid_request: True for a payload-conversion failure.
 
     Returns:
         Anthropic-format error body.
     """
-    error_type = "invalid_request_error" if status_code == 400 else "api_error"
+    error_type = "invalid_request_error" if invalid_request else "api_error"
     return {"type": "error", "error": {"type": error_type, "message": message}}
 
 
@@ -405,7 +412,7 @@ async def messages(
     else:
         system_for_tokenizer = request_data.system
 
-    def _build_payload(conversation_id: str, profile_arn: str) -> dict:
+    def _build_payload(conversation_id: str, profile_arn: str) -> Dict[str, Any]:
         """Build the Kiro payload from the Anthropic Messages request."""
         try:
             return anthropic_to_kiro(request_data, conversation_id, profile_arn)
@@ -413,7 +420,14 @@ async def messages(
             logger.error(f"Conversion error: {e}")
             raise
 
-    def _make_stream(*, http_client, initial_response, make_retry_request, auth_manager, model_cache):
+    def _make_stream(
+        *,
+        http_client: KiroHttpClient,
+        initial_response: httpx.Response,
+        make_retry_request: Callable[[], Awaitable[httpx.Response]],
+        auth_manager: KiroAuthManager,
+        model_cache: ModelInfoCache,
+    ) -> AsyncGenerator[str, None]:
         """Produce the Anthropic SSE stream (with first-token retry)."""
         return stream_with_first_token_retry_anthropic(
             make_request=make_retry_request,
@@ -426,7 +440,13 @@ async def messages(
             request_system=system_for_tokenizer,
         )
 
-    async def _collect(*, http_client, response, auth_manager, model_cache):
+    async def _collect(
+        *,
+        http_client: KiroHttpClient,
+        response: httpx.Response,
+        auth_manager: KiroAuthManager,
+        model_cache: ModelInfoCache,
+    ) -> Dict[str, Any]:
         """Collect a full non-streaming Anthropic response."""
         return await collect_anthropic_response(
             response,
@@ -438,7 +458,9 @@ async def messages(
             request_system=system_for_tokenizer,
         )
 
-    def _build_error(error_info, status_code: int, context_limit: int):
+    def _build_error(
+        error_info: KiroErrorInfo, status_code: int, context_limit: int
+    ) -> Tuple[int, Dict[str, Any]]:
         """Shape a Kiro error into an Anthropic error body (canonical overflow included)."""
         return build_anthropic_error_body(
             error_info,
