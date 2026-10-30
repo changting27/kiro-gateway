@@ -1219,3 +1219,84 @@ class TestNonStringReason:
 
         assert info.is_quota_exceeded is False
         assert info.user_message == f"m (reason: {reason})"
+
+
+class TestFormatDuration:
+    """Tests for format_duration() (moved from account_manager)."""
+
+    @pytest.mark.parametrize(
+        "seconds, expected",
+        [(0, "0s"), (30, "30s"), (59.9, "59s"), (60, "1m"), (300, "5m"),
+         (3599, "59m"), (3600, "1h"), (7200, "2h"), (86399, "23h"),
+         (86400, "1d"), (259200, "3d")],
+    )
+    def test_format_duration_units(self, seconds, expected):
+        """
+        What it does: formats durations across every unit boundary.
+        Purpose: Behaviour must match the original account_manager helper.
+        """
+        from kiro.kiro_errors import format_duration
+
+        assert format_duration(seconds) == expected
+
+    def test_account_manager_alias_is_same_function(self):
+        """
+        What it does: compares the account_manager alias with the public helper.
+        Purpose: Existing imports of _format_duration keep working.
+        """
+        from kiro.account_manager import _format_duration
+        from kiro.kiro_errors import format_duration
+
+        assert _format_duration is format_duration
+
+
+class TestBuildAllAccountsUnavailableMessage:
+    """Tests for build_all_accounts_unavailable_message()."""
+
+    _BASE = "All accounts have reached their quota or are temporarily blocked."
+
+    def test_message_with_known_recovery(self):
+        """
+        What it does: builds the message with a known recovery time.
+        Purpose: The client sees the UTC recovery time and the wait duration.
+        """
+        from kiro.kiro_errors import build_all_accounts_unavailable_message
+
+        now = 1_700_000_000.0 - 7200
+
+        message = build_all_accounts_unavailable_message(1_700_000_000.0, now)
+
+        print(f"Message: {message}")
+        assert message == (
+            f"{self._BASE[:-1]}. Earliest recovery: 2023-11-14 22:13 UTC (in 2h)."
+        )
+
+    def test_message_without_recovery(self):
+        """
+        What it does: builds the message with retry_at None.
+        Purpose: No recovery part is invented when the time is unknown.
+        """
+        from kiro.kiro_errors import build_all_accounts_unavailable_message
+
+        assert build_all_accounts_unavailable_message(None, 1_700_000_000.0) == self._BASE
+
+    @pytest.mark.parametrize("retry_at", [1e20, float("inf"), float("nan")])
+    def test_message_with_unformattable_recovery_falls_back(self, retry_at):
+        """
+        What it does: passes recovery times that datetime cannot format.
+        Purpose: Formatting errors degrade to the base sentence instead of raising.
+        """
+        from kiro.kiro_errors import build_all_accounts_unavailable_message
+
+        assert build_all_accounts_unavailable_message(retry_at, 1_700_000_000.0) == self._BASE
+
+    def test_message_recovery_in_the_past_shows_zero_wait(self):
+        """
+        What it does: retry_at slightly earlier than now.
+        Purpose: A negative wait is shown as 0s, never as a negative number.
+        """
+        from kiro.kiro_errors import build_all_accounts_unavailable_message
+
+        message = build_all_accounts_unavailable_message(1_700_000_000.0, 1_700_000_010.0)
+
+        assert message.endswith("(in 0s).")

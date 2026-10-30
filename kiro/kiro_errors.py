@@ -40,6 +40,7 @@ Example:
 
 import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -531,3 +532,66 @@ def build_openai_error_body(
             "code": client_status,
         }
     }
+
+
+def format_duration(seconds: float) -> str:
+    """
+    Format duration in human-readable format.
+    
+    Args:
+        seconds: Duration in seconds
+    
+    Returns:
+        Formatted string (e.g., "30s", "5m", "2h", "1d")
+    
+    Examples:
+        >>> format_duration(30)
+        '30s'
+        >>> format_duration(300)
+        '5m'
+        >>> format_duration(7200)
+        '2h'
+        >>> format_duration(86400)
+        '1d'
+    """
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    elif seconds < 3600:
+        return f"{int(seconds / 60)}m"
+    elif seconds < 86400:
+        return f"{int(seconds / 3600)}h"
+    else:
+        return f"{int(seconds / 86400)}d"
+
+
+_ALL_ACCOUNTS_UNAVAILABLE_MESSAGE = (
+    "All accounts have reached their quota or are temporarily blocked."
+)
+
+
+def build_all_accounts_unavailable_message(retry_at: Optional[float], now: float) -> str:
+    """
+    Build the client message for a pool where every account is quota-limited.
+
+    Args:
+        retry_at: Earliest timestamp an account may recover, or None if unknown.
+        now: Current wall-clock timestamp.
+
+    Returns:
+        The base sentence, plus the UTC recovery time and remaining wait when
+        ``retry_at`` is known and can be formatted.
+    """
+    if retry_at is None:
+        return _ALL_ACCOUNTS_UNAVAILABLE_MESSAGE
+    try:
+        recovery_text = datetime.fromtimestamp(retry_at, tz=timezone.utc).strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
+        wait_text = format_duration(max(0.0, retry_at - now))
+    except (OverflowError, OSError, ValueError):
+        logger.debug(f"Could not format earliest recovery time: {retry_at!r}")
+        return _ALL_ACCOUNTS_UNAVAILABLE_MESSAGE
+    return (
+        f"{_ALL_ACCOUNTS_UNAVAILABLE_MESSAGE[:-1]}. "
+        f"Earliest recovery: {recovery_text} (in {wait_text})."
+    )

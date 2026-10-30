@@ -44,6 +44,8 @@ failover/error behaviour — endpoints must not re-implement it.
 
 import functools
 import json
+import math
+import time
 from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, Tuple
 
 import httpx
@@ -51,11 +53,19 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from loguru import logger
 
-from kiro.config import PROFILE_ARN, get_kiro_generate_assistant_response_url
+from kiro.config import (
+    ACCOUNT_FAILOVER_MAX_SECONDS,
+    PROFILE_ARN,
+    get_kiro_generate_assistant_response_url,
+)
 from kiro.http_client import KiroHttpClient
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.utils import generate_conversation_id
-from kiro.kiro_errors import KiroErrorInfo, parse_upstream_error
+from kiro.kiro_errors import (
+    KiroErrorInfo,
+    build_all_accounts_unavailable_message,
+    parse_upstream_error,
+)
 
 # Import debug_logger (optional — may be unavailable in minimal deployments)
 try:
@@ -142,6 +152,7 @@ def _gateway_error(
     message: str,
     *,
     invalid_request: bool = False,
+    headers: Optional[Dict[str, str]] = None,
 ) -> JSONResponse:
     """
     Produce the client response for a gateway-generated error.
@@ -153,6 +164,7 @@ def _gateway_error(
         invalid_request: True only when the client request itself could not be
             converted (payload ``ValueError``). The status alone cannot tell
             this apart from a forwarded upstream 400.
+        headers: Extra response headers (e.g. ``Retry-After``), or ``None``.
 
     Returns:
         A JSONResponse carrying the endpoint-specific error body.
@@ -161,13 +173,67 @@ def _gateway_error(
         HTTPException: When ``build_client_error`` is ``None`` (OpenAI behaviour).
     """
     if build_client_error is None:
-        raise HTTPException(status_code=status_code, detail=message)
+        raise HTTPException(status_code=status_code, detail=message, headers=headers)
     return JSONResponse(
         status_code=status_code,
         content=build_client_error(
             status_code, message, invalid_request=invalid_request
         ),
+        headers=headers,
     )
+
+
+def _monotonic_now() -> float:
+    """
+    Read the monotonic clock (patch point for failover-deadline tests).
+
+    Returns:
+        ``time.monotonic()``.
+    """
+    return time.monotonic()
+
+
+def _wall_now() -> float:
+    """
+    Read the wall clock (patch point for quota-recovery tests).
+
+    Returns:
+        ``time.time()``.
+    """
+    return time.time()
+
+
+def _pool_unavailable_error(
+    account_manager: Any,
+    build_client_error: Optional[ClientErrorBuilder],
+) -> JSONResponse:
+    """
+    Produce the 429 for a multi-account pool where every account is quota-limited.
+
+    Args:
+        account_manager: The AccountManager (provides the earliest recovery time).
+        build_client_error: Endpoint-specific error body builder, or ``None``.
+
+    Returns:
+        A 429 JSONResponse with ``Retry-After`` when the recovery time is known.
+
+    Raises:
+        HTTPException: When ``build_client_error`` is ``None`` (OpenAI behaviour).
+    """
+    now = _wall_now()
+    retry_at = account_manager.get_earliest_recovery(now)
+    message = build_all_accounts_unavailable_message(retry_at, now)
+    headers: Optional[Dict[str, str]] = None
+    if retry_at is not None:
+        try:
+            headers = {"Retry-After": str(max(1, math.ceil(retry_at - now)))}
+        except (OverflowError, ValueError):
+            headers = None
+    logger.warning(
+        f"All accounts quota-limited; returning 429 "
+        f"(Retry-After: {headers['Retry-After'] if headers else 'unknown'})"
+    )
+    return _gateway_error(build_client_error, 429, message, headers=headers)
 
 
 def _build_kiro_url(auth_manager: Any) -> str:
@@ -462,8 +528,19 @@ async def _execute_with_account_system(
     last_error_message: Optional[str] = None
     last_error_status: Optional[int] = None
     tried_accounts = set()
+    started_at = _monotonic_now()
 
-    for _attempt in range(max_attempts):
+    for attempt in range(max_attempts):
+        if attempt > 0:
+            elapsed = _monotonic_now() - started_at
+            if elapsed >= ACCOUNT_FAILOVER_MAX_SECONDS:
+                logger.warning(
+                    f"Account failover deadline reached after {elapsed:.1f}s "
+                    f"({len(tried_accounts)} account(s) tried, "
+                    f"limit {ACCOUNT_FAILOVER_MAX_SECONDS}s)"
+                )
+                break
+
         account = await account_manager.get_next_account(
             model, exclude_accounts=tried_accounts
         )
@@ -476,6 +553,8 @@ async def _execute_with_account_system(
                     last_error_status or 503,
                     last_error_message or "Account unavailable",
                 )
+            if account_manager.has_quota_limited_accounts():
+                return _pool_unavailable_error(account_manager, build_client_error)
             detail = "No available accounts for this model."
             if last_error_message:
                 detail += f" Error from last account: {last_error_message}"
@@ -590,6 +669,8 @@ async def _execute_with_account_system(
                         build_error_response=build_error_response,
                     )
                 break
+            if error_info.is_quota_exceeded:
+                await account_manager.handle_quota_exceeded(account.id)
             continue
 
         except HTTPException as e:

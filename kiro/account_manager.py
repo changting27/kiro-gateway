@@ -68,6 +68,7 @@ from kiro.utils import get_kiro_headers
 from kiro.account_errors import ErrorType
 from kiro.http_client import KiroHttpClient
 from kiro.usage_limits import UsageLimitsError, UsageSnapshot, fetch_usage_limits
+from kiro.kiro_errors import format_duration as _format_duration
 
 
 # Quota states. Independent of the circuit breaker (failures/last_failure_time).
@@ -131,36 +132,6 @@ def _format_utc(timestamp: float) -> Optional[str]:
         return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     except (OverflowError, OSError, ValueError):
         return None
-
-
-def _format_duration(seconds: float) -> str:
-    """
-    Format duration in human-readable format.
-    
-    Args:
-        seconds: Duration in seconds
-    
-    Returns:
-        Formatted string (e.g., "30s", "5m", "2h", "1d")
-    
-    Examples:
-        >>> _format_duration(30)
-        '30s'
-        >>> _format_duration(300)
-        '5m'
-        >>> _format_duration(7200)
-        '2h'
-        >>> _format_duration(86400)
-        '1d'
-    """
-    if seconds < 60:
-        return f"{int(seconds)}s"
-    elif seconds < 3600:
-        return f"{int(seconds / 60)}m"
-    elif seconds < 86400:
-        return f"{int(seconds / 3600)}h"
-    else:
-        return f"{int(seconds / 86400)}d"
 
 
 @dataclass

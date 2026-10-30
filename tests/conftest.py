@@ -1852,3 +1852,120 @@ def temp_account_credentials_files(tmp_path):
     files["account3"] = str(account3)
     
     return files
+
+
+# =============================================================================
+# Multi-account pool fixture (shared executor failover tests)
+# =============================================================================
+
+POOL_SUCCESS_CHUNKS = [b'{"content":"Hello"}', b'{"usage":1.0}']
+
+
+def _pool_upstream(status: int, body: bytes = b"") -> AsyncMock:
+    """
+    Build one mocked upstream Kiro response.
+
+    Args:
+        status: HTTP status code.
+        body: Error body for non-200 responses.
+
+    Returns:
+        AsyncMock shaped like an httpx.Response.
+    """
+    upstream = AsyncMock()
+    upstream.status_code = status
+    upstream.headers = {"content-type": "application/json"}
+
+    async def _aiter():
+        for chunk in POOL_SUCCESS_CHUNKS:
+            yield chunk
+
+    upstream.aiter_bytes = _aiter
+    upstream.aclose = AsyncMock()
+    upstream.aread = AsyncMock(return_value=body)
+    return upstream
+
+
+@pytest.fixture
+def post_through_account_pool(test_client):
+    """
+    Send one request through the account-system executor with a mocked
+    two-account pool (``acc-a``, ``acc-b``) and scripted upstream responses.
+
+    The returned callable takes ``(endpoint, headers, body, upstream)`` where
+    ``upstream`` is a list of ``(status, body_bytes)`` answered in order, plus
+    keyword options ``accounts_available``, ``quota_limited``,
+    ``earliest_recovery``, ``wall_now`` and ``monotonic_now`` (a callable).
+    It returns ``(response, manager, http_client)``.
+    """
+    from kiro.account_manager import Account
+
+    app = test_client.app
+
+    def _post(
+        endpoint,
+        headers,
+        body,
+        upstream=(),
+        *,
+        accounts_available=True,
+        quota_limited=False,
+        earliest_recovery=None,
+        wall_now=1_000_000.0,
+        monotonic_now=None,
+    ):
+        real_manager = app.state.account_manager
+        real = next(iter(real_manager._accounts.values()))
+        accounts = {
+            account_id: Account(
+                id=account_id,
+                auth_manager=real.auth_manager,
+                model_cache=real.model_cache,
+                model_resolver=real.model_resolver,
+            )
+            for account_id in ("acc-a", "acc-b")
+        }
+
+        async def get_next_account(model, exclude_accounts=None):
+            if not accounts_available:
+                return None
+            for account_id, account in accounts.items():
+                if account_id not in (exclude_accounts or set()):
+                    return account
+            return None
+
+        manager = MagicMock()
+        manager._accounts = accounts
+        manager.get_next_account = AsyncMock(side_effect=get_next_account)
+        manager.report_success = AsyncMock()
+        manager.report_failure = AsyncMock()
+        manager.handle_quota_exceeded = AsyncMock()
+        manager.has_quota_limited_accounts = Mock(return_value=quota_limited)
+        manager.get_earliest_recovery = Mock(return_value=earliest_recovery)
+        manager.get_model_max_input_tokens = Mock(return_value=200000)
+
+        http_client = AsyncMock()
+        http_client.request_with_retry = AsyncMock(
+            side_effect=[_pool_upstream(status, data) for status, data in upstream]
+        )
+        http_client.client = AsyncMock()
+        http_client.close = AsyncMock()
+
+        clock = monotonic_now if monotonic_now is not None else (lambda: 0.0)
+        previous_manager = app.state.account_manager
+        previous_account_system = app.state.account_system
+        app.state.account_manager = manager
+        app.state.account_system = True
+        try:
+            with patch("kiro.routes_common.KiroHttpClient", return_value=http_client), \
+                 patch("kiro.routes_common.debug_logger", new=Mock()), \
+                 patch("kiro.routes_common.ACCOUNT_FAILOVER_MAX_SECONDS", 120), \
+                 patch("kiro.routes_common._wall_now", return_value=wall_now), \
+                 patch("kiro.routes_common._monotonic_now", side_effect=clock):
+                response = test_client.post(endpoint, headers=headers, json=body)
+        finally:
+            app.state.account_manager = previous_manager
+            app.state.account_system = previous_account_system
+        return response, manager, http_client
+
+    return _post

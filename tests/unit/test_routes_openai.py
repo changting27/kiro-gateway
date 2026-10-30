@@ -2691,3 +2691,162 @@ class TestSingleAccountQuotaErrorShape:
         assert body["error"]["code"] == 400
         assert "quota" in body["error"]["message"]
         _assert_quota_bookkeeping(sent, debug_logger, report_failure)
+
+
+class TestAccountPoolExecutor:
+    """Multi-account pool behaviour of the shared executor (Chat Completions)."""
+
+    def _post(self, post_through_account_pool, key, upstream=(), stream=False, **kwargs):
+        """Send one request through the mocked two-account pool."""
+        return post_through_account_pool(
+            "/v1/chat/completions", {"Authorization": f"Bearer {key}"}, {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}], "stream": stream}, upstream, **kwargs
+        )
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    def test_quota_error_triggers_usage_check_and_failover(
+        self, stream, post_through_account_pool, valid_proxy_api_key
+    ):
+        """
+        What it does: account A returns the quota 400, account B returns 200.
+        Purpose: The quota error checks A's usage once and fails over to B.
+        """
+        # Act
+        response, manager, _ = self._post(
+            post_through_account_pool,
+            valid_proxy_api_key,
+            [(400, _QUOTA_UPSTREAM_BODY), (200, b"")],
+            stream=stream,
+        )
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}")
+        assert response.status_code == 200
+        manager.handle_quota_exceeded.assert_awaited_once_with("acc-a")
+        manager.report_success.assert_awaited_once()
+        assert manager.report_success.await_args.args[0] == "acc-b"
+
+    @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+    def test_all_accounts_unavailable_returns_429_with_retry_after(
+        self, stream, post_through_account_pool, valid_proxy_api_key
+    ):
+        """
+        What it does: no account is available and the pool is quota-limited.
+        Purpose: The client gets 429 with Retry-After and the earliest recovery.
+        """
+        # Arrange
+        now = 1_000_000.0
+
+        # Act
+        response, _, _ = self._post(
+            post_through_account_pool,
+            valid_proxy_api_key,
+            accounts_available=False,
+            quota_limited=True,
+            earliest_recovery=now + 7200,
+            wall_now=now,
+            stream=stream,
+        )
+
+        # Assert
+        print(f"Status: {response.status_code}, headers: {dict(response.headers)}, body: {response.text}")
+        assert response.status_code == 429
+        assert response.headers["Retry-After"] == "7200"
+        assert "Earliest recovery" in response.text
+        assert "(in 2h)" in response.text
+
+    def test_all_accounts_unavailable_without_quota_keeps_503(
+        self, post_through_account_pool, valid_proxy_api_key
+    ):
+        """
+        What it does: no account is available and no account is quota-limited.
+        Purpose: Non-quota unavailability keeps the existing 503 without Retry-After.
+        """
+        # Act
+        response, _, _ = self._post(
+            post_through_account_pool,
+            valid_proxy_api_key,
+            accounts_available=False,
+            quota_limited=False,
+        )
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}")
+        assert response.status_code == 503
+        assert "Retry-After" not in response.headers
+        assert "No available accounts for this model." in response.text
+
+    def test_all_accounts_unavailable_unknown_recovery_omits_retry_after(
+        self, post_through_account_pool, valid_proxy_api_key
+    ):
+        """
+        What it does: the pool is quota-limited but the recovery time is unknown.
+        Purpose: 429 is still returned, without a guessed Retry-After.
+        """
+        # Act
+        response, _, _ = self._post(
+            post_through_account_pool,
+            valid_proxy_api_key,
+            accounts_available=False,
+            quota_limited=True,
+            earliest_recovery=None,
+        )
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}")
+        assert response.status_code == 429
+        assert "Retry-After" not in response.headers
+        assert "Earliest recovery" not in response.text
+        assert "All accounts have reached their quota" in response.text
+
+    def test_single_account_quota_error_keeps_400(
+        self, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: one account returns the quota 400.
+        Purpose: Single-account mode never returns the pool 429 and never runs
+                 the usage check.
+        """
+        # Arrange
+        account_manager = test_client.app.state.account_manager
+
+        # Act
+        with patch.object(
+            account_manager, "handle_quota_exceeded", new=AsyncMock()
+        ) as handle_quota_exceeded:
+            response, _, _, _ = _post_single_account_quota(
+                test_client, "/v1/chat/completions", {"Authorization": f"Bearer {valid_proxy_api_key}"}, {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}]}
+            )
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}")
+        assert response.status_code == 400
+        assert "Retry-After" not in response.headers
+        handle_quota_exceeded.assert_not_awaited()
+
+    def test_failover_deadline_stops_loop(
+        self, post_through_account_pool, valid_proxy_api_key
+    ):
+        """
+        What it does: the monotonic clock jumps past the failover deadline after
+                      the first attempt.
+        Purpose: Only one account is tried and its error is returned.
+        """
+        # Arrange: loop start reads 0, every later read is 200 (> 120s budget).
+        readings = iter([0.0])
+
+        def monotonic_now():
+            return next(readings, 200.0)
+
+        # Act
+        response, _, http_client = self._post(
+            post_through_account_pool,
+            valid_proxy_api_key,
+            [(429, b'{"message":"Too many requests from account A"}'), (200, b"")],
+            monotonic_now=monotonic_now,
+        )
+
+        # Assert
+        print(f"Status: {response.status_code}, body: {response.text}")
+        assert http_client.request_with_retry.await_count == 1
+        assert response.status_code == 503
+        assert "Too many requests from account A" in response.text
