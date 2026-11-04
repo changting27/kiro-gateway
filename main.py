@@ -45,6 +45,7 @@ import json
 import logging
 import sys
 import os
+import random
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -324,6 +325,20 @@ def validate_configuration() -> None:
 
 
 # --- Lifespan Manager ---
+# Random pause in seconds between two account initializations at startup
+_STARTUP_INIT_PAUSE_RANGE = (8.0, 16.0)
+
+
+async def _startup_init_pause() -> None:
+    """
+    Wait a random time between two account initializations at startup.
+
+    Spreads the token refresh and model-catalog requests of several accounts
+    over time instead of sending them in one burst.
+    """
+    await asyncio.sleep(random.uniform(*_STARTUP_INIT_PAUSE_RANGE))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -483,38 +498,44 @@ async def lifespan(app: FastAPI):
     app.state.account_system = ACCOUNT_SYSTEM
     
     # ==============================================================================
-    # Initialize first working account (blocking)
+    # Initialize every account (blocking, one at a time)
     # ==============================================================================
     all_accounts = list(app.state.account_manager._accounts.keys())
-    
+
     if not all_accounts:
         logger.error("No accounts configured in credentials.json")
         raise RuntimeError("No accounts configured in credentials.json")
-    
-    # Determine start index from state.json
+
+    # Start from the sticky index in state.json so the current account is ready first
     start_index = app.state.account_manager._current_account_index
-    
-    # Try to initialize accounts (full circle)
-    initialized = False
-    
+
+    # Initialize all accounts, not just the first working one, so the usage poller
+    # can watch every account, including accounts also used on other machines.
+    # Attempts are sequential with a random pause in between, never concurrent.
+    initialized_count = 0
+
     for i in range(len(all_accounts)):
+        if i > 0:
+            await _startup_init_pause()
+
         current_index = (start_index + i) % len(all_accounts)
         account_id = all_accounts[current_index]
-        
+
         logger.info(f"Attempting to initialize account: {account_id}")
-        
+
         success = await app.state.account_manager._initialize_account(account_id)
-        
+
         if success:
             logger.info(f"Successfully initialized account: {account_id}")
-            initialized = True
-            break
+            initialized_count += 1
         else:
             logger.warning(f"Failed to initialize account: {account_id}")
-    
-    if not initialized:
+
+    if initialized_count == 0:
         logger.error("Failed to initialize any account. Check your credentials.")
         raise RuntimeError("Failed to initialize any account")
+
+    logger.info(f"Initialized {initialized_count}/{len(all_accounts)} account(s) at startup")
     
     # Save initial state
     await app.state.account_manager._save_state()

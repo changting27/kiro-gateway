@@ -750,7 +750,12 @@ ACCOUNT_CACHE_TTL: int = int(os.getenv("ACCOUNT_CACHE_TTL", "43200"))
 
 # Interval in seconds for background usage polling of every account (0 disables polling)
 ACCOUNT_USAGE_POLL_INTERVAL: int = max(
-    0, int(os.getenv("ACCOUNT_USAGE_POLL_INTERVAL", "600"))
+    0, int(os.getenv("ACCOUNT_USAGE_POLL_INTERVAL", "21600"))
+)
+
+# Random spread in seconds added to each poll interval (+/-), capped at half the interval
+ACCOUNT_USAGE_POLL_JITTER: int = max(
+    0, int(os.getenv("ACCOUNT_USAGE_POLL_JITTER", "3600"))
 )
 
 # Minimum seconds between real-request probes of a "blocked" account

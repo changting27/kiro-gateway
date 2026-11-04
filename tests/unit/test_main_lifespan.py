@@ -6,7 +6,7 @@ Tests for main.py lifespan() function - Account System initialization.
 Tests cover:
 - Legacy fallback: .env → credentials.json migration
 - AccountManager initialization
-- First working account initialization
+- Initialization of every account at startup
 - Background task management
 """
 
@@ -17,6 +17,70 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch, call
 from contextlib import asynccontextmanager
+
+
+@pytest.fixture(autouse=True)
+def startup_pause(monkeypatch):
+    """
+    Replace the random pause between startup account initializations.
+
+    The real pause waits 8-16 s; tests must not take real seconds.
+
+    Returns:
+        AsyncMock standing in for main._startup_init_pause, with the real
+        function kept on its ``original`` attribute.
+    """
+    import main
+
+    pause = AsyncMock()
+    pause.original = main._startup_init_pause
+    monkeypatch.setattr(main, "_startup_init_pause", pause)
+    return pause
+
+
+async def _run_startup(monkeypatch, tmp_path, accounts, start_index=0, failing=()):
+    """
+    Run lifespan in account-system mode with mocked accounts.
+
+    Args:
+        monkeypatch: pytest monkeypatch fixture.
+        tmp_path: pytest temporary directory.
+        accounts: Account IDs in credentials order.
+        start_index: Sticky index restored from state.json.
+        failing: Account IDs whose initialization fails.
+
+    Returns:
+        Account IDs in the order initialization was attempted.
+    """
+    monkeypatch.setattr("main.ACCOUNT_SYSTEM", True)
+    monkeypatch.setattr("main.REFRESH_TOKEN", "test_token")
+    monkeypatch.setattr("main.KIRO_CREDS_FILE", None)
+    monkeypatch.setattr("main.KIRO_CLI_DB_FILE", None)
+    monkeypatch.setattr("main.ACCOUNTS_CONFIG_FILE", str(tmp_path / "credentials.json"))
+    monkeypatch.setattr("main.ACCOUNTS_STATE_FILE", str(tmp_path / "state.json"))
+
+    attempts = []
+
+    async def track_initialize(account_id):
+        attempts.append(account_id)
+        return account_id not in failing
+
+    mock_manager = AsyncMock()
+    mock_manager._accounts = {account_id: MagicMock() for account_id in accounts}
+    mock_manager._current_account_index = start_index
+    mock_manager._initialize_account = track_initialize
+    mock_manager._save_state = AsyncMock()
+    mock_manager.save_state_periodically = AsyncMock()
+
+    with patch("main.AccountManager", return_value=mock_manager):
+        with patch("main.httpx.AsyncClient") as mock_client_class:
+            mock_client_class.return_value = AsyncMock()
+            from main import lifespan, app
+
+            async with lifespan(app):
+                pass
+
+    return attempts
 
 
 # =============================================================================
@@ -504,59 +568,70 @@ class TestLifespanAccountManagerInit:
                     print(f"✓ app.state.account_system = {app.state.account_system}")
     
     @pytest.mark.asyncio
-    async def test_lifespan_initialize_first_working_account(self, tmp_path, monkeypatch):
+    async def test_lifespan_initializes_every_account(self, tmp_path, monkeypatch, startup_pause):
         """
-        Test 100: Инициализация первого рабочего аккаунта
-        
-        What it does: Verifies first working account is initialized at startup
-        Purpose: Ensure at least one account is ready before accepting requests
+        What it does: Starts with three healthy accounts.
+        Purpose: Every account is initialized, not only the first working one,
+        with one random pause between consecutive attempts.
         """
-        print("\n=== Test 100: Initialize first working account ===")
-        
-        # Arrange: Patch constants
-        monkeypatch.setattr("main.ACCOUNT_SYSTEM", True)
-        monkeypatch.setattr("main.REFRESH_TOKEN", "test_token")
-        monkeypatch.setattr("main.KIRO_CREDS_FILE", None)
-        monkeypatch.setattr("main.KIRO_CLI_DB_FILE", None)
-        
-        creds_file = tmp_path / "credentials.json"
-        state_file = tmp_path / "state.json"
-        
-        monkeypatch.setattr("main.ACCOUNTS_CONFIG_FILE", str(creds_file))
-        monkeypatch.setattr("main.ACCOUNTS_STATE_FILE", str(state_file))
-        
-        initialized_accounts = []
-        
-        mock_manager = AsyncMock()
-        mock_manager._accounts = {
-            "account1": MagicMock(),
-            "account2": MagicMock()
-        }
-        mock_manager._current_account_index = 0
-        
-        async def track_initialize(account_id):
-            initialized_accounts.append(account_id)
-            return True  # Success on first account
-        
-        mock_manager._initialize_account = track_initialize
-        mock_manager._save_state = AsyncMock()
-        mock_manager.save_state_periodically = AsyncMock()
-        
-        with patch("main.AccountManager", return_value=mock_manager):
-            with patch("main.httpx.AsyncClient") as mock_client_class:
-                mock_client = AsyncMock()
-                mock_client_class.return_value = mock_client
-                
-                from main import lifespan, app
-                
-                async with lifespan(app):
-                    pass
-        
-        # Assert: only first account was initialized
-        print(f"Initialized accounts: {initialized_accounts}")
-        assert len(initialized_accounts) == 1
-        assert initialized_accounts[0] == "account1"
-        print("✓ First working account was initialized")
+        attempts = await _run_startup(
+            monkeypatch, tmp_path, ["account1", "account2", "account3"]
+        )
+
+        assert attempts == ["account1", "account2", "account3"]
+        assert startup_pause.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_lifespan_initializes_from_sticky_index(self, tmp_path, monkeypatch):
+        """
+        What it does: Starts with the sticky index pointing at the second account.
+        Purpose: The current account is initialized first, then the rest in order.
+        """
+        attempts = await _run_startup(
+            monkeypatch, tmp_path, ["account1", "account2", "account3"], start_index=1
+        )
+
+        assert attempts == ["account2", "account3", "account1"]
+
+    @pytest.mark.asyncio
+    async def test_lifespan_continues_past_failed_account(self, tmp_path, monkeypatch, startup_pause):
+        """
+        What it does: The middle account fails to initialize.
+        Purpose: Startup still tries the remaining accounts and succeeds.
+        """
+        attempts = await _run_startup(
+            monkeypatch, tmp_path, ["account1", "account2", "account3"], failing={"account2"}
+        )
+
+        assert attempts == ["account1", "account2", "account3"]
+        assert startup_pause.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_lifespan_single_account_has_no_pause(self, tmp_path, monkeypatch, startup_pause):
+        """
+        What it does: Starts with one account.
+        Purpose: No pause is added when there is nothing to space out.
+        """
+        attempts = await _run_startup(monkeypatch, tmp_path, ["account1"])
+
+        assert attempts == ["account1"]
+        startup_pause.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_startup_init_pause_is_random_within_range(self, startup_pause):
+        """
+        What it does: Calls the real startup pause many times with sleep patched.
+        Purpose: Each pause lies in 8-16 s and the pauses are not all equal.
+        """
+        sleep = AsyncMock()
+        with patch("main.asyncio.sleep", sleep):
+            for _ in range(50):
+                await startup_pause.original()
+
+        delays = [c.args[0] for c in sleep.await_args_list]
+        assert len(delays) == 50
+        assert all(8 <= d <= 16 for d in delays)
+        assert len(set(delays)) > 1
     
     @pytest.mark.asyncio
     async def test_lifespan_full_circle_initialization(self, tmp_path, monkeypatch):

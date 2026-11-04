@@ -63,6 +63,7 @@ from kiro.config import (
     ACCOUNT_QUOTA_PROBE_INTERVAL,
     ACCOUNT_QUOTA_RESET_GRACE,
     ACCOUNT_USAGE_POLL_INTERVAL,
+    ACCOUNT_USAGE_POLL_JITTER,
     STATE_SAVE_INTERVAL_SECONDS,
     FALLBACK_MODELS,
     DEFAULT_MAX_INPUT_TOKENS,
@@ -83,8 +84,52 @@ _QUOTA_STATES = (QUOTA_HEALTHY, QUOTA_EXHAUSTED, QUOTA_BLOCKED)
 # A reset time further ahead than this is treated as unknown (e.g. milliseconds)
 _MAX_RESET_HORIZON_SECONDS = 45 * 86400
 
-# Pause between per-account usage queries in one poller pass
-_USAGE_POLL_ACCOUNT_PAUSE_SECONDS = 1
+# Random delay in seconds before the first poller pass after startup
+_USAGE_POLL_FIRST_DELAY_RANGE = (60.0, 300.0)
+
+# Random pause in seconds between per-account usage queries in one poller pass
+_USAGE_POLL_ACCOUNT_PAUSE_RANGE = (8.0, 20.0)
+
+
+def _usage_poll_spread() -> float:
+    """
+    Get the random spread applied to each poll interval.
+
+    Returns:
+        ACCOUNT_USAGE_POLL_JITTER, capped at half of ACCOUNT_USAGE_POLL_INTERVAL
+    """
+    return min(float(ACCOUNT_USAGE_POLL_JITTER), ACCOUNT_USAGE_POLL_INTERVAL / 2)
+
+
+def _usage_poll_first_delay() -> float:
+    """
+    Get a random delay before the first poller pass.
+
+    Returns:
+        Seconds within _USAGE_POLL_FIRST_DELAY_RANGE
+    """
+    return random.uniform(*_USAGE_POLL_FIRST_DELAY_RANGE)
+
+
+def _usage_poll_account_pause() -> float:
+    """
+    Get a random pause between two account queries in one poller pass.
+
+    Returns:
+        Seconds within _USAGE_POLL_ACCOUNT_PAUSE_RANGE
+    """
+    return random.uniform(*_USAGE_POLL_ACCOUNT_PAUSE_RANGE)
+
+
+def _usage_poll_interval_delay() -> float:
+    """
+    Get a random delay until the next poller pass.
+
+    Returns:
+        ACCOUNT_USAGE_POLL_INTERVAL plus or minus up to _usage_poll_spread() seconds
+    """
+    spread = _usage_poll_spread()
+    return ACCOUNT_USAGE_POLL_INTERVAL + random.uniform(-spread, spread)
 
 
 def _is_parkable(snapshot: Optional[UsageSnapshot], now: float) -> bool:
@@ -651,12 +696,13 @@ class AccountManager:
     
     async def poll_usage_periodically(self) -> None:
         """
-        Background task that polls usage limits for every initialized account.
-        
+        Background task that polls usage limits for every account.
+
         Parks exhausted accounts before a request hits them and restores parked
-        accounts after the reset. The first pass runs at once, then one pass every
-        ACCOUNT_USAGE_POLL_INTERVAL seconds. Returns immediately when there is at
-        most one account or the interval is 0.
+        accounts after the reset. The first pass runs after a random delay of
+        1-5 minutes, then one pass every ACCOUNT_USAGE_POLL_INTERVAL seconds plus
+        or minus a random spread, so polls never run on a fixed schedule.
+        Returns immediately when there is at most one account or the interval is 0.
         
         Raises:
             asyncio.CancelledError: When the task is cancelled (propagated)
@@ -668,34 +714,43 @@ class AccountManager:
             )
             return
         
-        logger.info(f"Usage poller started (interval {ACCOUNT_USAGE_POLL_INTERVAL}s)")
+        logger.info(
+            f"Usage poller started (interval {ACCOUNT_USAGE_POLL_INTERVAL}s "
+            f"+/- {_usage_poll_spread():.0f}s)"
+        )
         warned_pairs: Set[Tuple[str, str]] = set()
+        await asyncio.sleep(_usage_poll_first_delay())
         while True:
             await self._poll_usage_once(warned_pairs)
-            await asyncio.sleep(ACCOUNT_USAGE_POLL_INTERVAL)
+            await asyncio.sleep(_usage_poll_interval_delay())
     
     async def _poll_usage_once(self, warned_pairs: Set[Tuple[str, str]]) -> None:
         """
-        Run one poller pass over all initialized accounts.
-        
-        Accounts are queried one at a time, outside the lock, with a short pause
-        between them. A result is applied under the lock only if the account's
-        quota state did not change while the query ran.
-        
+        Run one poller pass over all accounts.
+
+        Accounts are queried one at a time, outside the lock, with a random pause
+        between them. An account that is not initialized yet (for example, its
+        startup initialization failed) is initialized first, so its usage is
+        watched even before a request uses it. A result is applied under the lock
+        only if the account's quota state did not change while the query ran.
+
         Args:
             warned_pairs: Account ID pairs already reported as sharing a user (updated)
         """
         async with self._lock:
-            account_ids = [
-                account_id
-                for account_id, account in self._accounts.items()
-                if account.auth_manager is not None
-            ]
-        
+            account_ids = list(self._accounts.keys())
+
         for index, account_id in enumerate(account_ids):
             if index > 0:
-                await asyncio.sleep(_USAGE_POLL_ACCOUNT_PAUSE_SECONDS)
-            
+                await asyncio.sleep(_usage_poll_account_pause())
+
+            if self._accounts[account_id].auth_manager is None:
+                if not await self._ensure_initialized(account_id):
+                    logger.debug(
+                        f"Usage poll skipped account {account_id}: initialization failed"
+                    )
+                    continue
+
             async with self._lock:
                 account = self._accounts.get(account_id)
                 if account is None or account.auth_manager is None:

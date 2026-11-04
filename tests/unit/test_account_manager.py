@@ -3007,6 +3007,11 @@ class TestAccountManagerIdentityDedup:
         assert db.stat().st_mtime_ns == mtime_before
 
 
+# Fixed stand-ins for the poller's random delays (distinct from POLL_INTERVAL)
+FIRST_POLL_DELAY = 5
+ACCOUNT_PAUSE = 1
+
+
 def _poll_sleep(calls: list, stop_after_passes: int = 1):
     """
     Build a fake asyncio.sleep that records delays and stops the poller.
@@ -3042,10 +3047,91 @@ async def _run_poller(manager: AccountManager, fetch, now: float = QUOTA_NOW, pa
     calls = []
     with _at(now), patch("kiro.account_manager.fetch_usage_limits", fetch), patch(
         "kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", POLL_INTERVAL
+    ), patch(
+        "kiro.account_manager._usage_poll_first_delay", return_value=FIRST_POLL_DELAY
+    ), patch(
+        "kiro.account_manager._usage_poll_account_pause", return_value=ACCOUNT_PAUSE
+    ), patch(
+        "kiro.account_manager._usage_poll_interval_delay", return_value=POLL_INTERVAL
     ), patch("kiro.account_manager.asyncio.sleep", side_effect=_poll_sleep(calls, passes)):
         with pytest.raises(asyncio.CancelledError):
             await manager.poll_usage_periodically()
     return calls
+
+
+class TestUsagePollTiming:
+    """
+    Tests for the poller's randomized delays.
+    """
+
+    @staticmethod
+    def _samples(func, count: int = 200) -> list:
+        """
+        Call a delay function many times.
+
+        Args:
+            func: Zero-argument delay function.
+            count: Number of samples.
+
+        Returns:
+            List of returned delays.
+        """
+        return [func() for _ in range(count)]
+
+    def test_interval_delay_stays_within_spread(self):
+        """
+        What it does: Samples the delay between passes with interval 21600 and jitter 3600.
+        Purpose: Every delay lies in 18000-25200 s and the delays are not all equal.
+        """
+        from kiro import account_manager as am
+
+        with patch.object(am, "ACCOUNT_USAGE_POLL_INTERVAL", 21600), patch.object(
+            am, "ACCOUNT_USAGE_POLL_JITTER", 3600
+        ):
+            delays = self._samples(am._usage_poll_interval_delay)
+
+        assert all(18000 <= d <= 25200 for d in delays)
+        assert len(set(delays)) > 1
+
+    def test_interval_spread_capped_at_half_interval(self):
+        """
+        What it does: Sets a jitter larger than the interval itself.
+        Purpose: The spread is capped at half the interval, so a delay is never negative.
+        """
+        from kiro import account_manager as am
+
+        with patch.object(am, "ACCOUNT_USAGE_POLL_INTERVAL", 600), patch.object(
+            am, "ACCOUNT_USAGE_POLL_JITTER", 3600
+        ):
+            assert am._usage_poll_spread() == 300
+            delays = self._samples(am._usage_poll_interval_delay)
+
+        assert all(300 <= d <= 900 for d in delays)
+
+    def test_zero_jitter_gives_exact_interval(self):
+        """
+        What it does: Sets the jitter to 0.
+        Purpose: The delay equals the interval.
+        """
+        from kiro import account_manager as am
+
+        with patch.object(am, "ACCOUNT_USAGE_POLL_INTERVAL", 21600), patch.object(
+            am, "ACCOUNT_USAGE_POLL_JITTER", 0
+        ):
+            assert self._samples(am._usage_poll_interval_delay, 5) == [21600.0] * 5
+
+    def test_first_delay_and_account_pause_ranges(self):
+        """
+        What it does: Samples the first-pass delay and the pause between accounts.
+        Purpose: They stay within 60-300 s and 8-20 s and vary between calls.
+        """
+        from kiro import account_manager as am
+
+        first = self._samples(am._usage_poll_first_delay)
+        pause = self._samples(am._usage_poll_account_pause)
+
+        assert all(60 <= d <= 300 for d in first) and len(set(first)) > 1
+        assert all(8 <= d <= 20 for d in pause) and len(set(pause)) > 1
 
 
 class TestAccountManagerUsagePoller:
@@ -3074,7 +3160,7 @@ class TestAccountManagerUsagePoller:
         assert account.probe_in_flight is False
         assert manager._accounts["acc1"].quota_state == QUOTA_HEALTHY
         assert manager._accounts["acc1"].usage_snapshot == fine
-        assert calls == [1, POLL_INTERVAL]
+        assert calls == [FIRST_POLL_DELAY, ACCOUNT_PAUSE, POLL_INTERVAL]
         assert fetch.await_count == 2
 
     @pytest.mark.asyncio
@@ -3213,19 +3299,53 @@ class TestAccountManagerUsagePoller:
         assert failures and all(level == "DEBUG" for level, _ in failures)
 
     @pytest.mark.asyncio
-    async def test_poller_skips_uninitialized_accounts(self, tmp_path):
+    async def test_poller_initializes_uninitialized_accounts(self, tmp_path):
         """
-        What it does: One account has no auth manager yet.
-        Purpose: Only initialized accounts are queried, and no pause precedes a lone query.
+        What it does: One account has no auth manager yet (its startup init failed).
+        Purpose: The poller initializes it first, then queries its usage like the others.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc1"]
+        account.auth_manager = None
+        fresh_auth = MagicMock()
+
+        async def initialize(account_id):
+            manager._accounts[account_id].auth_manager = fresh_auth
+            return True
+
+        fetch = AsyncMock(return_value=_snapshot(1.0, 700.0, QUOTA_NOW + 86400))
+
+        with patch.object(manager, "_initialize_account", AsyncMock(side_effect=initialize)) as init:
+            calls = await _run_poller(manager, fetch)
+
+        init.assert_awaited_once_with("acc1")
+        assert [c.args[0] for c in fetch.await_args_list] == [
+            manager._accounts["acc0"].auth_manager,
+            fresh_auth,
+        ]
+        assert account.usage_snapshot is not None
+        assert calls == [FIRST_POLL_DELAY, ACCOUNT_PAUSE, POLL_INTERVAL]
+
+    @pytest.mark.asyncio
+    async def test_poller_skips_account_whose_init_fails(self, tmp_path):
+        """
+        What it does: An uninitialized account still cannot be initialized.
+        Purpose: It is skipped without a usage query, and the other accounts are polled.
         """
         manager = _make_quota_manager(tmp_path)
         manager._accounts["acc1"].auth_manager = None
         fetch = AsyncMock(return_value=_snapshot(1.0, 700.0, QUOTA_NOW + 86400))
 
-        calls = await _run_poller(manager, fetch)
+        with patch.object(manager, "_initialize_account", AsyncMock(return_value=False)) as init:
+            with _capture_logs() as logs:
+                calls = await _run_poller(manager, fetch)
 
+        init.assert_awaited_once_with("acc1")
         fetch.assert_awaited_once_with(manager._accounts["acc0"].auth_manager)
-        assert calls == [POLL_INTERVAL]
+        assert manager._accounts["acc1"].auth_manager is None
+        assert manager._accounts["acc1"].quota_state == QUOTA_HEALTHY
+        assert any(level == "DEBUG" and "acc1" in m for level, m in logs)
+        assert calls == [FIRST_POLL_DELAY, ACCOUNT_PAUSE, POLL_INTERVAL]
 
     @pytest.mark.asyncio
     async def test_poller_discards_result_when_state_changed(self, tmp_path):
@@ -3271,8 +3391,8 @@ class TestAccountManagerUsagePoller:
     @pytest.mark.asyncio
     async def test_poller_runs_every_interval(self, tmp_path):
         """
-        What it does: Runs three passes.
-        Purpose: The first pass starts at once, then one pass per interval with 1 s pauses.
+        What it does: Runs three passes over three accounts.
+        Purpose: One first-pass delay, then per pass a pause between accounts and one interval.
         """
         manager = _make_quota_manager(tmp_path, count=3)
         fetch = AsyncMock(return_value=_snapshot(1.0, 700.0, QUOTA_NOW + 86400))
@@ -3280,7 +3400,7 @@ class TestAccountManagerUsagePoller:
         calls = await _run_poller(manager, fetch, passes=3)
 
         assert fetch.await_count == 9
-        assert calls == [1, 1, POLL_INTERVAL] * 3
+        assert calls == [FIRST_POLL_DELAY] + [ACCOUNT_PAUSE, ACCOUNT_PAUSE, POLL_INTERVAL] * 3
 
     @pytest.mark.asyncio
     async def test_poller_disabled_for_single_account(self, tmp_path):

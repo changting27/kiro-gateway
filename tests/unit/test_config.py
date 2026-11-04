@@ -1431,6 +1431,7 @@ class TestAccountQuotaConfig:
 
     _NAMES = (
         "ACCOUNT_USAGE_POLL_INTERVAL",
+        "ACCOUNT_USAGE_POLL_JITTER",
         "ACCOUNT_QUOTA_PROBE_INTERVAL",
         "ACCOUNT_QUOTA_RESET_GRACE",
         "ACCOUNT_FAILOVER_MAX_SECONDS",
@@ -1439,7 +1440,7 @@ class TestAccountQuotaConfig:
     def test_account_quota_defaults(self) -> None:
         """
         What it does: Reloads config without the quota variables set.
-        Purpose: Defaults are 600 / 3600 / 300 / 120 seconds.
+        Purpose: Defaults are 21600 (+/- 3600) / 3600 / 300 / 120 seconds.
         """
         import importlib
         import kiro.config as config_module
@@ -1449,7 +1450,8 @@ class TestAccountQuotaConfig:
                 os.environ.pop(name, None)
             importlib.reload(config_module)
 
-            assert config_module.ACCOUNT_USAGE_POLL_INTERVAL == 600
+            assert config_module.ACCOUNT_USAGE_POLL_INTERVAL == 21600
+            assert config_module.ACCOUNT_USAGE_POLL_JITTER == 3600
             assert config_module.ACCOUNT_QUOTA_PROBE_INTERVAL == 3600
             assert config_module.ACCOUNT_QUOTA_RESET_GRACE == 300
             assert config_module.ACCOUNT_FAILOVER_MAX_SECONDS == 120
@@ -1466,6 +1468,7 @@ class TestAccountQuotaConfig:
 
         env = {
             "ACCOUNT_USAGE_POLL_INTERVAL": "-1",
+            "ACCOUNT_USAGE_POLL_JITTER": "-5",
             "ACCOUNT_QUOTA_PROBE_INTERVAL": "5",
             "ACCOUNT_QUOTA_RESET_GRACE": "-30",
             "ACCOUNT_FAILOVER_MAX_SECONDS": "1",
@@ -1474,6 +1477,7 @@ class TestAccountQuotaConfig:
             importlib.reload(config_module)
 
             assert config_module.ACCOUNT_USAGE_POLL_INTERVAL == 0
+            assert config_module.ACCOUNT_USAGE_POLL_JITTER == 0
             assert config_module.ACCOUNT_QUOTA_PROBE_INTERVAL == 60
             assert config_module.ACCOUNT_QUOTA_RESET_GRACE == 0
             assert config_module.ACCOUNT_FAILOVER_MAX_SECONDS == 10
@@ -1490,6 +1494,7 @@ class TestAccountQuotaConfig:
 
         env = {
             "ACCOUNT_USAGE_POLL_INTERVAL": "0",
+            "ACCOUNT_USAGE_POLL_JITTER": "120",
             "ACCOUNT_QUOTA_PROBE_INTERVAL": "60",
             "ACCOUNT_QUOTA_RESET_GRACE": "0",
             "ACCOUNT_FAILOVER_MAX_SECONDS": "45",
@@ -1498,6 +1503,7 @@ class TestAccountQuotaConfig:
             importlib.reload(config_module)
 
             assert config_module.ACCOUNT_USAGE_POLL_INTERVAL == 0
+            assert config_module.ACCOUNT_USAGE_POLL_JITTER == 120
             assert config_module.ACCOUNT_QUOTA_PROBE_INTERVAL == 60
             assert config_module.ACCOUNT_QUOTA_RESET_GRACE == 0
             assert config_module.ACCOUNT_FAILOVER_MAX_SECONDS == 45
