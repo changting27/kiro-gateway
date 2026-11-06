@@ -2884,10 +2884,10 @@ class TestMessagesSharedExecutorErrors:
         error_data = json.loads(frames[-1].split("data: ", 1)[1])
         assert error_data["error"]["type"] == "api_error"
         assert error_data["error"]["message"] == "The server closed the connection."
-        mock_debug_logger.flush_on_error.assert_called_once_with(500, "The server closed the connection.")
+        mock_debug_logger.flush_on_error.assert_called_once_with(502, "The server closed the connection.")
         mock_debug_logger.discard_buffers.assert_not_called()
         assert not any("HTTP 200" in line and "completed" in line for line in log_lines)
-        assert any("HTTP 500 - POST /v1/messages (streaming)" in line for line in log_lines)
+        assert any("HTTP 502 - POST /v1/messages (streaming)" in line for line in log_lines)
         mock_client.close.assert_awaited()
 
     @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
@@ -3288,3 +3288,45 @@ class TestAccountPoolExecutor:
         assert http_client.request_with_retry.await_count == 1
         assert response.status_code == 503
         assert "Too many requests from account A" in response.text
+
+
+class TestAnthropicUpstreamDisconnectStatus:
+    """A non-streaming upstream disconnect on /v1/messages returns 502 in the Anthropic envelope."""
+
+    @patch('kiro.routes_common.collect_nonstreaming_with_retry', new_callable=AsyncMock)
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_messages_nonstreaming_upstream_disconnect_returns_502(
+        self, mock_client_class, mock_collect, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: The non-streaming collector raises UpstreamStreamError.
+        Purpose: 502 with {"type": "error", "error": {"type": "api_error", ...}}, not a 500.
+        """
+        from kiro.streaming_core import UpstreamStreamError
+
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+        mock_collect.side_effect = UpstreamStreamError("The server closed the connection.")
+
+        response = test_client.post(
+            "/v1/messages",
+            headers={"x-api-key": valid_proxy_api_key},
+            json={
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 100,
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": False,
+            },
+        )
+
+        assert response.status_code == 502
+        body = response.json()
+        assert "detail" not in body
+        assert body == {
+            "type": "error",
+            "error": {"type": "api_error", "message": "The server closed the connection."},
+        }

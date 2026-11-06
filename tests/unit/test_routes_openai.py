@@ -2528,7 +2528,7 @@ class TestChatCompletionsStreamUpstreamDisconnect:
     ):
         """
         What it does: When the upstream closes the connection mid-stream, the
-                      stream ends with `data: [DONE]`, logs a 500 and flushes
+                      stream ends with `data: [DONE]`, logs a 502 and flushes
                       debug buffers.
         Purpose: UpstreamStreamError subclasses Exception directly; it must not
                  be logged as a completed 200 with debug buffers discarded.
@@ -2571,10 +2571,10 @@ class TestChatCompletionsStreamUpstreamDisconnect:
         # Assert
         print(f"Body: {text!r}")
         assert text.endswith("data: [DONE]\n\n")
-        mock_debug_logger.flush_on_error.assert_called_once_with(500, "The server closed the connection.")
+        mock_debug_logger.flush_on_error.assert_called_once_with(502, "The server closed the connection.")
         mock_debug_logger.discard_buffers.assert_not_called()
         assert not any("HTTP 200" in line and "completed" in line for line in log_lines)
-        assert any("HTTP 500 - POST /v1/chat/completions (streaming)" in line for line in log_lines)
+        assert any("HTTP 502 - POST /v1/chat/completions (streaming)" in line for line in log_lines)
         mock_client.close.assert_awaited()
 
 
@@ -2910,3 +2910,90 @@ class TestAccountPoolExecutor:
         assert http_client.request_with_retry.await_count == 1
         assert response.status_code == 503
         assert "Too many requests from account A" in response.text
+
+
+class TestOpenAIUpstreamDisconnectStatus:
+    """
+    A non-streaming upstream disconnect (after the collector's own retry) is a
+    Bad Gateway: the gateway did not fail, the upstream connection did.
+    """
+
+    @patch('kiro.routes_common.debug_logger')
+    @patch('kiro.routes_common.collect_nonstreaming_with_retry', new_callable=AsyncMock)
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_chat_nonstreaming_upstream_disconnect_returns_502(
+        self, mock_client_class, mock_collect, mock_debug_logger, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: The non-streaming collector raises UpstreamStreamError.
+        Purpose: The client gets 502 with the disconnect message, not a 500 "Internal Server Error".
+        """
+        from kiro.streaming_core import UpstreamStreamError
+
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+        mock_collect.side_effect = UpstreamStreamError("The server closed the connection.")
+
+        response = test_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+            json={"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}], "stream": False},
+        )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == "The server closed the connection."
+        assert "Internal Server Error" not in response.text
+        mock_debug_logger.flush_on_error.assert_called_once_with(502, "The server closed the connection.")
+        mock_client.close.assert_awaited()
+
+    @patch('kiro.routes_common.collect_nonstreaming_with_retry', new_callable=AsyncMock)
+    def test_chat_nonstreaming_upstream_disconnect_returns_502_in_account_pool(
+        self, mock_collect, post_through_account_pool, valid_proxy_api_key
+    ):
+        """
+        What it does: Same disconnect through the multi-account executor.
+        Purpose: The pool path also returns 502, and does not fail over to another account.
+        """
+        from kiro.streaming_core import UpstreamStreamError
+
+        mock_collect.side_effect = UpstreamStreamError("The server closed the connection.")
+
+        response, manager, _ = post_through_account_pool(
+            "/v1/chat/completions",
+            {"Authorization": f"Bearer {valid_proxy_api_key}"},
+            {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}], "stream": False},
+            [(200, b"")],
+        )
+
+        assert response.status_code == 502
+        assert manager.get_next_account.await_count == 1
+        manager.report_failure.assert_not_awaited()
+
+    @patch('kiro.routes_common.collect_nonstreaming_with_retry', new_callable=AsyncMock)
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_chat_nonstreaming_other_errors_stay_500(
+        self, mock_client_class, mock_collect, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: The collector raises an ordinary RuntimeError.
+        Purpose: Genuine gateway failures still return 500.
+        """
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+        mock_collect.side_effect = RuntimeError("collector exploded")
+
+        response = test_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+            json={"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}], "stream": False},
+        )
+
+        assert response.status_code == 500

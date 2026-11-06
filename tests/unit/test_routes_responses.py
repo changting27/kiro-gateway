@@ -386,7 +386,7 @@ class TestResponsesStreamUpstreamDisconnect:
     ):
         """
         What it does: When the upstream closes the connection mid-stream, the
-                      stream ends with `data: [DONE]`, logs a 500 and flushes
+                      stream ends with `data: [DONE]`, logs a 502 and flushes
                       debug buffers.
         Purpose: UpstreamStreamError subclasses Exception directly; it must not
                  be logged as a completed 200 with debug buffers discarded.
@@ -429,10 +429,10 @@ class TestResponsesStreamUpstreamDisconnect:
         # Assert
         print(f"Body: {text!r}")
         assert text.endswith("data: [DONE]\n\n")
-        mock_debug_logger.flush_on_error.assert_called_once_with(500, "The server closed the connection.")
+        mock_debug_logger.flush_on_error.assert_called_once_with(502, "The server closed the connection.")
         mock_debug_logger.discard_buffers.assert_not_called()
         assert not any("HTTP 200" in line and "completed" in line for line in log_lines)
-        assert any("HTTP 500 - POST /v1/responses (streaming)" in line for line in log_lines)
+        assert any("HTTP 502 - POST /v1/responses (streaming)" in line for line in log_lines)
         mock_client.close.assert_awaited()
 
 
@@ -708,3 +708,35 @@ class TestAccountPoolExecutor:
         assert http_client.request_with_retry.await_count == 1
         assert response.status_code == 503
         assert "Too many requests from account A" in response.text
+
+
+class TestResponsesUpstreamDisconnectStatus:
+    """A non-streaming upstream disconnect on /v1/responses returns 502."""
+
+    @patch('kiro.routes_common.collect_nonstreaming_with_retry', new_callable=AsyncMock)
+    @patch('kiro.routes_common.KiroHttpClient')
+    def test_responses_nonstreaming_upstream_disconnect_returns_502(
+        self, mock_client_class, mock_collect, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: The non-streaming collector raises UpstreamStreamError.
+        Purpose: The client gets 502 with the disconnect message.
+        """
+        from kiro.streaming_core import UpstreamStreamError
+
+        upstream_response = AsyncMock()
+        upstream_response.status_code = 200
+        mock_client = AsyncMock()
+        mock_client.request_with_retry = AsyncMock(return_value=upstream_response)
+        mock_client.close = AsyncMock()
+        mock_client_class.return_value = mock_client
+        mock_collect.side_effect = UpstreamStreamError("The server closed the connection.")
+
+        response = test_client.post(
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+            json={"model": "claude-sonnet-4-5", "input": "Hi", "stream": False},
+        )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == "The server closed the connection."

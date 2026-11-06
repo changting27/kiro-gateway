@@ -269,6 +269,53 @@ async def _read_error_text(response: httpx.Response) -> str:
     return error_content.decode("utf-8", errors="replace")
 
 
+# Status reported when the upstream closes the connection mid-response. The
+# gateway itself did not fail, so this is a Bad Gateway, not an Internal Server Error.
+UPSTREAM_DISCONNECT_STATUS_CODE: int = 502
+
+
+def _stream_error_status(error: Optional[Exception]) -> int:
+    """
+    Choose the status logged for a failed streaming response.
+
+    Args:
+        error: The exception that ended the stream, or None.
+
+    Returns:
+        502 for an upstream mid-response disconnect, otherwise 500.
+    """
+    if isinstance(error, UpstreamStreamError):
+        return UPSTREAM_DISCONNECT_STATUS_CODE
+    return 500
+
+
+def _upstream_disconnect_response(
+    *,
+    endpoint: str,
+    error: UpstreamStreamError,
+    build_client_error: Optional[ClientErrorBuilder],
+) -> Any:
+    """
+    Build the client response for an upstream disconnect in a non-streaming request.
+
+    Args:
+        endpoint: Endpoint label for logging.
+        error: The upstream disconnect, after the collector's own retry.
+        build_client_error: Endpoint-specific error body builder, or None.
+
+    Returns:
+        A 502 JSONResponse (Anthropic).
+
+    Raises:
+        HTTPException: 502 when build_client_error is None (OpenAI).
+    """
+    message = str(error) or "Upstream closed the connection before the response was complete."
+    logger.error(f"HTTP {UPSTREAM_DISCONNECT_STATUS_CODE} - POST {endpoint} - {message[:100]}")
+    if debug_logger:
+        debug_logger.flush_on_error(UPSTREAM_DISCONNECT_STATUS_CODE, message)
+    return _gateway_error(build_client_error, UPSTREAM_DISCONNECT_STATUS_CODE, message)
+
+
 def _make_stream_wrapper(
     *,
     endpoint: str,
@@ -323,11 +370,12 @@ def _make_stream_wrapper(
             raise
         finally:
             await http_client.close()
+            error_status = _stream_error_status(streaming_error)
             if streaming_error:
                 error_type = type(streaming_error).__name__
                 error_msg = str(streaming_error) if str(streaming_error) else "(empty message)"
                 logger.error(
-                    f"HTTP 500 - POST {endpoint} (streaming) - [{error_type}] {error_msg[:100]}"
+                    f"HTTP {error_status} - POST {endpoint} (streaming) - [{error_type}] {error_msg[:100]}"
                 )
             elif client_disconnected:
                 logger.info(f"HTTP 200 - POST {endpoint} (streaming) - client disconnected")
@@ -335,7 +383,7 @@ def _make_stream_wrapper(
                 logger.info(f"HTTP 200 - POST {endpoint} (streaming) - completed")
             if debug_logger:
                 if streaming_error:
-                    debug_logger.flush_on_error(500, str(streaming_error))
+                    debug_logger.flush_on_error(error_status, str(streaming_error))
                 else:
                     debug_logger.discard_buffers()
 
@@ -689,6 +737,11 @@ async def _execute_with_account_system(
             if debug_logger:
                 debug_logger.flush_on_error(e.status_code, str(e.detail))
             raise
+        except UpstreamStreamError as e:
+            await http_client.close()
+            return _upstream_disconnect_response(
+                endpoint=endpoint, error=e, build_client_error=build_client_error
+            )
         except Exception as e:
             await http_client.close()
             logger.error(f"Internal error: {e}", exc_info=True)
@@ -812,6 +865,11 @@ async def _execute_legacy(
         if debug_logger:
             debug_logger.flush_on_error(e.status_code, str(e.detail))
         raise
+    except UpstreamStreamError as e:
+        await http_client.close()
+        return _upstream_disconnect_response(
+            endpoint=endpoint, error=e, build_client_error=build_client_error
+        )
     except Exception as e:
         await http_client.close()
         logger.error(f"Internal error: {e}", exc_info=True)
