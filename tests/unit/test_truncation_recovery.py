@@ -10,7 +10,6 @@ Tests cover:
 - Message format validation
 """
 
-import os
 from unittest.mock import patch
 
 import pytest
@@ -25,65 +24,46 @@ from kiro.truncation_recovery import (
 class TestRecoveryEnabledCheck:
     """Test suite for recovery enabled/disabled check."""
 
-    @pytest.fixture(autouse=True)
-    def _restore_config(self):
-        """
-        Reload kiro.config after each test, once patch.dict has restored the environment.
-
-        These tests reload the config module to exercise TRUNCATION_RECOVERY parsing.
-        Without this, the reloaded value would leak into every later test in the session.
-        """
-        yield
-        from importlib import reload
-        from kiro import config
-        reload(config)
-    
-    def test_should_inject_recovery_when_enabled(self):
+    def test_should_inject_recovery_when_enabled(self) -> None:
         """
         Test Case 2.3: Recovery enabled check (enabled)
-        
+
         What it does: Verify should_inject_recovery() returns True when enabled
         Goal: Ensure config is respected
+
+        The flag is patched on kiro.config instead of reloading the module, so
+        no reloaded setting can leak into later tests. Parsing of the
+        TRUNCATION_RECOVERY environment variable is covered in test_config.py.
         """
         print("\n=== Test: Recovery enabled check (enabled) ===")
-        
+
         # Arrange & Act
-        with patch.dict(os.environ, {"TRUNCATION_RECOVERY": "true"}):
-            # Need to reload config to pick up env change
-            from importlib import reload
-            from kiro import config
-            reload(config)
-            
+        with patch("kiro.config.TRUNCATION_RECOVERY", True):
             result = should_inject_recovery()
-            print(f"TRUNCATION_RECOVERY=true → should_inject_recovery() = {result}")
-        
+            print(f"TRUNCATION_RECOVERY=True -> should_inject_recovery() = {result}")
+
         # Assert
-        assert result is True, "Should return True when TRUNCATION_RECOVERY=true"
-        
+        assert result is True, "Should return True when TRUNCATION_RECOVERY is enabled"
+
         print("✅ Test passed: Recovery enabled check works")
-    
-    def test_should_inject_recovery_when_disabled(self):
+
+    def test_should_inject_recovery_when_disabled(self) -> None:
         """
         Test Case 2.3: Recovery enabled check (disabled)
-        
+
         What it does: Verify should_inject_recovery() returns False when disabled
         Goal: Ensure config is respected
         """
         print("\n=== Test: Recovery enabled check (disabled) ===")
-        
+
         # Arrange & Act
-        with patch.dict(os.environ, {"TRUNCATION_RECOVERY": "false"}):
-            # Need to reload config to pick up env change
-            from importlib import reload
-            from kiro import config
-            reload(config)
-            
+        with patch("kiro.config.TRUNCATION_RECOVERY", False):
             result = should_inject_recovery()
-            print(f"TRUNCATION_RECOVERY=false → should_inject_recovery() = {result}")
-        
+            print(f"TRUNCATION_RECOVERY=False -> should_inject_recovery() = {result}")
+
         # Assert
-        assert result is False, "Should return False when TRUNCATION_RECOVERY=false"
-        
+        assert result is False, "Should return False when TRUNCATION_RECOVERY is disabled"
+
         print("✅ Test passed: Recovery disabled check works")
 
 

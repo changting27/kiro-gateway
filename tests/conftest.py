@@ -9,11 +9,206 @@ All tests MUST be completely isolated from the network.
 
 import asyncio
 import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+from pathlib import Path
 import pytest
 import time
-from typing import AsyncGenerator, Dict, Any, List
+from typing import AsyncGenerator, Dict, Any, List, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from datetime import datetime, timezone
+
+
+# =============================================================================
+# Process-wide isolation from real credentials and configuration
+# =============================================================================
+#
+# This block runs when pytest imports conftest.py, before any test module
+# imports kiro.config. It must stay above every import of kiro or main.
+#
+# Without it, kiro.config reads the developer's .env (for example
+# ACCOUNT_SYSTEM=true and a real KIRO_CLI_DB_FILE), and any test that reloads
+# kiro.config resets ACCOUNTS_CONFIG_FILE / ACCOUNTS_STATE_FILE to the real
+# credentials.json / state.json. A later test_client then starts the app on
+# real accounts and the mocked token refresh writes fake tokens into the real
+# kiro-cli database.
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_HOME = Path(os.path.expanduser("~")).resolve()
+
+TEST_SANDBOX = Path(tempfile.mkdtemp(prefix="kiro-gateway-tests-")).resolve()
+TEST_WORKDIR = TEST_SANDBOX / "work"
+TEST_WORKDIR.mkdir()
+
+# Credential sources and paths that must never come from the developer's setup.
+_REMOVED_ENV_VARS = (
+    "KIRO_CLI_DB_FILE",
+    "KIRO_CREDS_FILE",
+    "REFRESH_TOKEN",
+    "PROFILE_ARN",
+    "KIRO_EXTRA_CA_CERTS",
+    "VPN_PROXY_URL",
+    "DEBUG_MODE",
+    "DEBUG_DIR",
+)
+_TEST_ENV = {
+    # python-dotenv >= 1.1 honours this; the file guard below catches older versions.
+    "PYTHON_DOTENV_DISABLED": "1",
+    "ACCOUNT_SYSTEM": "false",
+    "ACCOUNTS_CONFIG_FILE": str(TEST_SANDBOX / "credentials.json"),
+    "ACCOUNTS_STATE_FILE": str(TEST_SANDBOX / "state.json"),
+    "PROXY_API_KEY": "test_proxy_key_12345",
+    "HYPOTHESIS_STORAGE_DIRECTORY": str(TEST_SANDBOX / "hypothesis"),
+    "KIRO_TEST_SANDBOX": str(TEST_SANDBOX),
+}
+for _name in _REMOVED_ENV_VARS:
+    os.environ.pop(_name, None)
+os.environ.update(_TEST_ENV)
+
+_ORIGINAL_CWD = os.getcwd()
+
+# Paths no test may open, connect to, rename, or delete.
+_PROTECTED_DIRS = tuple(
+    os.path.realpath(str(_HOME / part))
+    for part in (
+        ".local/share/kiro-cli",
+        ".local/share/amazon-q",
+        ".kiro-accounts",
+        ".kiro",
+        ".aws/sso",
+    )
+)
+_PROTECTED_REPO_PREFIXES = (".env", "credentials.json", "state.json")
+_ALLOWED_REPO_FILES = (".env.example",)
+_GUARDED_EVENTS = {
+    "open",
+    "sqlite3.connect",
+    "os.remove",
+    "os.rename",
+    "os.truncate",
+    "os.chmod",
+    "os.chown",
+    "os.utime",
+    "shutil.copyfile",
+    "shutil.move",
+}
+
+isolation_violations: List[str] = []
+_guard_state = threading.local()
+
+
+def _normalize_audited_path(raw: Any) -> Optional[str]:
+    """
+    Turn an audited path argument into an absolute, symlink-free path.
+
+    Args:
+        raw: Path argument from an audit event (str, bytes, PathLike, or fd).
+
+    Returns:
+        The resolved path, or None if the argument is not a filesystem path.
+    """
+    if raw is None or isinstance(raw, int):
+        return None
+    try:
+        path = os.fsdecode(os.fspath(raw))
+    except TypeError:
+        return None
+    if path.startswith("file:"):
+        path = path[len("file:"):].split("?", 1)[0]
+    if not path or path == ":memory:":
+        return None
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def is_protected_path(path: str) -> bool:
+    """
+    Check whether a resolved path holds real credentials or real configuration.
+
+    Args:
+        path: Absolute, resolved path.
+
+    Returns:
+        True if tests must not touch the path.
+    """
+    for directory in _PROTECTED_DIRS:
+        if path == directory or path.startswith(directory + os.sep):
+            return True
+    parent, name = os.path.split(path)
+    if parent == str(_REPO_ROOT) and name not in _ALLOWED_REPO_FILES:
+        return name.startswith(_PROTECTED_REPO_PREFIXES)
+    return False
+
+
+def _protected_path_guard(event: str, args: tuple) -> None:
+    """
+    Audit hook that blocks file access to real credentials and configuration.
+
+    Args:
+        event: Audit event name.
+        args: Audit event arguments.
+
+    Raises:
+        PermissionError: If the event targets a protected path.
+    """
+    if event not in _GUARDED_EVENTS or getattr(_guard_state, "active", False):
+        return
+    _guard_state.active = True
+    try:
+        candidates = args[:2] if event in ("os.rename", "shutil.copyfile", "shutil.move") else args[:1]
+        for raw in candidates:
+            path = _normalize_audited_path(raw)
+            if path is not None and is_protected_path(path):
+                message = f"test isolation: blocked {event} on protected path {path}"
+                isolation_violations.append(message)
+                raise PermissionError(message)
+    finally:
+        _guard_state.active = False
+
+
+sys.addaudithook(_protected_path_guard)
+
+
+def pytest_sessionstart(session) -> None:
+    """
+    Switch to an empty working directory before any test module is imported.
+
+    kiro.config reads ".env" relative to the working directory, and the
+    defaults credentials.json / state.json / debug_logs are relative too.
+    This runs after pytest has resolved testpaths (which are relative to the
+    invocation directory) and before collection imports kiro.config.
+
+    Args:
+        session: pytest session.
+    """
+    os.chdir(TEST_WORKDIR)
+
+
+def pytest_unconfigure(config) -> None:
+    """
+    Restore the working directory and remove the test sandbox.
+
+    Args:
+        config: pytest config object.
+    """
+    os.chdir(_ORIGINAL_CWD)
+    shutil.rmtree(TEST_SANDBOX, ignore_errors=True)
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:
+    """
+    Fail the session if any code touched a protected path, even outside a test.
+
+    Args:
+        session: pytest session.
+        exitstatus: Exit status computed so far.
+    """
+    if isolation_violations:
+        print("\n".join(["", "TEST ISOLATION VIOLATIONS:", *isolation_violations]))
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
 
 import httpx
 from fastapi.testclient import TestClient
@@ -56,10 +251,12 @@ def setup_test_environment(tmp_path_factory):
     - Patches config paths to use temporary files
     """
     print("🔧 Setting up isolated test environment...")
-    
-    # Create temporary directory for test files
-    tmp_dir = tmp_path_factory.mktemp("test_config")
-    
+
+    # Use the process-wide sandbox: ACCOUNTS_CONFIG_FILE / ACCOUNTS_STATE_FILE in
+    # the environment already point here, so a reload of kiro.config keeps
+    # pointing at these test files instead of the real ones.
+    tmp_dir = TEST_SANDBOX
+
     # Create mock Kiro credentials file (JSON format)
     mock_kiro_creds = {
         "accessToken": "mock_access_token_from_fixture",
@@ -79,9 +276,9 @@ def setup_test_environment(tmp_path_factory):
             "enabled": True
         }
     ]
-    creds_file = tmp_dir / "credentials.json"
+    creds_file = Path(os.environ["ACCOUNTS_CONFIG_FILE"])
     creds_file.write_text(json.dumps(credentials_data, indent=2))
-    
+
     # Patch config paths to use temporary files
     import kiro.config
     original_creds_file = kiro.config.ACCOUNTS_CONFIG_FILE
@@ -100,6 +297,46 @@ def setup_test_environment(tmp_path_factory):
     kiro.config.ACCOUNTS_STATE_FILE = original_state_file
     
     print("🧹 Test environment cleaned up")
+
+
+@pytest.fixture(autouse=True)
+def restore_kiro_config_module():
+    """
+    Undo any reload or attribute change of kiro.config made by a test.
+
+    Several tests reload kiro.config to exercise environment parsing. A reload
+    replaces every setting, so without this the reloaded values would leak into
+    every later test and make results depend on test order.
+
+    Yields:
+        None
+    """
+    module = sys.modules.get("kiro.config")
+    snapshot = dict(module.__dict__) if module is not None else None
+    yield
+    if module is None or sys.modules.get("kiro.config") is not module:
+        return
+    for name in [key for key in module.__dict__ if key not in snapshot]:
+        del module.__dict__[name]
+    module.__dict__.update(snapshot)
+
+
+@pytest.fixture
+def isolation_guard():
+    """
+    Expose the process-wide isolation guard to tests that verify it.
+
+    Returns:
+        Dict with the sandbox path, the repository root, the home directory,
+        the is_protected_path() predicate, and the shared violation list.
+    """
+    return {
+        "sandbox": TEST_SANDBOX,
+        "repo_root": _REPO_ROOT,
+        "home": _HOME,
+        "is_protected_path": is_protected_path,
+        "violations": isolation_violations,
+    }
 
 
 @pytest.fixture

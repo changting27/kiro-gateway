@@ -15,6 +15,8 @@ This is achieved through a global, automatically applied fixture `block_all_netw
 
 Any attempt to make an unauthorized network call will result in immediate test failure with an error, ensuring strict isolation control.
 
+The suite is also isolated from real credentials and configuration. Before any `kiro` module is imported, `tests/conftest.py` removes the credential environment variables (`KIRO_CLI_DB_FILE`, `KIRO_CREDS_FILE`, `REFRESH_TOKEN`, ...), disables `.env` loading, forces `ACCOUNT_SYSTEM=false`, points `ACCOUNTS_CONFIG_FILE` / `ACCOUNTS_STATE_FILE` at a per-session temporary sandbox, and runs the session from an empty working directory. A Python audit hook then raises `PermissionError` on any open, sqlite3 connect, rename or delete of the kiro-cli / AWS SSO credential directories or the repository's `.env`, `credentials.json` and `state.json` (and their backups), and any such attempt fails the session. An autouse fixture restores `kiro.config` after each test, so reloading it in one test cannot change the next test's settings.
+
 ## Running Tests
 
 ### Installing Dependencies
@@ -98,6 +100,7 @@ tests/
 │   ├── test_streaming_anthropic.py # Anthropic streaming response tests (truncation detection, stop_reason priority, initial_response reuse)
 │   ├── test_streaming_core.py      # Shared streaming logic tests (first-token retry, initial_response parameter)
 │   ├── test_streaming_openai.py    # OpenAI streaming response tests (truncation detection, finish_reason priority, initial_response reuse)
+│   ├── test_test_isolation.py      # Suite isolation: sandboxed env/cwd, protected credential paths, kiro.config restore
 │   ├── test_thinking_parser.py     # ThinkingParser tests (FSM for thinking blocks)
 │   ├── test_tokenizer.py           # Tokenizer tests (tiktoken)
 │   ├── test_truncation_recovery.py # Truncation Recovery System tests (synthetic message generation)
