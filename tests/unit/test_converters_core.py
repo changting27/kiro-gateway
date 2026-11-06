@@ -6091,10 +6091,7 @@ class TestGetTruncationRecoverySystemAddition:
         print("Setup: TRUNCATION_RECOVERY=true...")
         
         print("Action: Getting truncation recovery system addition...")
-        with patch.dict(os.environ, {"TRUNCATION_RECOVERY": "true"}):
-            from importlib import reload
-            from kiro import config
-            reload(config)
+        with patch("kiro.config.TRUNCATION_RECOVERY", True):
             
             from kiro.converters_core import get_truncation_recovery_system_addition
             addition = get_truncation_recovery_system_addition()
@@ -6123,10 +6120,7 @@ class TestGetTruncationRecoverySystemAddition:
         print("Setup: TRUNCATION_RECOVERY=false...")
         
         print("Action: Getting truncation recovery system addition...")
-        with patch.dict(os.environ, {"TRUNCATION_RECOVERY": "false"}):
-            from importlib import reload
-            from kiro import config
-            reload(config)
+        with patch("kiro.config.TRUNCATION_RECOVERY", False):
             
             from kiro.converters_core import get_truncation_recovery_system_addition
             addition = get_truncation_recovery_system_addition()
@@ -6143,10 +6137,7 @@ class TestGetTruncationRecoverySystemAddition:
         print("Setup: TRUNCATION_RECOVERY=true...")
         
         print("Action: Getting truncation recovery system addition...")
-        with patch.dict(os.environ, {"TRUNCATION_RECOVERY": "true"}):
-            from importlib import reload
-            from kiro import config
-            reload(config)
+        with patch("kiro.config.TRUNCATION_RECOVERY", True):
             
             from kiro.converters_core import get_truncation_recovery_system_addition
             addition = get_truncation_recovery_system_addition()

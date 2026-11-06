@@ -1435,10 +1435,7 @@ class TestTruncationRecoveryEdgeCases:
         assert stats["tool_truncations"] >= 1
         
         print("Action: Disabling recovery...")
-        with patch.dict(os.environ, {"TRUNCATION_RECOVERY": "false"}):
-            from importlib import reload
-            from kiro import config
-            reload(config)
+        with patch("kiro.config.TRUNCATION_RECOVERY", False):
             
             print("Action: Processing tool_result with recovery disabled...")
             from kiro.truncation_recovery import should_inject_recovery

@@ -24,6 +24,19 @@ from kiro.truncation_recovery import (
 
 class TestRecoveryEnabledCheck:
     """Test suite for recovery enabled/disabled check."""
+
+    @pytest.fixture(autouse=True)
+    def _restore_config(self):
+        """
+        Reload kiro.config after each test, once patch.dict has restored the environment.
+
+        These tests reload the config module to exercise TRUNCATION_RECOVERY parsing.
+        Without this, the reloaded value would leak into every later test in the session.
+        """
+        yield
+        from importlib import reload
+        from kiro import config
+        reload(config)
     
     def test_should_inject_recovery_when_enabled(self):
         """
