@@ -11,6 +11,7 @@ Tests for shared conversion logic used by both OpenAI and Anthropic adapters:
 - Thinking tag injection
 """
 
+import json
 import os
 import pytest
 from unittest.mock import patch
@@ -6468,3 +6469,137 @@ class TestToolNameNormalizationForward:
         blob = json.dumps(result.payload)
         assert normalize_tool_name(self.LONG) in blob
         assert self.LONG not in blob
+
+
+# ==================================================================================================
+# Placeholder content for messages without text
+# ==================================================================================================
+
+class TestToolResultTurnContent:
+    """Tool-result-only user turns get a neutral label, not the empty placeholder.
+
+    Regression: every agent-loop turn was sent as user text "(empty placeholder)".
+    Models answered "empty placeholder message, no new instruction" and sometimes
+    ended the loop. Live probes (2026-11-10) showed "" is accepted by Kiro but makes
+    some models stop, while plain empty user turns are rejected by newer models, so
+    each case keeps its own fallback.
+    """
+
+    _TOOLS = [UnifiedTool(name="read_file", description="Read a file",
+                          input_schema={"type": "object", "properties": {"path": {"type": "string"}}})]
+
+    @staticmethod
+    def _call(tool_id: str) -> dict:
+        return {"id": tool_id, "type": "function",
+                "function": {"name": "read_file", "arguments": '{"path": "/a"}'}}
+
+    @staticmethod
+    def _result(tool_id: str) -> dict:
+        return {"type": "tool_result", "tool_use_id": tool_id, "content": "alpha"}
+
+    def _build(self, messages, thinking=False, tools=True):
+        return build_kiro_payload(
+            messages=messages, system_prompt="", model_id="claude-sonnet-4",
+            tools=self._TOOLS if tools else None, conversation_id="c", profile_arn="",
+            thinking_config=ThinkingConfig(enabled=thinking),
+        ).payload["conversationState"]
+
+    def test_current_tool_result_turn_uses_label(self):
+        """What it does: the current tool-result turn is sent as '(tool results attached)'."""
+        from kiro.converters_core import TOOL_RESULTS_ONLY_CONTENT
+        state = self._build([
+            UnifiedMessage(role="user", content="Read /a"),
+            UnifiedMessage(role="assistant", content="", tool_calls=[self._call("t1")]),
+            UnifiedMessage(role="user", content="", tool_results=[self._result("t1")]),
+        ])
+        current = state["currentMessage"]["userInputMessage"]
+        assert current["content"] == TOOL_RESULTS_ONLY_CONTENT == "(tool results attached)"
+        assert current["userInputMessageContext"]["toolResults"][0]["toolUseId"] == "t1"
+
+    def test_history_tool_result_turns_use_label(self):
+        """What it does: tool-result turns in history get the label; assistant tool turns keep the placeholder."""
+        state = self._build([
+            UnifiedMessage(role="user", content="Read /a then /b"),
+            UnifiedMessage(role="assistant", content="", tool_calls=[self._call("t1")]),
+            UnifiedMessage(role="user", content="", tool_results=[self._result("t1")]),
+            UnifiedMessage(role="assistant", content="", tool_calls=[self._call("t2")]),
+            UnifiedMessage(role="user", content="", tool_results=[self._result("t2")]),
+        ])
+        history = state["history"]
+        users = [h["userInputMessage"]["content"] for h in history if "userInputMessage" in h]
+        assistants = [h["assistantResponseMessage"]["content"] for h in history if "assistantResponseMessage" in h]
+        assert users[0].endswith("Read /a then /b")
+        assert users[1:] == ["(tool results attached)"]
+        # Empty assistant content before a tool call can trigger a Kiro refusal; it stays non-empty.
+        assert assistants == ["(empty placeholder)", "(empty placeholder)"]
+        assert "(empty placeholder)" not in json.dumps(state["currentMessage"])
+
+    def test_tool_results_in_content_blocks_use_label(self):
+        """What it does: tool results given as content blocks (not tool_results) are also labelled."""
+        state = self._build([
+            UnifiedMessage(role="user", content="Read /a"),
+            UnifiedMessage(role="assistant", content="", tool_calls=[self._call("t1")]),
+            UnifiedMessage(role="user", content=[self._result("t1")]),
+            UnifiedMessage(role="assistant", content="Done."),
+            UnifiedMessage(role="user", content=[self._result("t1")]),
+        ])
+        users = [h["userInputMessage"]["content"] for h in state["history"] if "userInputMessage" in h]
+        assert users[1] == "(tool results attached)"
+        assert state["currentMessage"]["userInputMessage"]["content"] == "(tool results attached)"
+
+    def test_tool_result_turn_with_text_keeps_text(self):
+        """What it does: real user text next to tool results is never replaced."""
+        state = self._build([
+            UnifiedMessage(role="user", content="Read /a"),
+            UnifiedMessage(role="assistant", content="", tool_calls=[self._call("t1")]),
+            UnifiedMessage(role="user", content="Also check /b", tool_results=[self._result("t1")]),
+        ])
+        assert state["currentMessage"]["userInputMessage"]["content"] == "Also check /b"
+
+    def test_plain_empty_user_turn_keeps_placeholder(self):
+        """What it does: an empty user turn without tool results stays '(empty placeholder)'.
+
+        Purpose: newer models reject empty plain user content with HTTP 400.
+        """
+        state = self._build([
+            UnifiedMessage(role="user", content="hi"),
+            UnifiedMessage(role="assistant", content="hello"),
+            UnifiedMessage(role="user", content=""),
+            UnifiedMessage(role="assistant", content="anything else?"),
+            UnifiedMessage(role="user", content=""),
+        ])
+        users = [h["userInputMessage"]["content"] for h in state["history"] if "userInputMessage" in h]
+        assert users[0].endswith("hi")
+        assert users[1:] == ["(empty placeholder)"]
+        assert state["currentMessage"]["userInputMessage"]["content"] == "(empty placeholder)"
+
+    def test_trailing_assistant_message_keeps_placeholder(self):
+        """What it does: a prefill (last message from assistant) still gets the placeholder user turn."""
+        state = self._build([
+            UnifiedMessage(role="user", content="hi"),
+            UnifiedMessage(role="assistant", content="Sure,"),
+        ])
+        assert state["currentMessage"]["userInputMessage"]["content"] == "(empty placeholder)"
+
+    def test_thinking_tags_wrap_label(self, monkeypatch):
+        """What it does: thinking injection still applies on a tool-result turn, around the label."""
+        monkeypatch.setattr("kiro.converters_core.FAKE_REASONING_ENABLED", True)
+        state = self._build([
+            UnifiedMessage(role="user", content="Read /a"),
+            UnifiedMessage(role="assistant", content="", tool_calls=[self._call("t1")]),
+            UnifiedMessage(role="user", content="", tool_results=[self._result("t1")]),
+        ], thinking=True)
+        content = state["currentMessage"]["userInputMessage"]["content"]
+        assert content.endswith("(tool results attached)")
+        assert "(empty placeholder)" not in content
+
+    def test_no_tools_strips_tool_content_and_keeps_text(self):
+        """What it does: without tools, tool results become text (no label needed)."""
+        state = self._build([
+            UnifiedMessage(role="user", content="Read /a"),
+            UnifiedMessage(role="assistant", content="", tool_calls=[self._call("t1")]),
+            UnifiedMessage(role="user", content="", tool_results=[self._result("t1")]),
+        ], tools=False)
+        content = state["currentMessage"]["userInputMessage"]["content"]
+        assert "alpha" in content
+        assert "toolResults" not in json.dumps(state)

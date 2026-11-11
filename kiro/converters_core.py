@@ -49,6 +49,37 @@ from kiro.tool_names import normalize_tool_name
 
 
 # ==================================================================================================
+# Placeholder Content
+# ==================================================================================================
+
+# Text sent for a message that has no text of its own. Kiro rejects an empty user
+# message without tool results (HTTP 400 on newer models), and empty assistant
+# content before a tool call can trigger an upstream CONTENT_FILTERED refusal.
+EMPTY_CONTENT_PLACEHOLDER: str = "(empty placeholder)"
+
+# Text sent for a user message that only carries tool results (the usual agent-loop
+# turn). A neutral label keeps models from reading the turn as an empty user message
+# with no instruction; with "(empty placeholder)" models answered "empty message,
+# no new instruction" and sometimes ended the agent loop, and with "" some models
+# stopped answering. Verified live across Kiro models (2026-11-10).
+TOOL_RESULTS_ONLY_CONTENT: str = "(tool results attached)"
+
+
+def user_fallback_content(has_tool_results: bool) -> str:
+    """
+    Return the content for a user message that has no text.
+
+    Args:
+        has_tool_results: Whether the message carries tool results.
+
+    Returns:
+        ``TOOL_RESULTS_ONLY_CONTENT`` for tool-result turns, else
+        ``EMPTY_CONTENT_PLACEHOLDER``.
+    """
+    return TOOL_RESULTS_ONLY_CONTENT if has_tool_results else EMPTY_CONTENT_PLACEHOLDER
+
+
+# ==================================================================================================
 # Data Classes for Unified Message Format
 # ==================================================================================================
 
@@ -1021,7 +1052,7 @@ def strip_all_tool_content(messages: List[UnifiedMessage]) -> Tuple[List[Unified
                     content_parts.append(result_text)
             
             # Join all parts with double newline
-            content = "\n\n".join(content_parts) if content_parts else "(empty placeholder)"
+            content = "\n\n".join(content_parts) if content_parts else EMPTY_CONTENT_PLACEHOLDER
             
             # Create a copy of the message without tool content but with text representation
             # IMPORTANT: Preserve images from the original message (e.g., screenshots from MCP tools)
@@ -1249,7 +1280,7 @@ def ensure_first_message_is_user(messages: List[UnifiedMessage]) -> List[Unified
         # Using "(empty placeholder)" as minimal valid content to avoid disrupting conversation context
         synthetic_user = UnifiedMessage(
             role="user",
-            content="(empty placeholder)"
+            content=EMPTY_CONTENT_PLACEHOLDER
         )
         
         return [synthetic_user] + messages
@@ -1356,7 +1387,7 @@ def ensure_alternating_roles(messages: List[UnifiedMessage]) -> List[UnifiedMess
         if msg.role == "user" and prev_role == "user":
             synthetic_assistant = UnifiedMessage(
                 role="assistant",
-                content="(empty placeholder)"  # Consistent with build_kiro_history() placeholder
+                content=EMPTY_CONTENT_PLACEHOLDER  # Consistent with build_kiro_history() placeholder
             )
             result.append(synthetic_assistant)
             synthetic_count += 1
@@ -1396,10 +1427,6 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
         if msg.role == "user":
             content = extract_text_content(msg.content)
             
-            # Fallback for empty content - Kiro API requires non-empty content
-            if not content:
-                content = "(empty placeholder)"
-            
             user_input = {
                 "content": content,
                 "modelId": model_id,
@@ -1429,6 +1456,10 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
                 if tool_results:
                     user_input_context["toolResults"] = tool_results
             
+            # Fallback for empty content - Kiro API requires non-empty content
+            if not content:
+                user_input["content"] = user_fallback_content("toolResults" in user_input_context)
+
             # Add context if not empty (contains toolResults only, not images)
             if user_input_context:
                 user_input["userInputMessageContext"] = user_input_context
@@ -1440,7 +1471,7 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
             
             # Fallback for empty content - Kiro API requires non-empty content
             if not content:
-                content = "(empty placeholder)"
+                content = EMPTY_CONTENT_PLACEHOLDER
             
             assistant_response = {"content": content}
             
@@ -1568,11 +1599,7 @@ def build_kiro_payload(
                 "content": current_content
             }
         })
-        current_content = "(empty placeholder)"
-    
-    # If content is empty - use placeholder
-    if not current_content:
-        current_content = "(empty placeholder)"
+        current_content = EMPTY_CONTENT_PLACEHOLDER
     
     # Process images in current message - extract from message or content
     # IMPORTANT: images go directly into userInputMessage, NOT into userInputMessageContext
@@ -1604,6 +1631,10 @@ def build_kiro_payload(
         if tool_results:
             user_input_context["toolResults"] = tool_results
     
+    # If content is empty - use the placeholder (tool-result turns get a neutral label)
+    if not current_content:
+        current_content = user_fallback_content("toolResults" in user_input_context)
+
     # Inject thinking tags if enabled (only for the current/last user message)
     if current_message.role == "user":
         current_content = inject_thinking_tags(current_content, thinking_config)
