@@ -79,6 +79,8 @@ class KiroEvent:
         context_usage_percentage: Context usage percentage (for context_usage events)
         refusal: Content-filter refusal metadata (for refusal events), e.g.
             ``{"category": "CYBER", "explanation": "..."}``
+        web_search: Executed gateway web search (for ``web_search`` events), a
+            ``kiro.web_search.WebSearchCall``. Emitted between continuation rounds.
         is_first_thinking_chunk: Whether this is the first thinking chunk
         is_last_thinking_chunk: Whether this is the last thinking chunk
     """
@@ -89,6 +91,7 @@ class KiroEvent:
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
     refusal: Optional[Dict[str, Any]] = None
+    web_search: Optional[Any] = None
     is_first_thinking_chunk: bool = False
     is_last_thinking_chunk: bool = False
 
@@ -106,6 +109,10 @@ class StreamResult:
         context_usage_percentage: Context usage percentage from Kiro API
         refusal: Content-filter refusal metadata when the upstream blocked the
             conversation (``{"category": ..., "explanation": ...}``), else None.
+        web_searches: Gateway web searches executed during the response, as
+            ``(content_offset, WebSearchCall)`` pairs. ``content_offset`` is the
+            length of ``content`` when the search ran, so collectors can place
+            search blocks between the text written before and after it.
     """
     content: str = ""
     thinking_content: str = ""
@@ -113,6 +120,7 @@ class StreamResult:
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
     refusal: Optional[Dict[str, Any]] = None
+    web_searches: List[Tuple[int, Any]] = field(default_factory=list)
 
 
 class FirstTokenTimeoutError(Exception):
@@ -431,7 +439,8 @@ async def _process_chunk(
 async def collect_stream_to_result(
     response: httpx.Response,
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
-    enable_thinking_parser: bool = True
+    enable_thinking_parser: bool = True,
+    web_search: Optional[Any] = None,
 ) -> StreamResult:
     """
     Collects full response from Kiro stream.
@@ -443,15 +452,25 @@ async def collect_stream_to_result(
         response: HTTP response with stream
         first_token_timeout: First token wait timeout
         enable_thinking_parser: Whether to enable thinking block parsing
+        web_search: Optional ``kiro.web_search.WebSearchSession``. When set, the
+            gateway web_search tool is executed server-side and the model's
+            continuation is collected into the same result.
     
     Returns:
         StreamResult with full content, thinking, tool calls, and usage
     """
+    # Imported lazily: kiro.web_search depends on this module.
+    from kiro.web_search import iter_kiro_events
+
     result = StreamResult()
     full_content_for_bracket_tools = ""
     
-    async for event in parse_kiro_stream(response, first_token_timeout, enable_thinking_parser):
-        if event.type == "content" and event.content:
+    async for event in iter_kiro_events(
+        response, web_search, first_token_timeout, enable_thinking_parser
+    ):
+        if event.type == "web_search" and event.web_search is not None:
+            result.web_searches.append((len(result.content), event.web_search))
+        elif event.type == "content" and event.content:
             result.content += event.content
             full_content_for_bracket_tools += event.content
         elif event.type == "thinking" and event.thinking_content:

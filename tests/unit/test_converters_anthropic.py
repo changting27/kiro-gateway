@@ -12,6 +12,7 @@ Tests for Anthropic Messages API to Kiro format conversion:
 - Full Anthropic → Kiro payload conversion
 """
 
+import json
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -1914,3 +1915,130 @@ class TestForwardCompatibleContentBlockConversion:
         ).messages[0]
 
         assert extract_text_content(msg.content) == "hello"
+
+
+# ==================================================================================================
+# Gateway web_search history replay
+# ==================================================================================================
+
+class TestExpandWebSearchHistory:
+    """Past gateway searches are replayed to Kiro as tool use + tool result.
+
+    Regression: Claude Code sends back server_tool_use / web_search_tool_result
+    blocks; they were dropped, so the model lost its results and searched again
+    on every turn.
+    """
+
+    @staticmethod
+    def _assistant_with_search(result_content=None):
+        from kiro.models_anthropic import AnthropicMessage
+        if result_content is None:
+            result_content = [{"type": "web_search_result", "title": "Py 3.14",
+                               "url": "https://example.com/py", "encrypted_content": "Free threading.",
+                               "page_age": None}]
+        return AnthropicMessage(role="assistant", content=[
+            {"type": "text", "text": "Let me search."},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "py 3.14"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": result_content},
+            {"type": "text", "text": "Now writing."},
+            {"type": "tool_use", "id": "toolu_w", "name": "Write", "input": {"path": "a"}},
+        ])
+
+    def test_splits_assistant_message_at_search(self):
+        """What it does: one assistant message becomes assistant/user/assistant."""
+        from kiro.converters_anthropic import expand_web_search_history
+        from kiro.models_anthropic import AnthropicMessage
+
+        messages = [AnthropicMessage(role="user", content="q"), self._assistant_with_search()]
+        out = expand_web_search_history(messages)
+
+        assert [m.role for m in out] == ["user", "assistant", "user", "assistant"]
+        first = [b.model_dump() for b in out[1].content]
+        assert first[1] == {"type": "tool_use", "id": "srvtoolu_1", "name": "web_search",
+                            "input": {"query": "py 3.14"}}
+        result = out[2].content[0]
+        assert result.type == "tool_result" and result.tool_use_id == "srvtoolu_1"
+        assert "Py 3.14" in result.content and "https://example.com/py" in result.content
+        assert "Free threading." in result.content
+        assert [b.model_dump().get("type") for b in out[3].content] == ["text", "tool_use"]
+
+    def test_error_result_is_replayed_as_error_text(self):
+        """What it does: an error result is replayed with its explanation."""
+        from kiro.converters_anthropic import expand_web_search_history
+        out = expand_web_search_history([self._assistant_with_search(
+            {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"})])
+        assert "limit was reached" in out[1].content[0].content
+
+    def test_messages_without_search_are_unchanged(self):
+        """What it does: returns the same message objects when nothing matches."""
+        from kiro.converters_anthropic import expand_web_search_history
+        from kiro.models_anthropic import AnthropicMessage
+        messages = [
+            AnthropicMessage(role="user", content="q"),
+            AnthropicMessage(role="assistant", content=[
+                {"type": "server_tool_use", "id": "x", "name": "web_search", "input": {"query": "q"}}]),
+            AnthropicMessage(role="assistant", content="plain"),
+        ]
+        out = expand_web_search_history(messages)
+        assert out == messages and all(a is b for a, b in zip(out, messages))
+
+    def test_other_server_tools_are_not_replayed(self):
+        """What it does: only web_search server tool uses are replayed."""
+        from kiro.converters_anthropic import expand_web_search_history
+        from kiro.models_anthropic import AnthropicMessage
+        msg = AnthropicMessage(role="assistant", content=[
+            {"type": "server_tool_use", "id": "c1", "name": "code_execution", "input": {}},
+            {"type": "web_search_tool_result", "tool_use_id": "c1", "content": []},
+        ])
+        assert expand_web_search_history([msg]) == [msg]
+
+    def test_search_as_first_block_gets_placeholder_text(self):
+        """What it does: a leading search still yields a valid assistant segment."""
+        from kiro.converters_anthropic import expand_web_search_history
+        from kiro.models_anthropic import AnthropicMessage
+        msg = AnthropicMessage(role="assistant", content=[
+            {"type": "server_tool_use", "id": "s", "name": "web_search", "input": {"query": "q"}},
+            {"type": "web_search_tool_result", "tool_use_id": "s", "content": []},
+        ])
+        out = expand_web_search_history([msg])
+        assert [m.role for m in out] == ["assistant", "user"]
+        assert [b.model_dump()["type"] for b in out[0].content] == ["tool_use"]
+        assert "No results found." in out[1].content[0].content
+
+    def test_kiro_payload_contains_tool_use_and_result(self, monkeypatch):
+        """What it does: anthropic_to_kiro sends the search as toolUses + toolResults."""
+        from kiro.converters_anthropic import anthropic_to_kiro
+        from kiro.models_anthropic import AnthropicMessagesRequest
+        monkeypatch.setattr("kiro.config.WEB_SEARCH_ENABLED", True)
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5", max_tokens=64,
+            tools=[{"name": "Write", "description": "Write", "input_schema": {"type": "object"}}],
+            messages=[
+                {"role": "user", "content": "q"},
+                self._assistant_with_search().model_dump(),
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_w", "content": "ok"}]},
+            ],
+        )
+        payload = anthropic_to_kiro(request, "conv", "")
+        history = payload["conversationState"]["history"]
+        tool_uses = [h["assistantResponseMessage"].get("toolUses") for h in history if "assistantResponseMessage" in h]
+        assert tool_uses == [[{"name": "web_search", "input": {"query": "py 3.14"}, "toolUseId": "srvtoolu_1"}],
+                             [{"name": "Write", "input": {"path": "a"}, "toolUseId": "toolu_w"}]]
+        results = [h["userInputMessage"]["userInputMessageContext"]["toolResults"][0]["toolUseId"]
+                   for h in history if "userInputMessageContext" in h.get("userInputMessage", {})]
+        assert results == ["srvtoolu_1"]
+
+    def test_disabled_web_search_keeps_old_behaviour(self, monkeypatch):
+        """What it does: with WEB_SEARCH_ENABLED=false nothing is replayed (no web_search tool exists)."""
+        from kiro.converters_anthropic import anthropic_to_kiro
+        from kiro.models_anthropic import AnthropicMessagesRequest
+        monkeypatch.setattr("kiro.config.WEB_SEARCH_ENABLED", False)
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5", max_tokens=64,
+            tools=[{"name": "Write", "description": "Write", "input_schema": {"type": "object"}}],
+            messages=[{"role": "user", "content": "q"}, self._assistant_with_search().model_dump(),
+                      {"role": "user", "content": "next"}],
+        )
+        payload = anthropic_to_kiro(request, "conv", "")
+        dumped = json.dumps(payload)
+        assert "srvtoolu_1" not in dumped

@@ -54,7 +54,7 @@ from kiro.observability import enrich_current_metrics
 from kiro.http_client import KiroHttpClient
 from kiro.routes_common import execute_kiro_request
 from kiro.tokenizer import estimate_request_tokens
-from kiro.config import WEB_SEARCH_ENABLED
+from kiro.web_search import WebSearchSession
 from kiro.mcp_tools import handle_native_web_search
 from kiro.kiro_errors import KiroErrorInfo, build_anthropic_error_body
 
@@ -338,37 +338,9 @@ async def messages(
         request_data.messages = modified_messages
         logger.info(f"Truncation recovery: modified {tool_results_modified} tool_result(s), added {content_notices_added} content notice(s)")
     
-    # ==============================================================================
-    # WebSearch Support - Path B: Auto-Injection (MCP Tool Emulation)
-    # ==============================================================================
-    
-    # Auto-inject web_search tool if enabled (Path B - MCP emulation)
-    if WEB_SEARCH_ENABLED:
-        if request_data.tools is None:
-            request_data.tools = []
-        
-        # Check if web_search already exists (by name)
-        has_ws = any(
-            getattr(tool, "name", "") == "web_search"
-            for tool in request_data.tools
-        )
-        
-        if not has_ws:
-            from kiro.models_anthropic import AnthropicTool
-            web_search_tool = AnthropicTool(
-                name="web_search",
-                description="Search the web for current information. Use when you need up-to-date data from the internet.",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string", "description": "Search query"}
-                    },
-                    "required": ["query"]
-                }
-            )
-            request_data.tools.append(web_search_tool)
-            logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
-    
+    # WebSearch Path B (gateway-executed web_search with continuation) is injected
+    # into the Kiro payload by the shared executor (routes_common / kiro.web_search).
+
     # ==============================================================================
     # WebSearch Support - Path A: Native Anthropic (Early Return)
     # ==============================================================================
@@ -427,10 +399,12 @@ async def messages(
         make_retry_request: Callable[[], Awaitable[httpx.Response]],
         auth_manager: KiroAuthManager,
         model_cache: ModelInfoCache,
+        web_search: Optional[WebSearchSession] = None,
     ) -> AsyncGenerator[str, None]:
         """Produce the Anthropic SSE stream (with first-token retry)."""
         return stream_with_first_token_retry_anthropic(
             make_request=make_retry_request,
+            web_search=web_search,
             model=request_data.model,
             model_cache=model_cache,
             auth_manager=auth_manager,
@@ -446,6 +420,7 @@ async def messages(
         response: httpx.Response,
         auth_manager: KiroAuthManager,
         model_cache: ModelInfoCache,
+        web_search: Optional[WebSearchSession] = None,
     ) -> Dict[str, Any]:
         """Collect a full non-streaming Anthropic response."""
         return await collect_anthropic_response(
@@ -453,6 +428,7 @@ async def messages(
             request_data.model,
             model_cache,
             auth_manager,
+            web_search=web_search,
             request_messages=messages_for_tokenizer,
             request_tools=tools_for_tokenizer,
             request_system=system_for_tokenizer,

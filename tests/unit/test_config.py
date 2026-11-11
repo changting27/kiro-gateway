@@ -858,6 +858,26 @@ class TestWebSearchConfig:
         print(f"Comparing WEB_SEARCH_ENABLED: Expected False, Got {config_module.WEB_SEARCH_ENABLED}")
         assert config_module.WEB_SEARCH_ENABLED is False
 
+    @pytest.mark.parametrize(("raw", "expected"), [
+        (None, 5), ("3", 3), ("0", 0), ("-4", 0), ("20", 20), ("999", 20),
+    ])
+    def test_web_search_max_continuations_default_and_bounds(self, monkeypatch, raw, expected):
+        """
+        What it does: Verifies WEB_SEARCH_MAX_CONTINUATIONS default (5) and 0..20 clamping.
+        Purpose: Keep the per-response search loop bounded even with bad settings.
+        """
+        if raw is None:
+            monkeypatch.delenv("WEB_SEARCH_MAX_CONTINUATIONS", raising=False)
+        else:
+            monkeypatch.setenv("WEB_SEARCH_MAX_CONTINUATIONS", raw)
+
+        from importlib import reload
+        import kiro.config as config_module
+        reload(config_module)
+
+        assert config_module.WEB_SEARCH_MAX_CONTINUATIONS == expected
+        assert isinstance(config_module.WEB_SEARCH_MAX_CONTINUATIONS, int)
+
 
 # ==================================================================================================
 # Tests for Account System Configuration

@@ -53,10 +53,17 @@ from kiro.tokenizer import count_tokens, estimate_request_tokens, serialize_tool
 from kiro.observability import add_token_usage
 from kiro.parsers import parse_bracket_tool_calls, deduplicate_tool_calls
 from kiro.config import FIRST_TOKEN_TIMEOUT, FIRST_TOKEN_MAX_RETRIES, FAKE_REASONING_HANDLING
+from kiro.web_search import (
+    WebSearchCall,
+    group_web_searches,
+    iter_kiro_events,
+    split_text_at_offsets,
+)
 
 if TYPE_CHECKING:
     from kiro.auth import KiroAuthManager
     from kiro.cache import ModelInfoCache
+    from kiro.web_search import WebSearchSession
 
 # Import debug_logger for logging
 try:
@@ -129,6 +136,103 @@ def _extract_cache_usage_fields(usage: Optional[Dict[str, Any]]) -> Dict[str, in
     return extracted
 
 
+def _web_search_result_content(call: WebSearchCall) -> Any:
+    """
+    Build the ``content`` of a ``web_search_tool_result`` block.
+
+    Args:
+        call: Executed gateway search.
+
+    Returns:
+        A list of ``web_search_result`` items on success, or a
+        ``web_search_tool_result_error`` object on failure.
+    """
+    if not call.succeeded:
+        return {"type": "web_search_tool_result_error", "error_code": call.error_code}
+    return [
+        {
+            "type": "web_search_result",
+            "title": item.get("title", ""),
+            "url": item.get("url", ""),
+            # Real Anthropic results carry an opaque encrypted blob here; the gateway
+            # has only the snippet, which is the most useful stand-in.
+            "encrypted_content": item.get("snippet", ""),
+            "page_age": None,
+        }
+        for item in call.result_items()
+    ]
+
+
+def _web_search_blocks(call: WebSearchCall) -> List[Dict[str, Any]]:
+    """
+    Build the complete server_tool_use + web_search_tool_result content blocks.
+
+    Args:
+        call: Executed gateway search.
+
+    Returns:
+        The two content blocks (non-streaming shape).
+    """
+    return [
+        {
+            "type": "server_tool_use",
+            "id": call.server_tool_use_id,
+            "name": "web_search",
+            "input": {"query": call.query},
+        },
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": call.server_tool_use_id,
+            "content": _web_search_result_content(call),
+        },
+    ]
+
+
+def _stream_web_search_blocks(call: WebSearchCall, start_index: int) -> List[str]:
+    """
+    Build the SSE events that show one gateway search (two content blocks).
+
+    Args:
+        call: Executed gateway search.
+        start_index: Content block index of the server_tool_use block.
+
+    Returns:
+        SSE event strings for both blocks, in order.
+    """
+    result_index = start_index + 1
+    return [
+        format_sse_event("content_block_start", {
+            "type": "content_block_start",
+            "index": start_index,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": call.server_tool_use_id,
+                "name": "web_search",
+                "input": {},
+            },
+        }),
+        format_sse_event("content_block_delta", {
+            "type": "content_block_delta",
+            "index": start_index,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": json.dumps({"query": call.query}, ensure_ascii=False),
+            },
+        }),
+        format_sse_event("content_block_stop", {"type": "content_block_stop", "index": start_index}),
+        format_sse_event("content_block_start", {
+            "type": "content_block_start",
+            "index": result_index,
+            "content_block": {
+                "type": "web_search_tool_result",
+                "tool_use_id": call.server_tool_use_id,
+                "content": _web_search_result_content(call),
+            },
+        }),
+        format_sse_event("content_block_stop", {"type": "content_block_stop", "index": result_index}),
+    ]
+
+
 async def stream_kiro_to_anthropic(
     response: httpx.Response,
     model: str,
@@ -138,7 +242,8 @@ async def stream_kiro_to_anthropic(
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
     request_system: Optional[Any] = None,
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Generator for converting Kiro stream to Anthropic SSE format.
@@ -156,6 +261,8 @@ async def stream_kiro_to_anthropic(
         request_tools: Original request tools (for token counting)
         request_system: Original system prompt (for token counting)
         conversation_id: Stable conversation ID for truncation recovery (optional)
+        web_search: Gateway web_search session; when set, searches run
+            server-side and the model's continuation is streamed in this response
     
     Yields:
         Strings in Anthropic SSE format
@@ -208,6 +315,8 @@ async def stream_kiro_to_anthropic(
     
     # Track truncated tool calls for recovery
     truncated_tools: List[Dict[str, Any]] = []
+    # Gateway web searches executed in this response (reported in usage)
+    web_search_requests = 0
     
     try:
         # Send message_start event
@@ -228,7 +337,33 @@ async def stream_kiro_to_anthropic(
             }
         })
         
-        async for event in parse_kiro_stream(response, first_token_timeout):
+        async for event in iter_kiro_events(
+            response, web_search, first_token_timeout, parse=parse_kiro_stream
+        ):
+            if event.type == "web_search" and event.web_search is not None:
+                # Gateway-executed search (Path B): close open blocks, then show the
+                # search as native server_tool_use + web_search_tool_result blocks.
+                # The model's continuation follows in new blocks.
+                if thinking_block_started and thinking_block_index is not None:
+                    yield format_sse_event("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": thinking_block_index
+                    })
+                    thinking_block_started = False
+                    current_block_index += 1
+                if text_block_started and text_block_index is not None:
+                    yield format_sse_event("content_block_stop", {
+                        "type": "content_block_stop",
+                        "index": text_block_index
+                    })
+                    text_block_started = False
+                    current_block_index += 1
+                for sse_event in _stream_web_search_blocks(event.web_search, current_block_index):
+                    yield sse_event
+                current_block_index += 2
+                web_search_requests += 1
+                continue
+
             if event.type == "content":
                 content = event.content or ""
                 full_content += content
@@ -356,126 +491,6 @@ async def stream_kiro_to_anthropic(
                 # Restore the original tool name (reverse the Kiro 64-char normalization)
                 tool_name = restore_tool_name(tool_name, tool_name_restore_map)
                 tool_input = tool.get("function", {}).get("arguments", {}) or tool.get("input", {})
-                
-                # ==============================================================================
-                # WebSearch Support - Path B: MCP Tool Emulation (Streaming Interception)
-                # ==============================================================================
-                
-                # INTERCEPT web_search tool calls (Path B - MCP emulation)
-                if tool_name == "web_search":
-                    from kiro.mcp_tools import call_kiro_mcp_api, generate_search_summary
-                    
-                    logger.info("Intercepted web_search tool call (Path B - MCP emulation)")
-                    
-                    # Parse tool_input if string
-                    if isinstance(tool_input, str):
-                        try:
-                            tool_input = json.loads(tool_input)
-                        except json.JSONDecodeError:
-                            tool_input = {}
-                    
-                    # Extract query
-                    query = tool_input.get("query", "")
-                    if not query:
-                        logger.warning("web_search called without query, skipping MCP call")
-                        continue
-                    
-                    logger.debug(f"WebSearch query (Path B): {query}")
-                    
-                    # Call MCP API
-                    mcp_tool_use_id, results = await call_kiro_mcp_api(query, auth_manager)
-                    
-                    if results is None:
-                        logger.error("MCP API call failed for web_search")
-                        # Continue with normal tool_use processing (will show error to user)
-                    else:
-                        # Emit server_tool_use + web_search_tool_result + text summary
-                        # (full SSE sequence as in mcp_tools.py)
-                        
-                        # Event: content_block_start (server_tool_use)
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {
-                                "id": mcp_tool_use_id,
-                                "type": "server_tool_use",
-                                "name": "web_search",
-                                "input": {}
-                            }
-                        })
-                        
-                        # Event: content_block_delta (input_json_delta)
-                        yield format_sse_event("content_block_delta", {
-                            "type": "content_block_delta",
-                            "index": current_block_index,
-                            "delta": {
-                                "type": "input_json_delta",
-                                "partial_json": json.dumps({"query": query})
-                            }
-                        })
-                        
-                        # Event: content_block_stop (server_tool_use)
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                        
-                        # Event: content_block_start (web_search_tool_result)
-                        search_content = []
-                        for r in results.get("results", []):
-                            search_content.append({
-                                "type": "web_search_result",
-                                "title": r.get("title", ""),
-                                "url": r.get("url", ""),
-                                "encrypted_content": r.get("snippet", ""),
-                                "page_age": None
-                            })
-                        
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {
-                                "type": "web_search_tool_result",
-                                "tool_use_id": mcp_tool_use_id,
-                                "content": search_content
-                            }
-                        })
-                        
-                        # Event: content_block_stop (web_search_tool_result)
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                        
-                        # Event: content_block_start (text)
-                        yield format_sse_event("content_block_start", {
-                            "type": "content_block_start",
-                            "index": current_block_index,
-                            "content_block": {"type": "text", "text": ""}
-                        })
-                        
-                        # Events: content_block_delta (text_delta) - stream summary
-                        summary = generate_search_summary(query, results)
-                        chunk_size = 100
-                        for i in range(0, len(summary), chunk_size):
-                            chunk = summary[i:i + chunk_size]
-                            yield format_sse_event("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": current_block_index,
-                                "delta": {"type": "text_delta", "text": chunk}
-                            })
-                        
-                        # Event: content_block_stop (text)
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": current_block_index
-                        })
-                        current_block_index += 1
-                        
-                        # Skip normal tool_use processing
-                        continue
                 
                 # Check if this tool was truncated
                 if tool.get('_truncation_detected'):
@@ -693,6 +708,8 @@ async def stream_kiro_to_anthropic(
             "output_tokens": output_tokens
         }
         usage_payload.update(upstream_cache_usage)
+        if web_search_requests:
+            usage_payload["server_tool_use"] = {"web_search_requests": web_search_requests}
 
         yield format_sse_event("message_delta", {
             "type": "message_delta",
@@ -773,7 +790,8 @@ async def collect_anthropic_response(
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    request_system: Optional[Any] = None
+    request_system: Optional[Any] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> dict:
     """
     Collect full response from Kiro stream in Anthropic format.
@@ -788,6 +806,8 @@ async def collect_anthropic_response(
         request_messages: Original request messages (for token counting)
         request_tools: Original request tools (for token counting)
         request_system: Original system prompt (for token counting)
+        web_search: Gateway web_search session; when set, searches run
+            server-side and the model's continuation is collected here
     
     Returns:
         Dictionary with full response in Anthropic Messages format
@@ -806,7 +826,7 @@ async def collect_anthropic_response(
         input_tokens = request_token_stats["total_tokens"]
     
     # Collect stream result
-    result = await collect_stream_to_result(response)
+    result = await collect_stream_to_result(response, web_search=web_search)
     
     # Per-request reverse map to restore tool names normalized for Kiro's 64-char limit.
     tool_name_restore_map = build_tool_name_restore_map(request_tools)
@@ -829,7 +849,21 @@ async def collect_anthropic_response(
     if result.thinking_content and FAKE_REASONING_HANDLING == "include_as_text":
         text_content = result.thinking_content + text_content
     
-    if text_content:
+    if result.web_searches:
+        # Interleave gateway searches with the text written before and after them.
+        offsets, groups = group_web_searches(result.web_searches)
+        prefix_length = len(text_content) - len(result.content)
+        segments = split_text_at_offsets(
+            text_content, [offset + prefix_length for offset in offsets]
+        )
+        for segment, group in zip(segments, groups):
+            if segment:
+                content_blocks.append({"type": "text", "text": segment})
+            for call in group:
+                content_blocks.extend(_web_search_blocks(call))
+        if segments[-1]:
+            content_blocks.append({"type": "text", "text": segments[-1]})
+    elif text_content:
         content_blocks.append({
             "type": "text",
             "text": text_content
@@ -918,6 +952,8 @@ async def collect_anthropic_response(
         "output_tokens": output_tokens
     }
     usage_payload.update(upstream_cache_usage)
+    if result.web_searches:
+        usage_payload["server_tool_use"] = {"web_search_requests": len(result.web_searches)}
 
     return {
         "id": message_id,
@@ -941,7 +977,8 @@ async def stream_with_first_token_retry_anthropic(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    request_system: Optional[Any] = None
+    request_system: Optional[Any] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Streaming with automatic retry on first token timeout for Anthropic API.
@@ -964,6 +1001,7 @@ async def stream_with_first_token_retry_anthropic(
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
         request_system: Original system prompt (for fallback token counting)
+        web_search: Gateway web_search session (server-side search continuation)
     
     Yields:
         Strings in Anthropic SSE format
@@ -1002,6 +1040,7 @@ async def stream_with_first_token_retry_anthropic(
             request_messages=request_messages,
             request_tools=request_tools,
             request_system=request_system,
+            web_search=web_search,
         ):
             yield chunk
     

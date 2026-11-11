@@ -57,9 +57,15 @@ from kiro.streaming_core import (
     stream_with_first_token_retry as stream_with_first_token_retry_core,
 )
 
+from kiro.web_search import iter_kiro_events
+
 if TYPE_CHECKING:
     from kiro.auth import KiroAuthManager
     from kiro.cache import ModelInfoCache
+    from kiro.web_search import WebSearchSession
+
+# Characters per content chunk when showing a gateway web_search summary.
+WEB_SEARCH_SUMMARY_CHUNK_SIZE = 100
 
 # Import debug_logger for logging
 try:
@@ -81,7 +87,8 @@ async def stream_kiro_to_openai_internal(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Internal generator for converting Kiro stream to OpenAI format.
@@ -102,7 +109,8 @@ async def stream_kiro_to_openai_internal(
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
         conversation_id: Stable conversation ID for truncation recovery (optional)
-        conversation_id: Stable conversation ID for truncation recovery (optional)
+        web_search: Gateway web_search session; when set, searches run
+            server-side and the model's continuation is streamed in this response
     
     Yields:
         Strings in SSE format: "data: {...}\\n\\n" or "data: [DONE]\\n\\n"
@@ -137,7 +145,33 @@ async def stream_kiro_to_openai_internal(
     try:
         # Use streaming_core.parse_kiro_stream for unified event parsing
         # This handles AWS SSE parsing, first token timeout, and thinking parser
-        async for event in parse_kiro_stream(response, first_token_timeout):
+        async for event in iter_kiro_events(
+            response, web_search, first_token_timeout, parse=parse_kiro_stream
+        ):
+            if event.type == "web_search" and event.web_search is not None:
+                # Gateway-executed search (Path B). Chat Completions has no server
+                # tool block, so the search summary is shown as assistant content;
+                # the model's continuation follows in the same message.
+                summary = event.web_search.summary
+                full_content += summary
+                for start in range(0, len(summary), WEB_SEARCH_SUMMARY_CHUNK_SIZE):
+                    delta = {"content": summary[start:start + WEB_SEARCH_SUMMARY_CHUNK_SIZE]}
+                    if first_chunk:
+                        delta["role"] = "assistant"
+                        first_chunk = False
+                    openai_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created_time,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}]
+                    }
+                    chunk_text = f"data: {json.dumps(openai_chunk, ensure_ascii=False)}\n\n"
+                    if debug_logger:
+                        debug_logger.log_modified_chunk(chunk_text.encode('utf-8'))
+                    yield chunk_text
+                continue
+
             if event.type == "content" and event.content:
                 # Accumulate content for bracket tool call detection
                 full_content += event.content
@@ -202,74 +236,7 @@ async def stream_kiro_to_openai_internal(
                 # Restore the original tool name (reverse the Kiro 64-char normalization)
                 tool_name = restore_tool_name(tool_name, tool_name_restore_map)
                 
-                # ==============================================================================
-                # WebSearch Support - Path B: MCP Tool Emulation (Streaming Interception)
-                # ==============================================================================
-                
-                # INTERCEPT web_search tool calls (Path B - MCP emulation)
-                if tool_name == "web_search":
-                    from kiro.mcp_tools import call_kiro_mcp_api, generate_search_summary
-                    
-                    logger.info("Intercepted web_search tool call (Path B - MCP emulation)")
-                    
-                    # Parse tool_input
-                    tool_input = tool.get("function", {}).get("arguments", {}) or tool.get("input", {})
-                    if isinstance(tool_input, str):
-                        try:
-                            tool_input = json.loads(tool_input)
-                        except json.JSONDecodeError:
-                            tool_input = {}
-                    
-                    # Extract query
-                    query = tool_input.get("query", "")
-                    if not query:
-                        logger.warning("web_search called without query, skipping MCP call")
-                        # Continue with normal tool_use processing
-                    else:
-                        logger.debug(f"WebSearch query (Path B): {query}")
-                        
-                        # Call MCP API
-                        mcp_tool_use_id, results = await call_kiro_mcp_api(query, auth_manager)
-                        
-                        if results is None:
-                            logger.error("MCP API call failed for web_search")
-                            # Continue with normal tool_use processing (will show error to user)
-                        else:
-                            # Emit summary as content chunks (OpenAI format)
-                            summary = generate_search_summary(query, results)
-                            
-                            # Send content chunks
-                            chunk_size = 100
-                            for i in range(0, len(summary), chunk_size):
-                                content_chunk = summary[i:i + chunk_size]
-                                
-                                delta = {"content": content_chunk}
-                                if first_chunk:
-                                    delta["role"] = "assistant"
-                                    first_chunk = False
-                                
-                                openai_chunk = {
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created_time,
-                                    "model": model,
-                                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}]
-                                }
-                                
-                                chunk_text = f"data: {json.dumps(openai_chunk, ensure_ascii=False)}\n\n"
-                                
-                                if debug_logger:
-                                    debug_logger.log_modified_chunk(chunk_text.encode('utf-8'))
-                                
-                                yield chunk_text
-                            
-                            # Accumulate for token counting
-                            full_content += summary
-                            
-                            # Skip normal tool_use processing
-                            continue
-                
-                # Collect tool calls from stream (normal tools, not web_search)
+                # Collect tool calls from stream (gateway web_search calls never reach here)
                 tool_calls_from_stream.append(event.tool_use)
             
             elif event.type == "usage" and event.usage:
@@ -500,7 +467,8 @@ async def stream_kiro_to_openai(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Generator for converting Kiro stream to OpenAI format.
@@ -516,6 +484,7 @@ async def stream_kiro_to_openai(
         auth_manager: Authentication manager
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
+        web_search: Gateway web_search session (server-side search continuation)
     
     Yields:
         Strings in SSE format: "data: {...}\\n\\n" or "data: [DONE]\\n\\n"
@@ -523,7 +492,8 @@ async def stream_kiro_to_openai(
     async for chunk in stream_kiro_to_openai_internal(
         client, response, model, model_cache, auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        web_search=web_search,
     ):
         yield chunk
 
@@ -538,7 +508,8 @@ async def stream_with_first_token_retry(
     max_retries: int = FIRST_TOKEN_MAX_RETRIES,
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Streaming with automatic retry on first token timeout.
@@ -563,6 +534,7 @@ async def stream_with_first_token_retry(
         first_token_timeout: First token wait timeout (seconds)
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
+        web_search: Gateway web_search session (server-side search continuation)
     
     Yields:
         Strings in SSE format
@@ -603,7 +575,8 @@ async def stream_with_first_token_retry(
             auth_manager,
             first_token_timeout=first_token_timeout,
             request_messages=request_messages,
-            request_tools=request_tools
+            request_tools=request_tools,
+            web_search=web_search,
         ):
             yield chunk
     
@@ -626,7 +599,8 @@ async def collect_stream_response(
     model_cache: "ModelInfoCache",
     auth_manager: "KiroAuthManager",
     request_messages: Optional[list] = None,
-    request_tools: Optional[list] = None
+    request_tools: Optional[list] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> dict:
     """
     Collect full response from streaming stream.
@@ -642,6 +616,7 @@ async def collect_stream_response(
         auth_manager: Authentication manager
         request_messages: Original request messages (for fallback token counting)
         request_tools: Original request tools (for fallback token counting)
+        web_search: Gateway web_search session (server-side search continuation)
     
     Returns:
         Dictionary with full response in OpenAI chat.completion format
@@ -660,7 +635,8 @@ async def collect_stream_response(
         model_cache,
         auth_manager,
         request_messages=request_messages,
-        request_tools=request_tools
+        request_tools=request_tools,
+        web_search=web_search,
     ):
         if not chunk_str.startswith("data:"):
             continue

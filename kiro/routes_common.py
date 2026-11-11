@@ -58,8 +58,10 @@ from kiro.config import (
     PROFILE_ARN,
     get_kiro_generate_assistant_response_url,
 )
+from kiro import config as kiro_config
 from kiro.http_client import KiroHttpClient
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
+from kiro.web_search import WebSearchSession, inject_web_search_tool
 from kiro.utils import generate_conversation_id
 from kiro.kiro_errors import (
     KiroErrorInfo,
@@ -403,6 +405,7 @@ async def _dispatch_success(
     collect_response: ResponseCollector,
     stream_error_chunk: Optional[StreamErrorChunk] = None,
     stream_headers: Optional[Dict[str, str]] = None,
+    web_search: Optional[WebSearchSession] = None,
 ) -> Any:
     """
     Turn a successful (HTTP 200) Kiro response into a client response.
@@ -424,6 +427,9 @@ async def _dispatch_success(
         collect_response: API-specific single-response collector.
         stream_error_chunk: Terminal SSE text builder for mid-stream failures.
         stream_headers: Extra headers for the StreamingResponse.
+        web_search: Gateway web_search session when the tool was injected; passed
+            to the stream factory and collector so they continue the response
+            after a search.
 
     Returns:
         A StreamingResponse (streaming) or JSONResponse (non-streaming).
@@ -435,6 +441,7 @@ async def _dispatch_success(
             make_retry_request=make_retry_request,
             auth_manager=auth_manager,
             model_cache=model_cache,
+            web_search=web_search,
         )
         wrapper = _make_stream_wrapper(
             endpoint=endpoint,
@@ -457,6 +464,7 @@ async def _dispatch_success(
             response=_resp,
             auth_manager=auth_manager,
             model_cache=model_cache,
+            web_search=web_search,
         ),
     )
     await http_client.close()
@@ -620,6 +628,7 @@ async def _execute_with_account_system(
         except ValueError as e:
             return _gateway_error(build_client_error, 400, str(e), invalid_request=True)
 
+        web_search_injected = kiro_config.WEB_SEARCH_ENABLED and inject_web_search_tool(kiro_payload)
         _log_kiro_payload(kiro_payload)
 
         url = _build_kiro_url(auth_manager)
@@ -634,6 +643,9 @@ async def _execute_with_account_system(
 
         make_retry_request = functools.partial(
             http_client.request_with_retry, "POST", url, kiro_payload, stream=True
+        )
+        web_search = _make_web_search_session(
+            web_search_injected, kiro_payload, http_client, url, auth_manager
         )
 
         try:
@@ -655,6 +667,7 @@ async def _execute_with_account_system(
                     collect_response=collect_response,
                     stream_error_chunk=stream_error_chunk,
                     stream_headers=stream_headers,
+                    web_search=web_search,
                 )
 
             # Non-200: classify and decide failover vs. return.
@@ -798,6 +811,7 @@ async def _execute_legacy(
     except ValueError as e:
         return _gateway_error(build_client_error, 400, str(e), invalid_request=True)
 
+    web_search_injected = kiro_config.WEB_SEARCH_ENABLED and inject_web_search_tool(kiro_payload)
     _log_kiro_payload(kiro_payload)
 
     url = _build_kiro_url(auth_manager)
@@ -812,6 +826,9 @@ async def _execute_legacy(
 
     make_retry_request = functools.partial(
         http_client.request_with_retry, "POST", url, kiro_payload, stream=True
+    )
+    web_search = _make_web_search_session(
+        web_search_injected, kiro_payload, http_client, url, auth_manager
     )
 
     try:
@@ -855,6 +872,7 @@ async def _execute_legacy(
             collect_response=collect_response,
             stream_error_chunk=stream_error_chunk,
             stream_headers=stream_headers,
+            web_search=web_search,
         )
 
     except HTTPException as e:
@@ -879,6 +897,38 @@ async def _execute_legacy(
         return _gateway_error(
             build_client_error, 500, f"Internal Server Error: {str(e)}"
         )
+
+
+def _make_web_search_session(
+    injected: bool,
+    kiro_payload: Dict[str, Any],
+    http_client: KiroHttpClient,
+    url: str,
+    auth_manager: Any,
+) -> Optional[WebSearchSession]:
+    """
+    Create the web_search continuation session for one upstream attempt.
+
+    Args:
+        injected: Whether the gateway web_search tool was added to the payload.
+        kiro_payload: Payload sent for the initial request.
+        http_client: Per-request Kiro HTTP client (continuations reuse it).
+        url: Generation URL.
+        auth_manager: Account auth manager (for MCP search calls).
+
+    Returns:
+        A WebSearchSession, or None when the tool was not injected.
+    """
+    if not injected:
+        return None
+
+    async def send_request(payload: Dict[str, Any]) -> httpx.Response:
+        """POST a continuation payload through the same client and retry policy."""
+        return await http_client.request_with_retry("POST", url, payload, stream=True)
+
+    return WebSearchSession(
+        payload=kiro_payload, send_request=send_request, auth_manager=auth_manager
+    )
 
 
 def _log_kiro_payload(kiro_payload: Dict[str, Any]) -> None:

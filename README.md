@@ -837,6 +837,27 @@ keep their status so client retry behavior is unchanged; such errors never
 trigger account failover. A non-default `KIRO_GENERATE_ASSISTANT_RESPONSE_PATH`
 is logged once at startup.
 
+### Web search
+
+With `WEB_SEARCH_ENABLED=true` (the default) the gateway adds a `web_search` tool
+to every request on all three API surfaces. When the model calls it, the gateway
+runs the search through Kiro, returns the results to the model, and streams the
+model's continued answer in the same response, so agent clients such as Claude
+Code keep working after a search. The search is shown in each API's native shape:
+`server_tool_use` + `web_search_tool_result` blocks (Anthropic Messages),
+`web_search_call` items (OpenAI Responses), or a `<web_search>` text summary
+(OpenAI Chat Completions). Searches sent back by Anthropic clients in later turns
+are replayed to the model, so it keeps its results.
+
+```env
+WEB_SEARCH_ENABLED=true          # set false to stop injecting the tool
+WEB_SEARCH_MAX_CONTINUATIONS=5   # search rounds per response (0-20)
+```
+
+A client tool named `web_search` is passed through untouched. Native Anthropic
+`web_search_20250305` tools are handled separately and work regardless of this
+setting.
+
 ### Connection Issues
 
 **Error: "Name or service not known" or DNS resolution failed**

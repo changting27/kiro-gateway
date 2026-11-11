@@ -28,7 +28,10 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from kiro import config as kiro_config
+from kiro import mcp_tools
 from kiro.config import HIDDEN_MODELS
+from kiro.web_search import ERROR_MESSAGES, WEB_SEARCH_TOOL_NAME, format_error_summary
 from kiro.model_resolver import get_model_id_for_kiro
 from kiro.models_anthropic import (
     AnthropicMessagesRequest,
@@ -255,6 +258,120 @@ def extract_tool_uses_from_anthropic_content(content: Any) -> List[Dict[str, Any
     return tool_calls
 
 
+def _block_to_dict(block: Any) -> Dict[str, Any]:
+    """
+    Return a content block as a plain dict (Pydantic models are dumped).
+
+    Args:
+        block: Content block (dict or Pydantic model).
+
+    Returns:
+        Dict form of the block; {} for unsupported values.
+    """
+    if isinstance(block, dict):
+        return block
+    if hasattr(block, "model_dump"):
+        return block.model_dump()
+    return {}
+
+
+def _summarize_web_search_result(query: str, content: Any) -> str:
+    """
+    Rebuild the tool-result text the model saw for a past gateway web search.
+
+    Args:
+        query: Search query from the ``server_tool_use`` block.
+        content: ``content`` of the ``web_search_tool_result`` block (result list
+            or ``web_search_tool_result_error`` object).
+
+    Returns:
+        Summary text in the same format the gateway sent originally.
+    """
+    if isinstance(content, dict):
+        message = ERROR_MESSAGES.get(content.get("error_code"), "the web search failed.")
+        return format_error_summary(query, message)
+    results = []
+    for item in content if isinstance(content, list) else []:
+        if isinstance(item, dict):
+            results.append({
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "snippet": item.get("encrypted_content", ""),
+            })
+    return mcp_tools.generate_search_summary(query, {"results": results} if results else {})
+
+
+def expand_web_search_history(messages: List[AnthropicMessage]) -> List[AnthropicMessage]:
+    """
+    Replay gateway web searches in history as tool calls with tool results.
+
+    The gateway shows its searches to Anthropic clients as ``server_tool_use`` +
+    ``web_search_tool_result`` blocks inside one assistant message, and clients send
+    them back in later requests. Kiro only understands tool use followed by a user
+    tool result, so each assistant message is split at its searches:
+    ``assistant(text, web_search tool_use)``, ``user(tool_result)``,
+    ``assistant(rest)``. Without this the model loses its search results on the
+    next turn and searches again.
+
+    Only ``web_search`` server tool uses with a matching result are replayed; other
+    server blocks are left for the normal conversion (which ignores them).
+
+    Args:
+        messages: Anthropic request messages.
+
+    Returns:
+        Messages with gateway searches expanded (unchanged when there are none).
+    """
+    expanded: List[AnthropicMessage] = []
+    replayed = 0
+    for msg in messages:
+        if msg.role != "assistant" or not isinstance(msg.content, list):
+            expanded.append(msg)
+            continue
+
+        blocks = [_block_to_dict(block) for block in msg.content]
+        search_ids = {
+            block.get("id") for block in blocks
+            if block.get("type") == "server_tool_use" and block.get("name") == WEB_SEARCH_TOOL_NAME
+        }
+        result_ids = {
+            block.get("tool_use_id") for block in blocks if block.get("type") == "web_search_tool_result"
+        }
+        matched = {tool_id for tool_id in search_ids & result_ids if tool_id}
+        if not matched:
+            expanded.append(msg)
+            continue
+
+        queries: Dict[str, str] = {}
+        segment: List[Dict[str, Any]] = []
+        for block in blocks:
+            block_type = block.get("type")
+            if block_type == "server_tool_use" and block.get("id") in matched:
+                block_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                query = block_input.get("query") if isinstance(block_input.get("query"), str) else ""
+                queries[block["id"]] = query
+                segment.append({"type": "tool_use", "id": block["id"],
+                                "name": WEB_SEARCH_TOOL_NAME, "input": {"query": query}})
+            elif block_type == "web_search_tool_result" and block.get("tool_use_id") in matched:
+                tool_id = block["tool_use_id"]
+                expanded.append(AnthropicMessage(role="assistant", content=segment or [{"type": "text", "text": ""}]))
+                segment = []
+                expanded.append(AnthropicMessage(role="user", content=[{
+                    "type": "tool_result",
+                    "tool_use_id": tool_id,
+                    "content": _summarize_web_search_result(queries.get(tool_id, ""), block.get("content")),
+                }]))
+                replayed += 1
+            else:
+                segment.append(block)
+        if segment:
+            expanded.append(AnthropicMessage(role="assistant", content=segment))
+
+    if replayed:
+        logger.debug(f"Replayed {replayed} gateway web search(es) from history as tool results")
+    return expanded
+
+
 def convert_anthropic_messages(
     messages: List[AnthropicMessage],
 ) -> List[UnifiedMessage]:
@@ -450,8 +567,14 @@ def anthropic_to_kiro(
     Raises:
         ValueError: If there are no messages to send
     """
+    # Replay past gateway web searches as tool use + tool result (Kiro format) so
+    # the model keeps its search results across turns.
+    messages = request.messages
+    if kiro_config.WEB_SEARCH_ENABLED:
+        messages = expand_web_search_history(messages)
+
     # Convert messages to unified format
-    unified_messages = convert_anthropic_messages(request.messages)
+    unified_messages = convert_anthropic_messages(messages)
 
     # Convert tools to unified format
     unified_tools = convert_anthropic_tools(request.tools)

@@ -696,11 +696,23 @@ AUTO_TRIM_PAYLOAD: bool = os.getenv("AUTO_TRIM_PAYLOAD", "false").lower() in ("t
 # ==================================================================================================
 
 # Enable web_search tool auto-injection (default: true)
-# When enabled, web_search is automatically added as a tool for MCP emulation (Path B)
-# Model decides whether to use it or not
+# When enabled, the shared executor adds a web_search tool to the Kiro payload
+# (Path B, kiro/web_search.py). The gateway runs the search when the model calls
+# it and continues the response with the results.
 #
 # Note: Native Anthropic server-side tools (Path A) work ALWAYS, regardless of this setting
 WEB_SEARCH_ENABLED: bool = os.getenv("WEB_SEARCH_ENABLED", "true").lower() in ("true", "1", "yes")
+
+# Maximum number of server-side continuation rounds per client request (default: 5).
+# When the model calls the injected web_search tool, the gateway runs the search,
+# feeds the results back to Kiro as a tool result, and streams the model's
+# continuation in the same client response. Each round costs one extra upstream
+# request. After this many rounds, further searches are refused with a
+# "max uses exceeded" result and the model is asked to answer with what it has.
+# 0 disables searching inside a turn (every call is refused). Clamped to 0..20.
+WEB_SEARCH_MAX_CONTINUATIONS: int = min(
+    20, max(0, int(os.getenv("WEB_SEARCH_MAX_CONTINUATIONS", "5")))
+)
 
 # ==================================================================================================
 # Account System Settings

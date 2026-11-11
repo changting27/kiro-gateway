@@ -52,13 +52,12 @@ message has started is folded into the message text so no content is lost.
 
 web_search scope
 ----------------
-Unlike the Chat Completions path, this endpoint does **not** auto-inject or
-intercept the ``web_search`` MCP-emulation tool. Injecting the tool without
-performing the server-side interception would emit a tool call the client cannot
-fulfil; wiring the MCP interception into the Responses event/item model is
-deliberately deferred. Function tools supplied by the client are fully
-supported. Truncation recovery *is* supported (applied in
-``converters_responses.py``), keeping parity for that feature.
+The gateway ``web_search`` tool (Path B) is injected by the shared executor and
+executed server-side by ``kiro.web_search``. Each search is shown as a native
+``web_search_call`` output item; any open reasoning or message item is closed
+first, and the model's continuation starts new items. Function tools supplied by
+the client are fully supported. Truncation recovery is supported (applied in
+``converters_responses.py``).
 """
 
 import json
@@ -80,6 +79,12 @@ from kiro.tokenizer import (
     serialize_tool_calls_for_tokens,
 )
 from kiro.observability import add_token_usage
+from kiro.web_search import (
+    WebSearchCall,
+    group_web_searches,
+    iter_kiro_events,
+    split_text_at_offsets,
+)
 from kiro.streaming_core import (
     parse_kiro_stream,
     collect_stream_to_result,
@@ -92,6 +97,7 @@ from kiro.streaming_core import (
 if TYPE_CHECKING:
     from kiro.auth import KiroAuthManager
     from kiro.cache import ModelInfoCache
+    from kiro.web_search import WebSearchSession
 
 try:
     from kiro.debug_logger import debug_logger
@@ -254,6 +260,32 @@ def _normalize_tool_call(tc: Dict[str, Any], restore_map: Dict[str, str]) -> Dic
     return {"call_id": call_id, "name": name, "arguments": arguments}
 
 
+def _web_search_call_item(item_id: str, call: WebSearchCall) -> Dict[str, Any]:
+    """
+    Build a completed ``web_search_call`` output item for a gateway search.
+
+    Args:
+        item_id: Output item id (``ws_...``).
+        call: Executed gateway search.
+
+    Returns:
+        The output item dict (status ``completed`` or ``failed``).
+    """
+    action: Dict[str, Any] = {"type": "search", "query": call.query}
+    if call.succeeded:
+        action["sources"] = [
+            {"type": "url", "url": item.get("url", "")}
+            for item in call.result_items()
+            if item.get("url")
+        ]
+    return {
+        "id": item_id,
+        "type": "web_search_call",
+        "status": "completed" if call.succeeded else "failed",
+        "action": action,
+    }
+
+
 def _compute_usage(
     *,
     full_content: str,
@@ -329,6 +361,7 @@ async def stream_kiro_to_responses_internal(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Convert a Kiro stream into Responses SSE events (no retry).
@@ -350,6 +383,8 @@ async def stream_kiro_to_responses_internal(
         first_token_timeout: First-token wait timeout (seconds).
         request_messages: Original request messages (fallback token counting).
         request_tools: Original request tools (fallback token counting).
+        web_search: Gateway web_search session; when set, searches run
+            server-side and the model's continuation is streamed here.
 
     Yields:
         SSE frame strings terminated by ``data: [DONE]``.
@@ -380,6 +415,59 @@ async def stream_kiro_to_responses_internal(
     message_id: Optional[str] = None
     message_index = 0
     message_text = ""
+    # Text of message items already closed (a web search splits the message).
+    closed_message_text = ""
+
+    def close_reasoning_item() -> List[str]:
+        """Close the open reasoning item and return its SSE frames."""
+        nonlocal reasoning_open
+        item = {
+            "id": reasoning_id, "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": reasoning_text}],
+        }
+        frames = [
+            _sse(
+                "response.reasoning_summary_text.done", seq,
+                item_id=reasoning_id, output_index=reasoning_index,
+                summary_index=0, text=reasoning_text,
+            ),
+            _sse(
+                "response.reasoning_summary_part.done", seq,
+                item_id=reasoning_id, output_index=reasoning_index,
+                summary_index=0, part={"type": "summary_text", "text": reasoning_text},
+            ),
+            _sse("response.output_item.done", seq, output_index=reasoning_index, item=item),
+        ]
+        output_items.append(item)
+        reasoning_open = False
+        return frames
+
+    def close_message_item() -> List[str]:
+        """Close the open message item and return its SSE frames."""
+        nonlocal message_open, message_text, closed_message_text
+        item = {
+            "id": message_id, "type": "message", "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": message_text, "annotations": []}],
+        }
+        frames = [
+            _sse(
+                "response.output_text.done", seq,
+                item_id=message_id, output_index=message_index,
+                content_index=0, text=message_text, logprobs=[],
+            ),
+            _sse(
+                "response.content_part.done", seq,
+                item_id=message_id, output_index=message_index, content_index=0,
+                part={"type": "output_text", "text": message_text, "annotations": []},
+            ),
+            _sse("response.output_item.done", seq, output_index=message_index, item=item),
+        ]
+        output_items.append(item)
+        closed_message_text += message_text
+        message_text = ""
+        message_open = False
+        return frames
 
     def in_progress_response() -> Dict[str, Any]:
         """Build the in-progress response object snapshot."""
@@ -394,13 +482,41 @@ async def stream_kiro_to_responses_internal(
         )
 
     try:
-        async for event in parse_kiro_stream(response, first_token_timeout):
+        async for event in iter_kiro_events(
+            response, web_search, first_token_timeout, parse=parse_kiro_stream
+        ):
             # Emit lifecycle events lazily on the very first Kiro event so that a
             # first-token retry (which happens before any event) never repeats them.
             if not started:
                 started = True
                 yield _sse("response.created", seq, response=in_progress_response())
                 yield _sse("response.in_progress", seq, response=in_progress_response())
+
+            if event.type == "web_search" and event.web_search is not None:
+                # Gateway-executed search (Path B): close open items, then emit a
+                # native web_search_call item. The continuation opens new items.
+                if reasoning_open:
+                    for frame in close_reasoning_item():
+                        yield frame
+                if message_open:
+                    for frame in close_message_item():
+                        yield frame
+                ws_id = _new_id("ws")
+                ws_index = next_index
+                next_index += 1
+                yield _sse(
+                    "response.output_item.added", seq, output_index=ws_index,
+                    item={"id": ws_id, "type": "web_search_call", "status": "in_progress"},
+                )
+                for stage in ("in_progress", "searching", "completed"):
+                    yield _sse(
+                        f"response.web_search_call.{stage}", seq,
+                        item_id=ws_id, output_index=ws_index,
+                    )
+                ws_item = _web_search_call_item(ws_id, event.web_search)
+                yield _sse("response.output_item.done", seq, output_index=ws_index, item=ws_item)
+                output_items.append(ws_item)
+                continue
 
             if event.type == "thinking" and event.thinking_content:
                 if message_open:
@@ -676,7 +792,7 @@ async def stream_kiro_to_responses_internal(
             status="incomplete" if refusal_info is not None else "completed",
             output=output_items,
             usage=usage,
-            output_text=message_text,
+            output_text=closed_message_text + message_text,
             incomplete_details=(
                 {"reason": "content_filter"} if refusal_info is not None else None
             ),
@@ -748,6 +864,7 @@ async def stream_kiro_to_responses_with_retry(
     first_token_timeout: float = FIRST_TOKEN_TIMEOUT,
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Stream Responses SSE with automatic retry on first-token timeout.
@@ -769,6 +886,7 @@ async def stream_kiro_to_responses_with_retry(
         first_token_timeout: First-token wait timeout (seconds).
         request_messages: Original messages (fallback token counting).
         request_tools: Original tools (fallback token counting).
+        web_search: Gateway web_search session (server-side search continuation).
 
     Yields:
         SSE frame strings.
@@ -791,6 +909,7 @@ async def stream_kiro_to_responses_with_retry(
             response_id=response_id, base_response=base_response,
             first_token_timeout=first_token_timeout,
             request_messages=request_messages, request_tools=request_tools,
+            web_search=web_search,
         ):
             yield chunk
 
@@ -820,6 +939,7 @@ async def collect_responses_response(
     base_response: Dict[str, Any],
     request_messages: Optional[list] = None,
     request_tools: Optional[list] = None,
+    web_search: Optional["WebSearchSession"] = None,
 ) -> Dict[str, Any]:
     """
     Collect a full Responses ``response`` object (non-streaming mode).
@@ -839,6 +959,7 @@ async def collect_responses_response(
         base_response: Echoed request fields.
         request_messages: Original messages (fallback token counting).
         request_tools: Original tools (fallback token counting).
+        web_search: Gateway web_search session (server-side search continuation).
 
     Returns:
         A Responses ``response`` object dict with ``status="completed"``.
@@ -847,7 +968,7 @@ async def collect_responses_response(
     restore_map = build_tool_name_restore_map(request_tools)
 
     try:
-        result = await collect_stream_to_result(response)
+        result = await collect_stream_to_result(response, web_search=web_search)
     finally:
         try:
             await response.aclose()
@@ -872,14 +993,30 @@ async def collect_responses_response(
     message_text = result.content
     if result.refusal is not None:
         message_text += format_refusal_message(result.refusal)
-    if message_text:
-        output_items.append({
+    def message_item(text: str) -> Dict[str, Any]:
+        """Build a completed assistant message item."""
+        return {
             "id": _new_id("msg"),
             "type": "message",
             "role": "assistant",
             "status": "completed",
-            "content": [{"type": "output_text", "text": message_text, "annotations": []}],
-        })
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+
+    if result.web_searches:
+        # Interleave gateway searches with the text written before and after them.
+        offsets, groups = group_web_searches(result.web_searches)
+        segments = split_text_at_offsets(message_text, offsets)
+        for segment, group in zip(segments, groups):
+            if segment:
+                output_items.append(message_item(segment))
+            for call in group:
+                output_items.append(_web_search_call_item(_new_id("ws"), call))
+        if segments[-1]:
+            output_items.append(message_item(segments[-1]))
+        next_index = len(output_items)
+    elif message_text:
+        output_items.append(message_item(message_text))
         next_index += 1
 
     # Function-call items.

@@ -49,7 +49,6 @@ from kiro.model_resolver import ModelResolver
 from kiro.converters_openai import build_kiro_payload
 from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
 from kiro.observability import enrich_current_metrics
-from kiro.config import WEB_SEARCH_ENABLED
 from kiro.mcp_tools import handle_native_web_search
 from typing import Optional
 from kiro.tokenizer import estimate_request_tokens
@@ -332,43 +331,8 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         request_data.messages = modified_messages
         logger.info(f"Truncation recovery: modified {tool_results_modified} tool_result(s), added {content_notices_added} content notice(s)")
     
-    # ==============================================================================
-    # WebSearch Support - Path B: Auto-Injection (MCP Tool Emulation)
-    # ==============================================================================
-    
-    # Auto-inject web_search tool if enabled (Path B - MCP emulation)
-    if WEB_SEARCH_ENABLED:
-        if request_data.tools is None:
-            request_data.tools = []
-        
-        # Check if web_search already exists
-        has_ws = any(
-            getattr(tool, "type", None) == "function" and
-            getattr(getattr(tool, "function", None), "name", None) == "web_search"
-            for tool in request_data.tools
-        )
-        
-        if not has_ws:
-            from kiro.models_openai import Tool, ToolFunction
-            web_search_tool = Tool(
-                type="function",
-                function=ToolFunction(
-                    name="web_search",
-                    description="Search the web for current information. Use when you need up-to-date data from the internet.",
-                    parameters={
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Search query"
-                            }
-                        },
-                        "required": ["query"]
-                    }
-                )
-            )
-            request_data.tools.append(web_search_tool)
-            logger.debug("Auto-injected web_search tool for MCP emulation (Path B)")
+    # WebSearch Path B (gateway-executed web_search with continuation) is injected
+    # into the Kiro payload by the shared executor (routes_common / kiro.web_search).
 
     # ------------------------------------------------------------------------------
     # Delegate to the shared Kiro request executor (routes_common.execute_kiro_request).
@@ -385,10 +349,11 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         """Build the Kiro payload from the OpenAI Chat request."""
         return build_kiro_payload(request_data, conversation_id, profile_arn)
 
-    def _make_stream(*, http_client, initial_response, make_retry_request, auth_manager, model_cache):
+    def _make_stream(*, http_client, initial_response, make_retry_request, auth_manager, model_cache, web_search=None):
         """Produce the OpenAI Chat SSE stream (with first-token retry)."""
         return stream_with_first_token_retry(
             make_request=make_retry_request,
+            web_search=web_search,
             client=http_client.client,
             model=request_data.model,
             model_cache=model_cache,
@@ -398,7 +363,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             request_tools=tools_for_tokenizer,
         )
 
-    async def _collect(*, http_client, response, auth_manager, model_cache):
+    async def _collect(*, http_client, response, auth_manager, model_cache, web_search=None):
         """Collect a full non-streaming OpenAI Chat response."""
         return await collect_stream_response(
             http_client.client,
@@ -408,6 +373,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
             auth_manager,
             request_messages=messages_for_tokenizer,
             request_tools=tools_for_tokenizer,
+            web_search=web_search,
         )
 
     def _build_error(error_info, status_code: int, context_limit: int):
@@ -536,10 +502,11 @@ async def responses(request: Request, request_data: ResponsesRequest):
         """Build the Kiro payload from the Responses request."""
         return build_kiro_payload_from_responses(request_data, conversation_id, profile_arn)
 
-    def _make_stream(*, http_client, initial_response, make_retry_request, auth_manager, model_cache):
+    def _make_stream(*, http_client, initial_response, make_retry_request, auth_manager, model_cache, web_search=None):
         """Produce the Responses SSE stream (with first-token retry)."""
         return stream_kiro_to_responses_with_retry(
             make_request=make_retry_request,
+            web_search=web_search,
             client=http_client.client,
             model=request_data.model,
             model_cache=model_cache,
@@ -551,7 +518,7 @@ async def responses(request: Request, request_data: ResponsesRequest):
             request_tools=tools_for_tokenizer,
         )
 
-    async def _collect(*, http_client, response, auth_manager, model_cache):
+    async def _collect(*, http_client, response, auth_manager, model_cache, web_search=None):
         """Collect a full non-streaming Responses ``response`` object."""
         return await collect_responses_response(
             http_client.client,
@@ -563,6 +530,7 @@ async def responses(request: Request, request_data: ResponsesRequest):
             base_response=base_response,
             request_messages=messages_for_tokenizer,
             request_tools=tools_for_tokenizer,
+            web_search=web_search,
         )
 
     def _build_error(error_info, status_code: int, context_limit: int):
