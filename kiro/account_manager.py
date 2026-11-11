@@ -789,7 +789,9 @@ class AccountManager:
         
         Transitions:
             healthy/blocked -> exhausted: snapshot passes _is_parkable
-            exhausted (now >= quota_until) -> healthy: snapshot not exhausted
+            exhausted -> healthy: snapshot not exhausted (after the reset, or
+                earlier when the cap was raised, e.g. overage enabled or its cap
+                increased mid-month)
             anything else: state unchanged
         
         Args:
@@ -804,11 +806,9 @@ class AccountManager:
         if previous in (QUOTA_HEALTHY, QUOTA_BLOCKED) and _is_parkable(snapshot, now):
             account.quota_state = QUOTA_EXHAUSTED
             account.quota_until = snapshot.next_reset_at + ACCOUNT_QUOTA_RESET_GRACE
-        elif (
-            previous == QUOTA_EXHAUSTED
-            and now >= account.quota_until
-            and not snapshot.is_exhausted
-        ):
+        elif previous == QUOTA_EXHAUSTED and not snapshot.is_exhausted:
+            # A fresh snapshot with headroom ends the park even before quota_until:
+            # the park only mirrors the cap, and Kiro reports the current one.
             account.quota_state = QUOTA_HEALTHY
             account.quota_until = 0.0
         else:

@@ -3225,10 +3225,10 @@ class TestAccountManagerUsagePoller:
         assert account.last_probe_at == 0.0
 
     @pytest.mark.asyncio
-    async def test_poller_keeps_exhausted_before_quota_until(self, tmp_path):
+    async def test_poller_restores_exhausted_before_quota_until_when_headroom(self, tmp_path):
         """
         What it does: Polls an exhausted account still inside its park with a non-exhausted snapshot.
-        Purpose: The park is not cut short; it ends at quota_until.
+        Purpose: Fresh headroom ends the park early instead of idling the account until reset.
         """
         manager = _make_quota_manager(tmp_path)
         account = manager._accounts["acc0"]
@@ -3238,9 +3238,57 @@ class TestAccountManagerUsagePoller:
 
         await _run_poller(manager, AsyncMock(return_value=snap))
 
+        assert account.quota_state == QUOTA_HEALTHY
+        assert account.quota_until == 0.0
+        assert account.usage_snapshot == snap
+
+    @pytest.mark.asyncio
+    async def test_poller_restores_park_after_overage_cap_raised(self, tmp_path):
+        """
+        What it does: Parks an exhausted account, then the owner raises the overage cap.
+        Purpose: Regression - the account stayed parked until the monthly reset although a
+        fresh usage poll showed headroom and kiro-cli was still served.
+        """
+        from kiro.usage_limits import UsageSnapshot
+
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 20 * 86400
+        raised = UsageSnapshot(
+            current_usage=1234.5, usage_limit=1000.0, overage_cap=500.0,
+            overage_enabled=True, next_reset_at=QUOTA_NOW + 20 * 86400,
+            user_id_hash="h", fetched_at=QUOTA_NOW,
+        )
+
+        await _run_poller(manager, AsyncMock(return_value=raised))
+
+        assert raised.is_exhausted is False
+        assert account.quota_state == QUOTA_HEALTHY
+        assert account.quota_until == 0.0
+
+    @pytest.mark.asyncio
+    async def test_poller_keeps_park_when_overage_disabled(self, tmp_path):
+        """
+        What it does: Polls a parked account over its base limit with overage disabled.
+        Purpose: The overage cap only counts when overage is enabled; the park stays.
+        """
+        from kiro.usage_limits import UsageSnapshot
+
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc0"]
+        account.quota_state = QUOTA_EXHAUSTED
+        account.quota_until = QUOTA_NOW + 100
+        snap = UsageSnapshot(
+            current_usage=1234.5, usage_limit=1000.0, overage_cap=500.0,
+            overage_enabled=False, next_reset_at=QUOTA_NOW + 86400,
+            user_id_hash="h", fetched_at=QUOTA_NOW,
+        )
+
+        await _run_poller(manager, AsyncMock(return_value=snap))
+
         assert account.quota_state == QUOTA_EXHAUSTED
         assert account.quota_until == QUOTA_NOW + 100
-        assert account.usage_snapshot == snap
 
     @pytest.mark.asyncio
     async def test_poller_keeps_exhausted_past_until_when_still_exhausted(self, tmp_path):
