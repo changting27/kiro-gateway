@@ -91,6 +91,7 @@ tests/
 │   ├── test_main_lifespan.py       # Application lifespan tests (Account System initialization, legacy migration, background tasks)
 │   ├── test_mcp_tools.py           # MCP Tools tests (WebSearch: ID generation, MCP API calls, SSE emulation, query extraction)
 │   ├── test_web_search.py          # Gateway web_search continuation (injection, continuation payload, loop cap, failures)
+│   ├── test_account_scheduling.py  # Balanced scheduling helpers (session keys, credit metering, utilization)
 │   ├── test_client_profile.py      # kiro-cli / IDE request profile (headers, effort mapping, model allow rule)
 │   ├── test_model_resolver.py      # Dynamic Model Resolution System tests
 │   ├── test_models_anthropic.py    # Anthropic Pydantic models tests (all content blocks, tools, streaming, server-side tools)
@@ -117,6 +118,7 @@ tests/
 │   ├── test_invalid_model_retry_flow.py # INVALID_MODEL_ID retry consistency across all API surfaces/modes
 │   ├── test_content_filter_refusal_flow.py # CONTENT_FILTERED refusal surfaced (not silent empty 200) across all surfaces/modes
 │   ├── test_web_search_continuation_flow.py # web_search continues the response (not end_turn) across all surfaces/modes
+│   ├── test_account_scheduling_flow.py # session key + metered credits reach the account pool on all surfaces/modes
 │   ├── test_kiro_cli_request_format_flow.py # generation requests match the captured kiro-cli format on all surfaces/modes
 │   ├── test_tool_result_content_flow.py # tool-result turns sent as "(tool results attached)", not "(empty placeholder)", on all surfaces/modes
 │   └── test_quota_failover_flow.py # Quota-error account failover and pool-exhausted 429 across all surfaces/modes

@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Awaitable, Dict
 import httpx
 from loguru import logger
 
+from kiro.account_scheduling import record_credits
 from kiro.parsers import AwsEventStreamParser, parse_bracket_tool_calls, deduplicate_tool_calls
 from kiro.network_errors import classify_network_error
 from kiro.observability import mark_first_token, note_retry
@@ -423,6 +424,8 @@ async def _process_chunk(
                 yield KiroEvent(type="content", content=content)
         
         elif event["type"] == "usage":
+            # Credits consumed by this response, for balanced account scheduling
+            record_credits(event["data"])
             yield KiroEvent(type="usage", usage=event["data"])
         
         elif event["type"] == "context_usage":

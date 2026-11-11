@@ -333,6 +333,17 @@ The gateway will scan all files in the folder and add them as separate accounts.
 
 </details>
 
+### Spreading Traffic Across Accounts
+
+By default all requests use one account until it fails (`ACCOUNT_SCHEDULING=sticky`).
+With `ACCOUNT_SCHEDULING=balanced`, each new conversation is assigned to the account
+with the lowest credit utilization, and later requests of that conversation stay on
+it (switching accounts mid-conversation would lose the upstream prompt cache).
+Utilization is the last polled usage plus the credits Kiro reported for responses
+since then, divided by the account's cap (including overage when enabled).
+Conversations are identified by Claude Code's session id, or by a hash of the system
+prompt and first user message. Failover works the same in both modes.
+
 ### How Failover Works
 
 When one account returns an error (429 rate limit, 402 quota exceeded), the gateway automatically tries the next account from the list. If an account fails several times in a row, the gateway temporarily stops using it and periodically checks if it has recovered.

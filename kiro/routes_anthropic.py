@@ -53,6 +53,7 @@ from kiro.streaming_anthropic import (
 from kiro.observability import enrich_current_metrics
 from kiro.http_client import KiroHttpClient
 from kiro.routes_common import execute_kiro_request
+from kiro.account_scheduling import derive_session_key
 from kiro.tokenizer import estimate_request_tokens
 from kiro.web_search import WebSearchSession
 from kiro.mcp_tools import handle_native_web_search
@@ -450,6 +451,9 @@ async def messages(
         request=request,
         model=request_data.model,
         stream=request_data.stream,
+        session_key=derive_session_key(
+            request_data.metadata, messages_for_tokenizer, system_for_tokenizer
+        ),
         endpoint="/v1/messages",
         build_payload=_build_payload,
         make_stream=_make_stream,

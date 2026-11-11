@@ -62,6 +62,7 @@ from kiro import config as kiro_config
 from kiro.http_client import KiroHttpClient
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.web_search import WebSearchSession, inject_web_search_tool
+from kiro.account_scheduling import bind_credit_sink
 from kiro.utils import generate_conversation_id
 from kiro.kiro_errors import (
     KiroErrorInfo,
@@ -487,6 +488,7 @@ async def execute_kiro_request(
     build_client_error: Optional[ClientErrorBuilder] = None,
     stream_error_chunk: Optional[StreamErrorChunk] = None,
     stream_headers: Optional[Dict[str, str]] = None,
+    session_key: Optional[str] = None,
 ) -> Any:
     """
     Execute a Kiro generateAssistantResponse call with full failover + error handling.
@@ -515,6 +517,8 @@ async def execute_kiro_request(
         stream_error_chunk: ``exception -> SSE text`` emitted when a stream
             fails mid-way. ``None`` emits ``data: [DONE]``.
         stream_headers: Extra headers for streaming responses.
+        session_key: Conversation key for balanced account scheduling
+            (``account_scheduling.derive_session_key``); ignored in legacy mode.
 
     Returns:
         A FastAPI ``StreamingResponse`` or ``JSONResponse``.
@@ -537,6 +541,7 @@ async def execute_kiro_request(
             build_client_error=build_client_error,
             stream_error_chunk=stream_error_chunk,
             stream_headers=stream_headers,
+            session_key=session_key,
         )
     return await _execute_legacy(
         request=request,
@@ -566,6 +571,7 @@ async def _execute_with_account_system(
     build_client_error: Optional[ClientErrorBuilder] = None,
     stream_error_chunk: Optional[StreamErrorChunk] = None,
     stream_headers: Optional[Dict[str, str]] = None,
+    session_key: Optional[str] = None,
 ) -> Any:
     """
     Account-System failover path: try each available account until one succeeds.
@@ -598,7 +604,7 @@ async def _execute_with_account_system(
                 break
 
         account = await account_manager.get_next_account(
-            model, exclude_accounts=tried_accounts
+            model, exclude_accounts=tried_accounts, session_key=session_key
         )
 
         if account is None:
@@ -618,6 +624,8 @@ async def _execute_with_account_system(
 
         tried_accounts.add(account.id)
         auth_manager = account.auth_manager
+        # Credits metered from this attempt's responses count against this account
+        bind_credit_sink(functools.partial(account_manager.record_credits, account.id))
         model_cache = account.model_cache
 
         conversation_id = generate_conversation_id()
@@ -654,7 +662,7 @@ async def _execute_with_account_system(
             )
 
             if response.status_code == 200:
-                await account_manager.report_success(account.id, model)
+                await account_manager.report_success(account.id, model, session_key=session_key)
                 return await _dispatch_success(
                     endpoint=endpoint,
                     stream=stream,

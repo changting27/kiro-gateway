@@ -3500,3 +3500,202 @@ class TestAccountManagerUsagePoller:
         assert "acc2" not in warnings[0]
         assert "abc123" not in warnings[0]
         assert set(manager._accounts) == {"acc0", "acc1", "acc2"}
+
+
+# ==================================================================================================
+# Balanced scheduling (ACCOUNT_SCHEDULING=balanced)
+# ==================================================================================================
+
+def _future_snapshot(current: float, limit: float) -> UsageSnapshot:
+    """Usage snapshot with a reset 10 days ahead of now."""
+    return _snapshot(current, limit, time.time() + 10 * 86400, fetched_at=time.time())
+
+
+@pytest.fixture
+def balanced(monkeypatch):
+    """Enable balanced scheduling for one test."""
+    monkeypatch.setattr("kiro.config.ACCOUNT_SCHEDULING", "balanced")
+
+
+class TestBalancedScheduling:
+    """Account order and conversation affinity in balanced mode."""
+
+    @pytest.mark.asyncio
+    async def test_sticky_default_keeps_current_account(self, tmp_path):
+        """What it does: default mode starts at the global current account regardless of usage."""
+        manager = _make_quota_manager(tmp_path, 3)
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(900, 1000)
+        manager._accounts["acc1"].usage_snapshot = _future_snapshot(10, 1000)
+        manager._current_account_index = 0
+
+        account = await manager.get_next_account("claude-opus-4.8", session_key="s:x")
+
+        assert account.id == "acc0"
+
+    @pytest.mark.asyncio
+    async def test_new_conversation_goes_to_lowest_utilization(self, tmp_path, balanced):
+        """What it does: picks the account with the lowest usage/cap, not the sticky one."""
+        manager = _make_quota_manager(tmp_path, 3)
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(900, 1000)     # 90%
+        manager._accounts["acc1"].usage_snapshot = _future_snapshot(300, 1000)     # 30%
+        manager._accounts["acc2"].usage_snapshot = _future_snapshot(1200, 2000)    # 60%
+        manager._current_account_index = 0
+
+        account = await manager.get_next_account("claude-opus-4.8", session_key="s:new")
+
+        assert account.id == "acc1"
+
+    @pytest.mark.asyncio
+    async def test_conversation_stays_on_bound_account(self, tmp_path, balanced):
+        """What it does: after success, the same conversation keeps its account even if another is freer."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(100, 1000)
+        manager._accounts["acc1"].usage_snapshot = _future_snapshot(500, 1000)
+
+        first = await manager.get_next_account("m", session_key="s:conv")
+        await manager.report_success(first.id, "m", session_key="s:conv")
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(900, 1000)  # acc0 now busier
+        second = await manager.get_next_account("m", session_key="s:conv")
+        other = await manager.get_next_account("m", session_key="s:other")
+
+        assert first.id == second.id == "acc0"
+        assert other.id == "acc1"
+
+    @pytest.mark.asyncio
+    async def test_bound_account_unavailable_falls_over_and_rebinds(self, tmp_path, balanced):
+        """What it does: a parked bound account is skipped; success rebinds the conversation."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._session_accounts["s:conv"] = ("acc0", time.time())
+        manager._accounts["acc0"].quota_state = account_manager_module.QUOTA_EXHAUSTED
+        manager._accounts["acc0"].quota_until = time.time() + 3600
+
+        account = await manager.get_next_account("m", session_key="s:conv")
+        await manager.report_success(account.id, "m", session_key="s:conv")
+
+        assert account.id == "acc1"
+        assert manager._session_accounts["s:conv"][0] == "acc1"
+
+    @pytest.mark.asyncio
+    async def test_exclude_list_still_applies(self, tmp_path, balanced):
+        """What it does: failover exclusion overrides affinity and utilization order."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._session_accounts["s:conv"] = ("acc0", time.time())
+
+        account = await manager.get_next_account("m", exclude_accounts={"acc0"}, session_key="s:conv")
+
+        assert account.id == "acc1"
+
+    @pytest.mark.asyncio
+    async def test_metered_credits_shift_new_conversations(self, tmp_path, balanced):
+        """What it does: credits metered since the poll raise utilization before the next poll."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(100, 1000)
+        manager._accounts["acc1"].usage_snapshot = _future_snapshot(200, 1000)
+
+        assert (await manager.get_next_account("m", session_key="s:a")).id == "acc0"
+        manager.record_credits("acc0", 150.0)
+        assert (await manager.get_next_account("m", session_key="s:b")).id == "acc1"
+
+    @pytest.mark.asyncio
+    async def test_unknown_snapshot_uses_median(self, tmp_path, balanced):
+        """What it does: an account without a snapshot is ranked at the median, not starved or flooded."""
+        manager = _make_quota_manager(tmp_path, 3)
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(800, 1000)
+        manager._accounts["acc2"].usage_snapshot = _future_snapshot(100, 1000)
+
+        async with manager._lock:
+            order = manager._candidate_order("s:x")
+
+        assert order == ["acc2", "acc0", "acc1"] or order == ["acc2", "acc1", "acc0"]
+        assert order[0] == "acc2"
+
+    @pytest.mark.asyncio
+    async def test_ties_prefer_fewer_bound_conversations(self, tmp_path, balanced):
+        """What it does: equal utilization spreads conversations across accounts."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._session_accounts["s:old"] = ("acc0", time.time())
+
+        account = await manager.get_next_account("m", session_key="s:new")
+
+        assert account.id == "acc1"
+
+    @pytest.mark.asyncio
+    async def test_expired_bindings_are_pruned(self, tmp_path, balanced):
+        """What it does: bindings older than ACCOUNT_SESSION_TTL no longer pin a conversation."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(900, 1000)
+        manager._accounts["acc1"].usage_snapshot = _future_snapshot(100, 1000)
+        manager._session_accounts["s:conv"] = ("acc0", time.time() - 10 * 86400)
+
+        account = await manager.get_next_account("m", session_key="s:conv")
+
+        assert account.id == "acc1"
+        assert "s:conv" not in manager._session_accounts
+
+    @pytest.mark.asyncio
+    async def test_no_session_key_still_balances(self, tmp_path, balanced):
+        """What it does: requests without a key go to the freest account and bind nothing."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._accounts["acc0"].usage_snapshot = _future_snapshot(900, 1000)
+        manager._accounts["acc1"].usage_snapshot = _future_snapshot(100, 1000)
+
+        account = await manager.get_next_account("m")
+        await manager.report_success(account.id, "m")
+
+        assert account.id == "acc1"
+        assert manager._session_accounts == {}
+
+    @pytest.mark.asyncio
+    async def test_sticky_mode_does_not_bind_sessions(self, tmp_path):
+        """What it does: sticky mode ignores session keys entirely."""
+        manager = _make_quota_manager(tmp_path, 2)
+        await manager.report_success("acc0", "m", session_key="s:x")
+        assert manager._session_accounts == {}
+
+
+class TestCreditMeteringState:
+    """Metered credits and session bindings: accounting and persistence."""
+
+    def test_record_credits_rejects_bad_values(self, tmp_path):
+        """What it does: only finite positive credits for known accounts are counted."""
+        manager = _make_quota_manager(tmp_path, 1)
+        for value in (0.0, -1.0, float("nan"), float("inf")):
+            manager.record_credits("acc0", value)
+        manager.record_credits("unknown", 5.0)
+        manager.record_credits("acc0", 0.5)
+        assert manager._accounts["acc0"].metered_credits == 0.5
+
+    @pytest.mark.asyncio
+    async def test_new_snapshot_resets_metered_credits(self, tmp_path):
+        """What it does: a fresh poll already contains the metered usage, so the local delta restarts."""
+        manager = _make_quota_manager(tmp_path, 1)
+        account = manager._accounts["acc0"]
+        account.metered_credits = 42.0
+
+        manager._apply_poll_result(account, _future_snapshot(100, 1000), time.time())
+
+        assert account.metered_credits == 0.0
+
+    @pytest.mark.asyncio
+    async def test_state_round_trip(self, tmp_path):
+        """What it does: metered credits and live bindings survive a restart; stale/invalid ones do not."""
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._accounts["acc0"].metered_credits = 3.5
+        now = time.time()
+        manager._session_accounts = {
+            "s:live": ("acc1", now),
+            "s:stale": ("acc0", now - 30 * 86400),
+        }
+        await manager._save_state()
+        state = json.loads((tmp_path / "state.json").read_text())
+        state["sessions"]["s:ghost"] = {"account": "missing", "last_used": now}
+        state["sessions"]["s:bad"] = "nope"
+        state["accounts"]["acc1"]["metered_credits"] = "x"
+        (tmp_path / "state.json").write_text(json.dumps(state))
+
+        restored = _make_quota_manager(tmp_path, 2)
+        await restored.load_state()
+
+        assert restored._accounts["acc0"].metered_credits == 3.5
+        assert restored._accounts["acc1"].metered_credits == 0.0
+        assert set(restored._session_accounts) == {"s:live"}

@@ -797,6 +797,20 @@ ACCOUNT_QUOTA_RESET_GRACE: int = max(
     0, int(os.getenv("ACCOUNT_QUOTA_RESET_GRACE", "300"))
 )
 
+# How the account pool picks an account for a request:
+#   sticky (default) - every request goes to the current account until it fails
+#   balanced         - each conversation is assigned to the account with the lowest
+#                      credit utilization and stays on it (prompt cache, consistency)
+# Failover, circuit breaker and quota parking work the same in both modes.
+ACCOUNT_SCHEDULING: str = os.getenv("ACCOUNT_SCHEDULING", "sticky").strip().lower()
+if ACCOUNT_SCHEDULING not in ("sticky", "balanced"):
+    ACCOUNT_SCHEDULING = "sticky"
+
+# Seconds a conversation stays bound to its account after its last request (balanced mode)
+ACCOUNT_SESSION_TTL: int = max(
+    60, int(os.getenv("ACCOUNT_SESSION_TTL", "21600"))
+)
+
 # Upper bound in seconds for one request's multi-account failover loop
 ACCOUNT_FAILOVER_MAX_SECONDS: int = max(
     10, int(os.getenv("ACCOUNT_FAILOVER_MAX_SECONDS", "120"))

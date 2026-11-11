@@ -2184,7 +2184,7 @@ def post_through_account_pool(test_client):
             for account_id in ("acc-a", "acc-b")
         }
 
-        async def get_next_account(model, exclude_accounts=None):
+        async def get_next_account(model, exclude_accounts=None, session_key=None):
             if not accounts_available:
                 return None
             for account_id, account in accounts.items():

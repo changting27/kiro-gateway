@@ -56,6 +56,7 @@ from kiro.kiro_errors import build_openai_error_body
 
 # Responses API (/v1/responses) — shares the executor with /v1/chat/completions
 from kiro.routes_common import execute_kiro_request
+from kiro.account_scheduling import derive_session_key
 from kiro.models_responses import ResponsesRequest
 from kiro.converters_responses import (
     build_kiro_payload_from_responses,
@@ -390,6 +391,14 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
         request=request,
         model=request_data.model,
         stream=request_data.stream,
+        session_key=derive_session_key(
+            getattr(request_data, "metadata", None),
+            [m for m in messages_for_tokenizer if m.get("role") != "system"],
+            "\n".join(
+                m["content"] for m in messages_for_tokenizer
+                if m.get("role") == "system" and isinstance(m.get("content"), str)
+            ),
+        ),
         endpoint="/v1/chat/completions",
         build_payload=_build_payload,
         make_stream=_make_stream,
@@ -547,6 +556,11 @@ async def responses(request: Request, request_data: ResponsesRequest):
         request=request,
         model=request_data.model,
         stream=request_data.stream,
+        session_key=derive_session_key(
+            getattr(request_data, "metadata", None),
+            messages_for_tokenizer,
+            request_data.instructions if isinstance(request_data.instructions, str) else None,
+        ),
         endpoint="/v1/responses",
         build_payload=_build_payload,
         make_stream=_make_stream,

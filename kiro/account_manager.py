@@ -64,6 +64,7 @@ from kiro.config import (
     ACCOUNT_QUOTA_RESET_GRACE,
     ACCOUNT_USAGE_POLL_INTERVAL,
     ACCOUNT_USAGE_POLL_JITTER,
+    ACCOUNT_SESSION_TTL,
     STATE_SAVE_INTERVAL_SECONDS,
     FALLBACK_MODELS,
     DEFAULT_MAX_INPUT_TOKENS,
@@ -73,7 +74,16 @@ from kiro.account_errors import ErrorType
 from kiro.http_client import KiroHttpClient
 from kiro.usage_limits import UsageLimitsError, UsageSnapshot, fetch_usage_limits
 from kiro.kiro_errors import format_duration as _format_duration
+from kiro import config as kiro_config
+from kiro.account_scheduling import utilization as _utilization
 
+
+# Account scheduling modes (ACCOUNT_SCHEDULING)
+SCHEDULING_STICKY = "sticky"
+SCHEDULING_BALANCED = "balanced"
+
+# Upper bound on remembered conversation -> account bindings (balanced mode)
+_MAX_SESSION_BINDINGS = 10000
 
 # Quota states. Independent of the circuit breaker (failures/last_failure_time).
 QUOTA_HEALTHY = "healthy"
@@ -252,6 +262,51 @@ def _identity_key_for_path(path: Path, cred_type: str) -> Optional[str]:
     return _hash_identity(identity) if identity else None
 
 
+def _load_credits(value: object) -> float:
+    """
+    Validate a metered_credits value read from state.json.
+
+    Args:
+        value: Raw value
+
+    Returns:
+        A finite, non-negative float; 0.0 for anything else
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0 else 0.0
+
+
+def _load_sessions(value: object, account_ids: Set[str], now: float) -> Dict[str, Tuple[str, float]]:
+    """
+    Validate the session bindings read from state.json.
+
+    Drops malformed entries, unknown accounts and bindings older than
+    ACCOUNT_SESSION_TTL, and keeps at most _MAX_SESSION_BINDINGS (newest first).
+
+    Args:
+        value: Raw ``sessions`` object
+        account_ids: Configured account IDs
+        now: Current timestamp
+
+    Returns:
+        Session key -> (account id, last used)
+    """
+    if not isinstance(value, dict):
+        return {}
+    sessions: Dict[str, Tuple[str, float]] = {}
+    for key, entry in value.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        account_id = entry.get("account")
+        last_used = _load_timestamp(entry.get("last_used"))
+        if account_id in account_ids and now - last_used < ACCOUNT_SESSION_TTL:
+            sessions[key] = (account_id, last_used)
+    newest = sorted(sessions.items(), key=lambda item: item[1][1], reverse=True)
+    return dict(newest[:_MAX_SESSION_BINDINGS])
+
+
 def _load_quota_state(value: object) -> str:
     """
     Validate a quota_state value read from state.json.
@@ -338,6 +393,7 @@ class Account:
         quota_until: End of the exhausted park (reset time + grace)
         last_probe_at: Timestamp of the last probe or quota failure (blocked state)
         usage_snapshot: Last known usage limits snapshot
+        metered_credits: Credits metered from responses since usage_snapshot was taken
         probe_in_flight: A probe request is running (runtime only, not persisted)
     """
     id: str
@@ -352,6 +408,7 @@ class Account:
     quota_until: float = 0.0
     last_probe_at: float = 0.0
     usage_snapshot: Optional[UsageSnapshot] = None
+    metered_credits: float = 0.0
     probe_in_flight: bool = False
 
 
@@ -404,6 +461,8 @@ class AccountManager:
         self._dirty = False
         self._credentials_config: List[Dict] = []
         self._current_account_index: int = 0  # GLOBAL sticky index for all models
+        # Balanced mode: session key -> (account id, last used epoch seconds)
+        self._session_accounts: Dict[str, Tuple[str, float]] = {}
     
     async def load_credentials(self) -> None:
         """
@@ -623,6 +682,11 @@ class AccountManager:
                         UsageSnapshot.from_dict(snapshot_data)
                         if isinstance(snapshot_data, dict) else None
                     )
+                    account.metered_credits = _load_credits(data.get("metered_credits"))
+
+            self._session_accounts = _load_sessions(
+                state_data.get("sessions"), set(self._accounts), time.time()
+            )
             
             logger.info(f"Loaded state: {len(self._model_to_accounts)} model mappings, {len(self._accounts)} accounts")
         
@@ -653,6 +717,7 @@ class AccountManager:
                     "usage_snapshot": (
                         account.usage_snapshot.to_dict() if account.usage_snapshot else None
                     ),
+                    "metered_credits": account.metered_credits,
                 }
                 for account_id, account in self._accounts.items()
             },
@@ -661,7 +726,11 @@ class AccountManager:
                     "accounts": mal.accounts
                 }
                 for model, mal in self._model_to_accounts.items()
-            }
+            },
+            "sessions": {
+                key: {"account": account_id, "last_used": last_used}
+                for key, (account_id, last_used) in self._session_accounts.items()
+            },
         }
         
         state_path = Path(self._state_file)
@@ -800,6 +869,7 @@ class AccountManager:
             now: Current timestamp
         """
         account.usage_snapshot = snapshot
+        account.metered_credits = 0.0
         self._dirty = True
         
         previous = account.quota_state
@@ -1060,7 +1130,12 @@ class AccountManager:
         finally:
             await http_client.close()
     
-    async def get_next_account(self, model: str, exclude_accounts: Optional[set] = None) -> Optional[Account]:
+    async def get_next_account(
+        self,
+        model: str,
+        exclude_accounts: Optional[set] = None,
+        session_key: Optional[str] = None,
+    ) -> Optional[Account]:
         """
         Get next available account for model (Circuit Breaker + Sticky).
         
@@ -1074,6 +1149,8 @@ class AccountManager:
         Args:
             model: Model name (will be normalized)
             exclude_accounts: Set of account IDs to exclude (already tried in current failover loop)
+            session_key: Conversation key (balanced scheduling keeps a conversation
+                on its account); ignored in sticky mode
         
         Returns:
             Account object or None if no accounts available
@@ -1081,7 +1158,7 @@ class AccountManager:
         failed: set = set()
         while True:
             async with self._lock:
-                selection = self._select_candidate(exclude_accounts, failed)
+                selection = self._select_candidate(exclude_accounts, failed, session_key)
             if selection is None:
                 return None
             account, probe_marked, single = selection
@@ -1102,10 +1179,104 @@ class AccountManager:
             logger.warning(f"Initialization failed for {account.id}, selecting another account")
             failed.add(account.id)
 
+    def _candidate_order(self, session_key: Optional[str]) -> List[str]:
+        """
+        Return account IDs in the order they should be tried (call with the lock held).
+
+        Sticky mode starts at the global current account. Balanced mode tries the
+        conversation's bound account first, then the remaining accounts by lowest
+        estimated credit utilization (ties: fewer bound conversations, config order).
+
+        Args:
+            session_key: Conversation key, or None
+
+        Returns:
+            All account IDs, each exactly once
+        """
+        all_account_ids = list(self._accounts.keys())
+        if kiro_config.ACCOUNT_SCHEDULING != SCHEDULING_BALANCED:
+            start = self._current_account_index % len(all_account_ids)
+            return all_account_ids[start:] + all_account_ids[:start]
+
+        now = time.time()
+        self._prune_sessions(now)
+        bound = self._session_accounts.get(session_key) if session_key else None
+        order = sorted(all_account_ids, key=self._balance_key)
+        if bound is not None and bound[0] in self._accounts:
+            order.remove(bound[0])
+            order.insert(0, bound[0])
+        return order
+
+    def _balance_key(self, account_id: str) -> Tuple[float, int, int]:
+        """
+        Sort key for balanced scheduling (call with the lock held).
+
+        Accounts without a usage snapshot use the median utilization of the
+        others, so they still get a fair share instead of all or none.
+
+        Args:
+            account_id: Account ID
+
+        Returns:
+            (estimated utilization, bound conversations, config index)
+        """
+        known = sorted(
+            value for value in (
+                _utilization(acc.usage_snapshot, acc.metered_credits)
+                for acc in self._accounts.values()
+            )
+            if value is not None
+        )
+        default = known[len(known) // 2] if known else 0.0
+        account = self._accounts[account_id]
+        value = _utilization(account.usage_snapshot, account.metered_credits)
+        sessions = sum(1 for bound_id, _ in self._session_accounts.values() if bound_id == account_id)
+        index = list(self._accounts.keys()).index(account_id)
+        return (default if value is None else value, sessions, index)
+
+    def _prune_sessions(self, now: float) -> None:
+        """
+        Drop expired conversation bindings and cap their number (call with the lock held).
+
+        Args:
+            now: Current timestamp
+        """
+        expired = [
+            key for key, (_, last_used) in self._session_accounts.items()
+            if now - last_used >= ACCOUNT_SESSION_TTL
+        ]
+        for key in expired:
+            del self._session_accounts[key]
+        overflow = len(self._session_accounts) - _MAX_SESSION_BINDINGS
+        if overflow > 0:
+            oldest = sorted(self._session_accounts.items(), key=lambda item: item[1][1])[:overflow]
+            for key, _ in oldest:
+                del self._session_accounts[key]
+        if expired or overflow > 0:
+            self._dirty = True
+
+    def record_credits(self, account_id: str, credits: float) -> None:
+        """
+        Add credits metered from a response to the account's live usage estimate.
+
+        Runs on the event loop without awaiting, so it cannot interleave with
+        lock-held updates.
+
+        Args:
+            account_id: Account that served the response
+            credits: Positive credit amount from Kiro's meteringEvent
+        """
+        account = self._accounts.get(account_id)
+        if account is None or not math.isfinite(credits) or credits <= 0:
+            return
+        account.metered_credits += credits
+        self._dirty = True
+
     def _select_candidate(
         self,
         exclude_accounts: Optional[set],
         failed: set,
+        session_key: Optional[str] = None,
     ) -> Optional[Tuple[Account, bool, bool]]:
         """
         Pick the next account by selection rules (call with self._lock held).
@@ -1115,6 +1286,7 @@ class AccountManager:
         Args:
             exclude_accounts: Account IDs already tried in the current failover loop
             failed: Account IDs whose initialization failed during this call
+            session_key: Conversation key for balanced scheduling
 
         Returns:
             (account, probe_marked, single_account_mode), or None if nothing is selectable
@@ -1131,16 +1303,9 @@ class AccountManager:
             # No model validation - let Kiro API decide (gateway, not gatekeeper)
             return self._accounts[account_id], False, True
 
-        # Multi-account logic: GLOBAL sticky
-        # ALWAYS start from GLOBAL index (one current account for ALL models)
-        start_index = self._current_account_index
-
-        # ALWAYS iterate over ALL accounts
-        all_account_ids = list(self._accounts.keys())
-
-        for i in range(len(all_account_ids)):
-            current_index = (start_index + i) % len(all_account_ids)
-            account_id = all_account_ids[current_index]
+        # Multi-account logic: the scheduling mode only decides the ORDER in which
+        # accounts are tried; availability rules below are the same for both modes.
+        for account_id in self._candidate_order(session_key):
             account = self._accounts[account_id]
 
             # Skip accounts already tried in current failover loop or failed to initialize
@@ -1309,13 +1474,16 @@ class AccountManager:
         self._dirty = True
         logger.info(f"Probing quota-blocked account {account.id}")
     
-    async def report_success(self, account_id: str, model: str) -> None:
+    async def report_success(
+        self, account_id: str, model: str, session_key: Optional[str] = None
+    ) -> None:
         """
         Report successful request (reset failures, update stats, sticky, dynamic learning).
         
         Args:
             account_id: Account ID
             model: Model name
+            session_key: Conversation key; balanced scheduling binds it to this account
         """
         async with self._lock:
             account = self._accounts.get(account_id)
@@ -1350,6 +1518,17 @@ class AccountManager:
                 logger.debug(f"Dynamic learning: model '{normalized_model}' works on account {account_id}")
                 self._dirty = True
             
+            # Balanced mode: the conversation stays on the account that served it
+            if session_key and kiro_config.ACCOUNT_SCHEDULING == SCHEDULING_BALANCED:
+                previous = self._session_accounts.get(session_key)
+                if previous is None or previous[0] != account_id:
+                    logger.info(
+                        f"Conversation {session_key[:10]} assigned to account {account_id}"
+                        + (f" (was {previous[0]})" if previous else "")
+                    )
+                self._session_accounts[session_key] = (account_id, time.time())
+                self._dirty = True
+
             # GLOBAL STICKY: Update global current_account_index
             all_account_ids = list(self._accounts.keys())
             try:
@@ -1520,6 +1699,7 @@ class AccountManager:
         account.probe_in_flight = False
         if snapshot is not None:
             account.usage_snapshot = snapshot
+            account.metered_credits = 0.0
         self._dirty = True
         
         details = []
