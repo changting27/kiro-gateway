@@ -690,6 +690,7 @@ class TestBuildKiroPayload:
         assert "currentMessage" in result["conversationState"]
         assert result["profileArn"] == "arn:aws:test"
     
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_includes_system_prompt_in_first_message(self):
         """
         What it does: Verifies adding system prompt to first message.
@@ -712,6 +713,7 @@ class TestBuildKiroPayload:
         assert "You are helpful" in current_content
         assert "Hello" in current_content
     
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_builds_history_for_multi_turn(self):
         """
         What it does: Verifies building history for multi-turn.
@@ -1235,6 +1237,7 @@ class TestBuildKiroPayloadToolCallsIntegration:
     Tests full flow from OpenAI format to Kiro format.
     """
     
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_multiple_assistant_tool_calls_with_results(self):
         """
         What it does: Verifies full scenario with multiple assistant tool_calls and their results.
@@ -1328,6 +1331,7 @@ class TestBuildKiroPayloadToolCallsIntegration:
         assert "tooluse_first" in tool_result_ids
         assert "tooluse_second" in tool_result_ids
     
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_long_tool_description_added_to_system_prompt(self):
         """
         What it does: Verifies integration of long tool descriptions into payload.

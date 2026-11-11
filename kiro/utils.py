@@ -58,6 +58,31 @@ def get_machine_fingerprint() -> str:
         return hashlib.sha256(b"default-kiro-gateway").hexdigest()
 
 
+def get_kiro_generation_headers(
+    auth_manager: "KiroAuthManager", token: str, attempt: int = 1, max_attempts: int = 3
+) -> dict:
+    """
+    Builds headers for GenerateAssistantResponse requests in the active client profile.
+
+    The cli profile sends kiro-cli headers; the ide profile sends the Kiro IDE
+    headers from :func:`get_kiro_headers`.
+
+    Args:
+        auth_manager: Authentication manager
+        token: Access token for authorization
+        attempt: 1-based attempt number (cli profile reports it)
+        max_attempts: Total attempts allowed
+
+    Returns:
+        Dictionary with headers for HTTP request
+    """
+    from kiro.client_profile import cli_generation_headers, is_cli_profile
+
+    if is_cli_profile():
+        return cli_generation_headers(token, attempt, max_attempts)
+    return get_kiro_headers(auth_manager, token)
+
+
 def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
     """
     Builds headers for Kiro API requests.

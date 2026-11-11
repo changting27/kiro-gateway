@@ -1511,3 +1511,52 @@ class TestKiroHttpClientRequestParameters:
         assert captured_kwargs["params"]["filter"] == "active"
         assert json.loads(captured_kwargs["content"])["data"] == "value"
         assert response.status_code == 200
+
+class TestKiroHttpClientClientProfileHeaders:
+    """Generation requests use the configured client profile's headers; other calls keep IDE headers."""
+
+    @staticmethod
+    def _transport():
+        response = Mock(status_code=200)
+        transport = AsyncMock(spec=httpx.AsyncClient)
+        transport.is_closed = False
+        transport.build_request = Mock(return_value=Mock())
+        transport.send = AsyncMock(return_value=response)
+        transport.request = AsyncMock(return_value=response)
+        return transport
+
+    @pytest.mark.asyncio
+    async def test_generation_request_uses_kiro_cli_headers(self, mock_auth_manager_for_http, cli_client_profile):
+        """What it does: a POST with conversationState gets kiro-cli headers."""
+        transport = self._transport()
+        client = KiroHttpClient(mock_auth_manager_for_http)
+        with patch.object(client, "_get_client", AsyncMock(return_value=transport)):
+            await client.request_with_retry("POST", "https://x/", {"conversationState": {}}, stream=True)
+
+        headers = transport.build_request.call_args.kwargs["headers"]
+        assert "AmazonQ-For-CLI" in headers["User-Agent"]
+        assert headers["x-kiro-attempt"] == "1;max=3"
+        assert headers["Connection"] == "close"
+
+    @pytest.mark.asyncio
+    async def test_non_generation_request_keeps_ide_headers(self, mock_auth_manager_for_http, cli_client_profile):
+        """What it does: model listing and other calls are unaffected by the profile."""
+        transport = self._transport()
+        client = KiroHttpClient(mock_auth_manager_for_http)
+        with patch.object(client, "_get_client", AsyncMock(return_value=transport)):
+            await client.request_with_retry("GET", "https://x/ListAvailableModels", params={"origin": "AI_EDITOR"})
+
+        headers = transport.request.call_args.kwargs["headers"]
+        assert "KiroIDE" in headers["User-Agent"]
+
+    @pytest.mark.asyncio
+    async def test_generation_request_ide_profile(self, mock_auth_manager_for_http, ide_client_profile):
+        """What it does: KIRO_CLIENT_PROFILE=ide sends the IDE headers for generation."""
+        transport = self._transport()
+        client = KiroHttpClient(mock_auth_manager_for_http)
+        with patch.object(client, "_get_client", AsyncMock(return_value=transport)):
+            await client.request_with_retry("POST", "https://x/", {"conversationState": {}}, stream=True)
+
+        headers = transport.build_request.call_args.kwargs["headers"]
+        assert "KiroIDE" in headers["User-Agent"]
+        assert headers["x-amzn-kiro-agent-mode"] == "vibe"

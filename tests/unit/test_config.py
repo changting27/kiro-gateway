@@ -1529,3 +1529,32 @@ class TestAccountQuotaConfig:
             assert config_module.ACCOUNT_FAILOVER_MAX_SECONDS == 45
 
         importlib.reload(config_module)
+
+
+class TestClientProfileConfig:
+    """KIRO_CLIENT_PROFILE / KIRO_CLI_VERSION parsing."""
+
+    @pytest.mark.parametrize(("raw", "expected"), [
+        (None, "cli"), ("cli", "cli"), ("IDE", "ide"), (" ide ", "ide"), ("bogus", "cli"), ("", "cli"),
+    ])
+    def test_profile_values(self, monkeypatch, raw, expected):
+        """What it does: defaults to cli, accepts ide, falls back to cli for unknown values."""
+        if raw is None:
+            monkeypatch.delenv("KIRO_CLIENT_PROFILE", raising=False)
+        else:
+            monkeypatch.setenv("KIRO_CLIENT_PROFILE", raw)
+        from importlib import reload
+        import kiro.config as config_module
+        reload(config_module)
+        assert config_module.KIRO_CLIENT_PROFILE == expected
+
+    def test_cli_version_default_and_blank(self, monkeypatch):
+        """What it does: KIRO_CLI_VERSION defaults to the captured 2.32.0, blank keeps the default."""
+        from importlib import reload
+        import kiro.config as config_module
+        monkeypatch.delenv("KIRO_CLI_VERSION", raising=False)
+        reload(config_module)
+        assert config_module.KIRO_CLI_VERSION == "2.32.0"
+        monkeypatch.setenv("KIRO_CLI_VERSION", "  ")
+        reload(config_module)
+        assert config_module.KIRO_CLI_VERSION == "2.32.0"

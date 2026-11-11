@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from kiro import config as kiro_config
+from kiro.client_profile import normalize_effort
 from kiro import mcp_tools
 from kiro.config import HIDDEN_MODELS
 from kiro.web_search import ERROR_MESSAGES, WEB_SEARCH_TOOL_NAME, format_error_summary
@@ -543,6 +544,25 @@ def extract_thinking_config_from_anthropic(request: AnthropicMessagesRequest) ->
     return ThinkingConfig(enabled=True, budget_tokens=None)
 
 
+def extract_effort_from_anthropic(request: AnthropicMessagesRequest) -> Optional[str]:
+    """
+    Extract the reasoning effort from an Anthropic request.
+
+    Claude Code sends ``output_config: {"effort": "max"}``; the field is not
+    modelled explicitly and arrives as an extra attribute.
+
+    Args:
+        request: Anthropic MessagesRequest
+
+    Returns:
+        Normalized effort level, or None.
+    """
+    output_config = getattr(request, "output_config", None)
+    if not isinstance(output_config, dict):
+        return None
+    return normalize_effort(output_config.get("effort"))
+
+
 def anthropic_to_kiro(
     request: AnthropicMessagesRequest, conversation_id: str, profile_arn: str
 ) -> dict:
@@ -606,6 +626,7 @@ def anthropic_to_kiro(
         conversation_id=conversation_id,
         profile_arn=profile_arn,
         thinking_config=thinking_config,
+        effort=extract_effort_from_anthropic(request),
     )
 
     return result.payload

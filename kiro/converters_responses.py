@@ -53,6 +53,7 @@ from kiro.model_resolver import get_model_id_for_kiro
 from kiro.models_responses import ResponsesRequest, ResponsesTool
 
 # Reuse shared core logic and the OpenAI reasoning-budget mapping (same family).
+from kiro.client_profile import normalize_effort
 from kiro.converters_core import (
     extract_text_content,
     extract_images_from_content,
@@ -543,6 +544,7 @@ def build_kiro_payload_from_responses(
         conversation_id=conversation_id,
         profile_arn=profile_arn,
         thinking_config=thinking_config,
+        effort=normalize_effort(request_data.reasoning.effort if request_data.reasoning else None),
     )
 
     return result.payload

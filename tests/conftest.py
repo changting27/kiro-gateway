@@ -322,6 +322,24 @@ def restore_kiro_config_module():
 
 
 @pytest.fixture
+def ide_client_profile(monkeypatch):
+    """
+    Use the Kiro IDE request shape (KIRO_CLIENT_PROFILE=ide) for one test.
+
+    Tests that assert the IDE wire format (AI_EDITOR origin, modelId on history
+    entries, system prompt merged into the first user message, placeholder text
+    on tool turns) opt in with this fixture; the default profile is "cli".
+    """
+    monkeypatch.setattr("kiro.config.KIRO_CLIENT_PROFILE", "ide")
+
+
+@pytest.fixture
+def cli_client_profile(monkeypatch):
+    """Use the kiro-cli request shape (KIRO_CLIENT_PROFILE=cli) for one test."""
+    monkeypatch.setattr("kiro.config.KIRO_CLIENT_PROFILE", "cli")
+
+
+@pytest.fixture
 def isolation_guard():
     """
     Expose the process-wide isolation guard to tests that verify it.

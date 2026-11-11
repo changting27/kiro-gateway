@@ -837,6 +837,17 @@ keep their status so client retry behavior is unchanged; such errors never
 trigger account failover. A non-default `KIRO_GENERATE_ASSISTANT_RESPONSE_PATH`
 is logged once at startup.
 
+### Request format (client profile)
+
+Generation requests are shaped like kiro-cli by default (`KIRO_CLIENT_PROFILE=cli`):
+kiro-cli user agent and headers, `origin: KIRO_CLI`, the system prompt sent as its
+own history exchange, empty content on tool turns, and the client's reasoning effort
+(`output_config.effort`, `reasoning_effort`, `reasoning.effort`) forwarded as Kiro's
+`additionalModelRequestFields` for Claude 4.6 and newer. Set
+`KIRO_CLIENT_PROFILE=ide` to restore the earlier Kiro IDE shape. For requests that
+match kiro-cli exactly, also set `FAKE_REASONING=false` and
+`TRUNCATION_RECOVERY=false`, which otherwise add gateway text to the prompt.
+
 ### Web search
 
 With `WEB_SEARCH_ENABLED=true` (the default) the gateway adds a `web_search` tool

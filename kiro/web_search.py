@@ -52,7 +52,12 @@ from loguru import logger
 import kiro.config as config
 from kiro import mcp_tools
 from kiro import streaming_core
-from kiro.converters_core import EMPTY_CONTENT_PLACEHOLDER, TOOL_RESULTS_ONLY_CONTENT
+from kiro import client_profile
+from kiro.converters_core import (
+    EMPTY_CONTENT_PLACEHOLDER,
+    assistant_fallback_content,
+    user_fallback_content,
+)
 from kiro.kiro_errors import parse_upstream_error
 from kiro.payload_guards import check_payload_size, trim_payload_to_limit
 from kiro.streaming_core import FirstTokenTimeoutError, KiroEvent, UpstreamStreamError
@@ -486,8 +491,17 @@ def build_continuation_payload(
     previous_context = previous.get("userInputMessageContext") or {}
     tools = previous_context.get("tools") or []
 
-    history_user = {key: value for key, value in previous.items() if key != "userInputMessageContext"}
-    history_context = {key: value for key, value in previous_context.items() if key != "tools"}
+    cli_profile = client_profile.is_cli_profile()
+    # History user entries carry neither the tool list nor (cli profile, like
+    # kiro-cli) modelId and envState; those belong to the current message only.
+    history_user = {
+        key: value for key, value in previous.items()
+        if key != "userInputMessageContext" and not (cli_profile and key == "modelId")
+    }
+    history_context = {
+        key: value for key, value in previous_context.items()
+        if key != "tools" and not (cli_profile and key == "envState")
+    }
     if history_context:
         history_user["userInputMessageContext"] = history_context
 
@@ -511,18 +525,23 @@ def build_continuation_payload(
     state = new_payload["conversationState"]
     history = state.setdefault("history", [])
     history.append({"userInputMessage": history_user})
-    history.append({
-        "assistantResponseMessage": {
-            "content": assistant_text if assistant_text.strip() else EMPTY_PLACEHOLDER,
-            "toolUses": tool_uses,
-        }
-    })
+    assistant: Dict[str, Any] = {}
+    if cli_profile:
+        assistant["messageId"] = client_profile.new_message_id()
+    assistant["content"] = assistant_text if assistant_text.strip() else assistant_fallback_content(True)
+    assistant["toolUses"] = tool_uses
+    history.append({"assistantResponseMessage": assistant})
 
+    current_context: Dict[str, Any] = {}
+    if "envState" in previous_context:
+        current_context["envState"] = previous_context["envState"]
+    current_context["tools"] = tools
+    current_context["toolResults"] = tool_results
     current: Dict[str, Any] = {
-        "content": TOOL_RESULTS_ONLY_CONTENT,
+        "content": user_fallback_content(True),
         "modelId": previous.get("modelId"),
-        "origin": previous.get("origin", "AI_EDITOR"),
-        "userInputMessageContext": {"tools": tools, "toolResults": tool_results},
+        "origin": previous.get("origin", client_profile.origin()),
+        "userInputMessageContext": current_context,
     }
     state["currentMessage"] = {"userInputMessage": current}
 

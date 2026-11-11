@@ -182,6 +182,7 @@ def _call(tool_use_id: str = "tu-1", error_code: Optional[str] = None) -> ws.Web
 class TestBuildContinuationPayload:
     """Tests for the Kiro payload that continues after a search."""
 
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_moves_current_message_to_history_and_adds_tool_result(self):
         """What it does: builds history + tool result exactly as Kiro expects."""
         payload = _payload()
@@ -225,6 +226,7 @@ class TestBuildContinuationPayload:
         ws.build_continuation_payload(payload, "x", [_tool_call()], [_call()])
         assert payload == before
 
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_empty_assistant_text_uses_placeholder(self):
         """What it does: Kiro rejects empty content, so whitespace becomes the placeholder."""
         payload = _payload()
@@ -587,3 +589,27 @@ class TestSessionAndHelpers:
         assert offsets == [3, 9]
         assert groups == [[a, b], [c]]
         assert ws.group_web_searches([]) == ([], [])
+
+
+class TestBuildContinuationPayloadCliProfile:
+    """Continuation payloads follow the kiro-cli shape in the cli profile."""
+
+    def test_cli_shape(self, cli_client_profile):
+        """What it does: history entry drops modelId/envState; tool turns are empty; envState stays current."""
+        payload = _payload()
+        message = payload["conversationState"]["currentMessage"]["userInputMessage"]
+        message["origin"] = "KIRO_CLI"
+        message["userInputMessageContext"]["envState"] = {"operatingSystem": "linux"}
+        ws.inject_web_search_tool(payload)
+
+        result = ws.build_continuation_payload(payload, "", [_tool_call()], [_call()])
+
+        history = result["conversationState"]["history"]
+        moved = history[-2]["userInputMessage"]
+        assert "modelId" not in moved and "envState" not in moved["userInputMessageContext"]
+        assistant = history[-1]["assistantResponseMessage"]
+        assert assistant["content"] == "" and assistant["messageId"]
+        current = result["conversationState"]["currentMessage"]["userInputMessage"]
+        assert current["content"] == ""
+        assert current["origin"] == "KIRO_CLI" and current["modelId"] == "claude-opus-4.8"
+        assert current["userInputMessageContext"]["envState"] == {"operatingSystem": "linux"}

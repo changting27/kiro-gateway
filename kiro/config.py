@@ -692,6 +692,22 @@ KIRO_MAX_PAYLOAD_BYTES: int = int(os.getenv("KIRO_MAX_PAYLOAD_BYTES", "600000"))
 AUTO_TRIM_PAYLOAD: bool = os.getenv("AUTO_TRIM_PAYLOAD", "false").lower() in ("true", "1", "yes")
 
 # ==================================================================================================
+# Client Profile (generation request wire format)
+# ==================================================================================================
+
+# Which official Kiro client the gateway's generation requests look like:
+#   cli (default) - kiro-cli wire format (headers, origin, envState, effort field,
+#                   empty tool-turn content, system prompt as its own exchange)
+#   ide           - previous Kiro IDE shape (AI_EDITOR origin, placeholder text)
+# See kiro/client_profile.py. Unknown values fall back to "cli".
+KIRO_CLIENT_PROFILE: str = os.getenv("KIRO_CLIENT_PROFILE", "cli").strip().lower()
+if KIRO_CLIENT_PROFILE not in ("cli", "ide"):
+    KIRO_CLIENT_PROFILE = "cli"
+
+# kiro-cli version reported in the cli profile's user agent.
+KIRO_CLI_VERSION: str = os.getenv("KIRO_CLI_VERSION", "2.32.0").strip() or "2.32.0"
+
+# ==================================================================================================
 # WebSearch Settings (MCP Tool Emulation)
 # ==================================================================================================
 

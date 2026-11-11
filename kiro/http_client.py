@@ -52,7 +52,7 @@ from kiro.config import (
     STREAMING_READ_TIMEOUT,
 )
 from kiro.auth import KiroAuthManager
-from kiro.utils import get_kiro_headers
+from kiro.utils import get_kiro_generation_headers, get_kiro_headers
 from kiro.network_errors import classify_network_error, get_short_error_message, NetworkErrorInfo
 
 
@@ -287,11 +287,19 @@ class KiroHttpClient:
 
         client = await self._get_client(stream=stream)
         last_error_info: Optional[NetworkErrorInfo] = None
+        is_generation = isinstance(json_data, dict) and "conversationState" in json_data
 
         for attempt in range(max_attempts):
             try:
                 token = await self.auth_manager.get_access_token()
-                headers = get_kiro_headers(self.auth_manager, token)
+                if is_generation:
+                    # Generation requests follow the configured client profile
+                    # (kiro-cli headers by default); other calls keep IDE headers.
+                    headers = get_kiro_generation_headers(
+                        self.auth_manager, token, attempt + 1, max_attempts
+                    )
+                else:
+                    headers = get_kiro_headers(self.auth_manager, token)
 
                 request_kwargs = {"headers": headers}
                 if json_data is not None:

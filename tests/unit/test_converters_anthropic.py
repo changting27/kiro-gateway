@@ -1472,6 +1472,7 @@ class TestAnthropicToKiro:
         assert "userInputMessage" in result["conversationState"]["currentMessage"]
         assert result["profileArn"] == "arn:aws:test"
 
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_includes_system_prompt(self):
         """
         What it does: Verifies that system prompt is included.
@@ -1539,6 +1540,7 @@ class TestAnthropicToKiro:
         assert len(tools) == 1
         assert tools[0]["toolSpecification"]["name"] == "get_weather"
 
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_builds_history_for_multi_turn(self):
         """
         What it does: Verifies building of history for multi-turn conversation.
@@ -2005,6 +2007,7 @@ class TestExpandWebSearchHistory:
         assert [b.model_dump()["type"] for b in out[0].content] == ["tool_use"]
         assert "No results found." in out[1].content[0].content
 
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_kiro_payload_contains_tool_use_and_result(self, monkeypatch):
         """What it does: anthropic_to_kiro sends the search as toolUses + toolResults."""
         from kiro.converters_anthropic import anthropic_to_kiro

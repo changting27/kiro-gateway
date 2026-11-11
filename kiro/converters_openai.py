@@ -38,6 +38,7 @@ from kiro.model_resolver import get_model_id_for_kiro
 from kiro.models_openai import ChatMessage, ChatCompletionRequest, Tool
 
 # Import from core - reuse shared logic
+from kiro.client_profile import normalize_effort
 from kiro.converters_core import (
     extract_text_content,
     extract_images_from_content,
@@ -440,7 +441,8 @@ def build_kiro_payload(
         tools=unified_tools,
         conversation_id=conversation_id,
         profile_arn=profile_arn,
-        thinking_config=thinking_config
+        thinking_config=thinking_config,
+        effort=normalize_effort(request_data.reasoning_effort),
     )
     
     return result.payload

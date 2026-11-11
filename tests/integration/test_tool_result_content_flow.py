@@ -106,6 +106,7 @@ _IDS = ["chat-nonstreaming", "chat-streaming", "responses-nonstreaming", "respon
         "messages-nonstreaming", "messages-streaming"]
 
 
+@pytest.mark.usefixtures("ide_client_profile")
 @pytest.mark.parametrize(("endpoint", "stream"), _SURFACES, ids=_IDS)
 def test_tool_result_turns_are_labelled_on_every_surface(test_client, valid_proxy_api_key, endpoint, stream):
     """What it does: current and historical tool-result turns carry the label, not the placeholder.
@@ -137,8 +138,10 @@ def test_tool_result_turns_are_labelled_on_every_surface(test_client, valid_prox
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
-def test_plain_empty_user_turn_keeps_placeholder(test_client, valid_proxy_api_key, stream):
-    """What it does: an empty user turn without tool results still uses the placeholder."""
+@pytest.mark.parametrize("profile", ["ide", "cli"])
+def test_plain_empty_user_turn_keeps_placeholder(test_client, valid_proxy_api_key, stream, profile, monkeypatch):
+    """What it does: an empty user turn without tool results still uses the placeholder (both profiles)."""
+    monkeypatch.setattr("kiro.config.KIRO_CLIENT_PROFILE", profile)
     body = {"model": "claude-sonnet-4-5", "max_tokens": 64, "stream": stream,
             "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"},
                          {"role": "user", "content": [{"type": "text", "text": ""}]}]}

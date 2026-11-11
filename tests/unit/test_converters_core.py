@@ -3885,6 +3885,7 @@ class TestInjectThinkingTags:
 class TestBuildKiroHistory:
     """Tests for build_kiro_history function using UnifiedMessage."""
     
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_builds_user_message(self):
         """
         What it does: Verifies building of user message.
@@ -5817,6 +5818,7 @@ class TestBuildKiroPayloadImages:
         assert images[1]["format"] == "png"
         assert images[2]["format"] == "gif"
     
+    @pytest.mark.usefixtures("ide_client_profile")
     def test_includes_images_in_history(self):
         """
         What it does: Verifies that images are included in history messages.
@@ -6475,6 +6477,7 @@ class TestToolNameNormalizationForward:
 # Placeholder content for messages without text
 # ==================================================================================================
 
+@pytest.mark.usefixtures("ide_client_profile")
 class TestToolResultTurnContent:
     """Tool-result-only user turns get a neutral label, not the empty placeholder.
 

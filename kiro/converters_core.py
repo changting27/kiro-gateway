@@ -46,6 +46,7 @@ from kiro.config import (
 )
 from kiro.payload_guards import check_payload_size, trim_payload_to_limit
 from kiro.tool_names import normalize_tool_name
+from kiro import client_profile
 
 
 # ==================================================================================================
@@ -64,6 +65,10 @@ EMPTY_CONTENT_PLACEHOLDER: str = "(empty placeholder)"
 # stopped answering. Verified live across Kiro models (2026-11-10).
 TOOL_RESULTS_ONLY_CONTENT: str = "(tool results attached)"
 
+# kiro-cli request fields (cli profile).
+KIRO_ENV_OPERATING_SYSTEM: str = "linux"
+KIRO_AGENT_TASK_TYPE: str = "vibe"
+
 
 def user_fallback_content(has_tool_results: bool) -> str:
     """
@@ -73,10 +78,74 @@ def user_fallback_content(has_tool_results: bool) -> str:
         has_tool_results: Whether the message carries tool results.
 
     Returns:
-        ``TOOL_RESULTS_ONLY_CONTENT`` for tool-result turns, else
+        For tool-result turns: "" in the cli profile (what kiro-cli sends) or
+        ``TOOL_RESULTS_ONLY_CONTENT`` in the ide profile. Otherwise
+        ``EMPTY_CONTENT_PLACEHOLDER`` (Kiro rejects empty plain user content).
+    """
+    if not has_tool_results:
+        return EMPTY_CONTENT_PLACEHOLDER
+    return "" if client_profile.is_cli_profile() else TOOL_RESULTS_ONLY_CONTENT
+
+
+def assistant_fallback_content(has_tool_uses: bool) -> str:
+    """
+    Return the content for an assistant message that has no text.
+
+    Args:
+        has_tool_uses: Whether the message carries tool uses.
+
+    Returns:
+        "" for tool-use turns in the cli profile (what kiro-cli sends), else
         ``EMPTY_CONTENT_PLACEHOLDER``.
     """
-    return TOOL_RESULTS_ONLY_CONTENT if has_tool_results else EMPTY_CONTENT_PLACEHOLDER
+    if has_tool_uses and client_profile.is_cli_profile():
+        return ""
+    return EMPTY_CONTENT_PLACEHOLDER
+
+
+def _history_user_message(content: str, model_id: str) -> Dict[str, Any]:
+    """
+    Build the common fields of a history ``userInputMessage``.
+
+    The cli profile omits ``modelId`` on history entries, like kiro-cli.
+
+    Args:
+        content: Message text.
+        model_id: Kiro model id.
+
+    Returns:
+        userInputMessage dict without context.
+    """
+    message: Dict[str, Any] = {"content": content}
+    if not client_profile.is_cli_profile():
+        message["modelId"] = model_id
+    message["origin"] = client_profile.origin()
+    return message
+
+
+def _history_assistant_message(
+    content: str, tool_uses: List[Dict[str, Any]], model_response: bool = True
+) -> Dict[str, Any]:
+    """
+    Build an ``assistantResponseMessage`` history entry.
+
+    Args:
+        content: Assistant text (may be empty).
+        tool_uses: Tool uses in Kiro format.
+        model_response: False for the synthetic system-prompt acknowledgement,
+            which kiro-cli sends without a ``messageId``.
+
+    Returns:
+        assistantResponseMessage dict (with ``messageId`` for model responses in
+        the cli profile).
+    """
+    message: Dict[str, Any] = {}
+    if client_profile.is_cli_profile() and model_response:
+        message["messageId"] = client_profile.new_message_id()
+    message["content"] = content if content else assistant_fallback_content(bool(tool_uses))
+    if tool_uses:
+        message["toolUses"] = tool_uses
+    return message
 
 
 # ==================================================================================================
@@ -401,6 +470,9 @@ def inject_thinking_tags(content: str, thinking_config: ThinkingConfig) -> str:
     Args:
         content: Original content string
         thinking_config: Thinking configuration from API adapter
+        effort: Normalized reasoning effort (``client_profile.normalize_effort``);
+            sent as ``additionalModelRequestFields`` in the cli profile for models
+            that accept it
     
     Returns:
         Content with thinking tags prepended (if enabled) or original content
@@ -1427,11 +1499,7 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
         if msg.role == "user":
             content = extract_text_content(msg.content)
             
-            user_input = {
-                "content": content,
-                "modelId": model_id,
-                "origin": "AI_EDITOR",
-            }
+            user_input = _history_user_message(content, model_id)
             
             # Process images - extract from message or content
             # IMPORTANT: images go directly into userInputMessage, NOT into userInputMessageContext
@@ -1468,19 +1536,8 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
             
         elif msg.role == "assistant":
             content = extract_text_content(msg.content)
-            
-            # Fallback for empty content - Kiro API requires non-empty content
-            if not content:
-                content = EMPTY_CONTENT_PLACEHOLDER
-            
-            assistant_response = {"content": content}
-            
-            # Process tool_calls
             tool_uses = extract_tool_uses_from_message(msg.content, msg.tool_calls)
-            if tool_uses:
-                assistant_response["toolUses"] = tool_uses
-            
-            history.append({"assistantResponseMessage": assistant_response})
+            history.append({"assistantResponseMessage": _history_assistant_message(content, tool_uses)})
     
     return history
 
@@ -1496,7 +1553,8 @@ def build_kiro_payload(
     tools: Optional[List[UnifiedTool]],
     conversation_id: str,
     profile_arn: str,
-    thinking_config: ThinkingConfig
+    thinking_config: ThinkingConfig,
+    effort: Optional[str] = None,
 ) -> KiroPayloadResult:
     """
     Builds complete payload for Kiro API from unified data.
@@ -1574,8 +1632,10 @@ def build_kiro_payload(
     # Build history (all messages except the last one)
     history_messages = merged_messages[:-1] if len(merged_messages) > 1 else []
     
-    # If there's a system prompt, add it to the first user message in history
-    if full_system_prompt and history_messages:
+    cli_profile = client_profile.is_cli_profile()
+
+    # ide profile: merge the system prompt into the first user message in history
+    if full_system_prompt and history_messages and not cli_profile:
         first_msg = history_messages[0]
         if first_msg.role == "user":
             original_content = extract_text_content(first_msg.content)
@@ -1583,22 +1643,28 @@ def build_kiro_payload(
     
     history = build_kiro_history(history_messages, model_id)
     
+    # cli profile: send the system prompt as its own exchange at the start of the
+    # history, the way kiro-cli sends its context, so user text stays unmodified.
+    if full_system_prompt and cli_profile:
+        history[:0] = [
+            {"userInputMessage": _history_user_message(full_system_prompt, model_id)},
+            {"assistantResponseMessage": _history_assistant_message(
+                client_profile.SYSTEM_PROMPT_ACK, [], model_response=False
+            )},
+        ]
+
     # Current message (the last one)
     current_message = merged_messages[-1]
     current_content = extract_text_content(current_message.content)
     
-    # If system prompt exists but history is empty - add to current message
+    # ide profile: if system prompt exists but history is empty - add to current message
     if full_system_prompt and not history:
         current_content = f"{full_system_prompt}\n\n{current_content}"
     
     # If current message is assistant, need to add it to history
     # and create user message placeholder
     if current_message.role == "assistant":
-        history.append({
-            "assistantResponseMessage": {
-                "content": current_content
-            }
-        })
+        history.append({"assistantResponseMessage": _history_assistant_message(current_content, [])})
         current_content = EMPTY_CONTENT_PLACEHOLDER
     
     # Process images in current message - extract from message or content
@@ -1614,6 +1680,10 @@ def build_kiro_payload(
     # Build user_input_context for tools and toolResults only (NOT images)
     user_input_context: Dict[str, Any] = {}
     
+    # kiro-cli reports the client environment on the current message
+    if cli_profile:
+        user_input_context["envState"] = {"operatingSystem": KIRO_ENV_OPERATING_SYSTEM}
+
     # Add tools if present
     kiro_tools = convert_tools_to_kiro_format(processed_tools)
     if kiro_tools:
@@ -1643,7 +1713,7 @@ def build_kiro_payload(
     user_input_message = {
         "content": current_content,
         "modelId": model_id,
-        "origin": "AI_EDITOR",
+        "origin": client_profile.origin(),
     }
     
     # Add images directly to userInputMessage (NOT to userInputMessageContext)
@@ -1665,6 +1735,13 @@ def build_kiro_payload(
         }
     }
     
+    if cli_profile:
+        payload["conversationState"]["agentTaskType"] = KIRO_AGENT_TASK_TYPE
+
+    extra_fields = client_profile.effort_request_fields(model_id, effort)
+    if extra_fields:
+        payload["additionalModelRequestFields"] = extra_fields
+
     # Add history only if not empty
     if history:
         payload["conversationState"]["history"] = history
