@@ -335,14 +335,46 @@ The gateway will scan all files in the folder and add them as separate accounts.
 
 ### Spreading Traffic Across Accounts
 
-By default all requests use one account until it fails (`ACCOUNT_SCHEDULING=sticky`).
-With `ACCOUNT_SCHEDULING=balanced`, each new conversation is assigned to the account
-with the lowest credit utilization, and later requests of that conversation stay on
-it (switching accounts mid-conversation would lose the upstream prompt cache).
-Utilization is the last polled usage plus the credits Kiro reported for responses
-since then, divided by the account's cap (including overage when enabled).
-Conversations are identified by Claude Code's session id, or by a hash of the system
-prompt and first user message. Failover works the same in both modes.
+`ACCOUNT_SCHEDULING` decides which account is tried first for each request. Failover,
+the circuit breaker and quota parking work the same in both modes.
+
+```env
+ACCOUNT_SCHEDULING=balanced   # default: sticky
+ACCOUNT_SESSION_TTL=21600     # balanced only: seconds a conversation stays bound after its last request
+```
+
+| | `sticky` (default) | `balanced` |
+|---|---|---|
+| New conversation | Current account (the one that last succeeded, shared by all models) | Account with the lowest credit utilization |
+| Later requests of a conversation | Follow the current account | Stay on the account that first served the conversation |
+| Account changes when | The current account fails (429, quota, restriction, network) | A new conversation starts, or the conversation's account fails |
+| Traffic distribution | Almost everything on one account | Spread by utilization |
+| Prompt cache | Kept until a switch, then lost for every conversation | Kept per conversation; a failing account only affects its own conversations |
+| State used | None | Per-response credits from Kiro, usage polls, and conversation bindings in `state.json` |
+
+How `balanced` works:
+
+- **Conversation key**: Claude Code's `session_id` from `metadata.user_id`; otherwise a
+  hash of the system prompt and the first user message. Works on all API surfaces.
+- **Utilization**: (last polled usage + credits Kiro reported in `meteringEvent` since
+  that poll) / the account's cap, including the overage cap when overage is enabled.
+  Accounts without usage data rank at the median of the others; ties go to the account
+  with fewer bound conversations.
+- **Binding**: set on the first successful response, moved to the new account after a
+  failover, expired after `ACCOUNT_SESSION_TTL`, and persisted across restarts.
+
+When to choose which:
+
+- `sticky` keeps all usage, rate limits and content refusals on one account at a time.
+  Predictable, but one account can get restricted while others sit idle.
+- `balanced` spreads that load. All accounts fill up at roughly the same rate, so an
+  account already in overage keeps being used (and billed) instead of waiting for others.
+  Different conversations may land on different accounts, which matters if the
+  accounts' model lists differ.
+- With a single account, or without `ACCOUNT_SYSTEM`, both modes behave the same.
+
+Switching back to `sticky` takes effect for new requests after a restart; existing
+bindings are ignored and expire on their own.
 
 ### How Failover Works
 
