@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import httpx
+
 from loguru import logger
 
 import kiro.account_manager as account_manager_module
@@ -3699,3 +3701,105 @@ class TestCreditMeteringState:
         assert restored._accounts["acc0"].metered_credits == 3.5
         assert restored._accounts["acc1"].metered_credits == 0.0
         assert set(restored._session_accounts) == {"s:live"}
+
+
+class TestInitializeAccountTokenRefreshNetwork:
+    """
+    Account initialization when the token refresh hits a flaky network.
+
+    Regression context: an expired account failed startup init when one TLS
+    handshake to the OIDC endpoint was dropped, and the log line ended in a
+    bare colon because httpx's ConnectError has an empty message.
+    """
+
+    @staticmethod
+    async def _manager_with_expired_account(tmp_path):
+        """Build an AccountManager with one JSON account whose access token expired."""
+        test_json = tmp_path / "expired.json"
+        test_json.write_text(json.dumps({
+            "refreshToken": "test_token",
+            "accessToken": "old_access",
+            "expiresAt": "2000-01-01T00:00:00.000Z",
+            "region": "us-east-1",
+        }))
+        creds_file = tmp_path / "credentials.json"
+        creds_file.write_text(json.dumps([{"type": "json", "path": str(test_json), "enabled": True}]))
+        manager = AccountManager(credentials_file=str(creds_file), state_file=str(tmp_path / "state.json"))
+        await manager.load_credentials()
+        return manager, str(test_json.resolve())
+
+    @staticmethod
+    def _refresh_clients(outcomes):
+        """Patch target for kiro.auth.httpx.AsyncClient playing outcomes in order."""
+        queue = list(outcomes)
+
+        def build(*args, **kwargs):
+            outcome = queue.pop(0)
+            client = AsyncMock()
+            client.__aenter__ = AsyncMock(return_value=client)
+            client.__aexit__ = AsyncMock(return_value=None)
+            if isinstance(outcome, BaseException):
+                client.post = AsyncMock(side_effect=outcome)
+            else:
+                client.post = AsyncMock(return_value=outcome)
+            return client
+
+        return Mock(side_effect=build)
+
+    @staticmethod
+    def _models_client(mock_list_models_response):
+        mock_client = AsyncMock()
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = mock_list_models_response
+        mock_client.request_with_retry = AsyncMock(return_value=response)
+        mock_client.close = AsyncMock()
+        return mock_client
+
+    @pytest.mark.asyncio
+    async def test_init_succeeds_through_one_dropped_handshake(self, tmp_path, mock_list_models_response):
+        """
+        What it does: The first refresh POST raises ConnectError, the second returns a token.
+        Purpose: The account joins the pool at startup instead of waiting for lazy init.
+        """
+        manager, account_id = await self._manager_with_expired_account(tmp_path)
+        token = Mock(status_code=200)
+        token.json = Mock(return_value={"accessToken": "fresh_access", "refreshToken": "test_token", "expiresIn": 3600})
+        token.raise_for_status = Mock()
+        clients = self._refresh_clients([httpx.ConnectError(""), token])
+
+        with patch("kiro.auth.httpx.AsyncClient", clients), \
+                patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock), \
+                patch("kiro.account_manager.KiroHttpClient", return_value=self._models_client(mock_list_models_response)):
+            success = await manager._initialize_account(account_id)
+
+        assert success is True
+        assert clients.call_count == 2
+        assert manager._accounts[account_id].auth_manager is not None
+
+    @pytest.mark.asyncio
+    async def test_failed_init_log_names_the_error(self, tmp_path, mock_list_models_response):
+        """
+        What it does: Every refresh attempt fails; init returns False.
+        Purpose: The ERROR line names the exception chain instead of ending with ': '.
+        """
+        manager, account_id = await self._manager_with_expired_account(tmp_path)
+        import ssl
+
+        def eof():
+            error = httpx.ConnectError("")
+            error.__cause__ = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+            return error
+
+        clients = self._refresh_clients([eof() for _ in range(4)])
+        with _capture_logs() as records:
+            with patch("kiro.auth.httpx.AsyncClient", clients), \
+                    patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock), \
+                    patch("kiro.account_manager.KiroHttpClient", return_value=self._models_client(mock_list_models_response)):
+                success = await manager._initialize_account(account_id)
+
+        assert success is False
+        failures = [m for level, m in records if level == "ERROR" and m.startswith("Failed to initialize account")]
+        assert len(failures) == 1
+        assert failures[0].endswith("ConnectError <- SSLEOFError: EOF occurred in violation of protocol")
+        assert "test_token" not in "\n".join(m for _, m in records)

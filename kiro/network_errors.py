@@ -442,6 +442,38 @@ def format_error_for_user(
         }
 
 
+def describe_exception(error: BaseException, max_depth: int = 4, max_message: int = 160) -> str:
+    """
+    Describe an exception and its causes for a log line.
+
+    Transport errors from httpx often have an empty ``str()`` (an SSL EOF during
+    the handshake surfaces as ``ConnectError('')``), which used to produce log
+    lines ending in a bare colon. This walks ``__cause__`` / ``__context__`` and
+    names every exception type, with its message when there is one.
+
+    Only exception classes and messages are included; callers must not pass
+    exceptions whose message embeds secrets.
+
+    Args:
+        error: The exception to describe.
+        max_depth: Maximum number of chained exceptions to include.
+        max_message: Maximum characters kept from each message.
+
+    Returns:
+        Text such as ``ConnectError <- SSLEOFError: [SSL: UNEXPECTED_EOF...]``.
+    """
+    parts: List[str] = []
+    seen = set()
+    current: Optional[BaseException] = error
+    while current is not None and id(current) not in seen and len(parts) < max_depth:
+        seen.add(id(current))
+        message = str(current).strip()
+        name = type(current).__name__
+        parts.append(f"{name}: {message[:max_message]}" if message else name)
+        current = current.__cause__ or current.__context__
+    return " <- ".join(parts)
+
+
 def get_short_error_message(error_info: NetworkErrorInfo) -> str:
     """
     Returns a short, single-line error message for logging.

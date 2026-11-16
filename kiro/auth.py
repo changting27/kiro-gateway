@@ -40,6 +40,7 @@ from typing import Optional
 import httpx
 from loguru import logger
 
+from kiro import config as kiro_config
 from kiro.config import (
     TOKEN_REFRESH_THRESHOLD,
     SQLITE_READONLY,
@@ -50,7 +51,14 @@ from kiro.config import (
     get_kiro_models_host,
     get_aws_sso_oidc_url,
 )
+from kiro.network_errors import describe_exception
 from kiro.utils import get_machine_fingerprint
+
+
+# Token refresh failures that happen before the request reaches the server
+# (DNS/TCP/TLS handshake, no free connection). Retrying them cannot replay a
+# refresh token the server already processed.
+REFRESH_RETRYABLE_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 
 # Supported SQLite token keys (searched in priority order)
@@ -687,6 +695,69 @@ class KiroAuthManager:
         else:
             await self._refresh_token_kiro_desktop()
     
+    async def _post_refresh_request(
+        self,
+        url: str,
+        payload: dict,
+        headers: dict,
+        endpoint_label: str,
+    ) -> httpx.Response:
+        """
+        POST a token refresh request, retrying connection-level failures.
+
+        Some networks drop a share of new TLS handshakes to the auth endpoint
+        (``SSLEOFError``, surfaced by httpx as a ``ConnectError`` with an empty
+        message). Only failures that happen before the request is sent are
+        retried (:data:`REFRESH_RETRYABLE_ERRORS`): the server never saw the
+        refresh token, so repeating the request is safe. Read/write errors and
+        read timeouts are not retried, because the server may already have
+        processed (and rotated) the refresh token. Each attempt opens a new
+        client, so a retry uses a new connection.
+
+        Any HTTP response, including 4xx/5xx, is returned to the caller
+        unchanged so the existing error handling applies.
+
+        Args:
+            url: Refresh endpoint URL.
+            payload: JSON body (contains secrets; never logged).
+            headers: Request headers.
+            endpoint_label: Name used in log lines (e.g. ``"AWS SSO OIDC"``).
+
+        Returns:
+            The HTTP response of the first attempt that got one.
+
+        Raises:
+            httpx.TransportError: When every attempt failed before the request
+                was sent, or on the first error that is not safe to retry.
+        """
+        attempts = max(1, kiro_config.TOKEN_REFRESH_MAX_ATTEMPTS)
+        for attempt in range(1, attempts + 1):
+            try:
+                async with httpx.AsyncClient(
+                    timeout=30,
+                    verify=SSL_VERIFY,  # process-scoped extra CA trust (see config.get_ssl_verify)
+                ) as client:
+                    return await client.post(url, json=payload, headers=headers)
+            except REFRESH_RETRYABLE_ERRORS as error:
+                reason = describe_exception(error)
+                if attempt >= attempts:
+                    logger.error(
+                        f"{endpoint_label} token refresh failed before a response "
+                        f"(attempt {attempt}/{attempts}): {reason}"
+                    )
+                    raise
+                delay = min(
+                    kiro_config.TOKEN_REFRESH_RETRY_MAX_DELAY,
+                    kiro_config.TOKEN_REFRESH_RETRY_BASE_DELAY * (2 ** (attempt - 1)),
+                )
+                logger.warning(
+                    f"{endpoint_label} token refresh connection failed "
+                    f"(attempt {attempt}/{attempts}): {reason}; retrying in {delay:.1f}s"
+                )
+                await asyncio.sleep(delay)
+        # Unreachable: the loop returns a response or raises on its last attempt.
+        raise RuntimeError("token refresh retry loop ended without a result")
+
     async def _refresh_token_kiro_desktop(self) -> None:
         """
         Refreshes token using Kiro Desktop Auth endpoint.
@@ -711,13 +782,11 @@ class KiroAuthManager:
             "User-Agent": f"KiroIDE-0.7.45-{self._fingerprint}",
         }
         
-        async with httpx.AsyncClient(
-            timeout=30,
-            verify=SSL_VERIFY,  # process-scoped extra CA trust (see config.get_ssl_verify)
-        ) as client:
-            response = await client.post(self._refresh_url, json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
+        response = await self._post_refresh_request(
+            self._refresh_url, payload, headers, "Kiro Desktop Auth"
+        )
+        response.raise_for_status()
+        data = response.json()
         
         new_access_token = data.get("accessToken")
         new_refresh_token = data.get("refreshToken")
@@ -831,29 +900,25 @@ class KiroAuthManager:
         logger.debug(f"AWS SSO OIDC refresh request: url={url}, sso_region={sso_region}, "
                      f"api_region={self._region}, client_id={self._client_id[:8]}...")
         
-        async with httpx.AsyncClient(
-            timeout=30,
-            verify=SSL_VERIFY,  # process-scoped extra CA trust (see config.get_ssl_verify)
-        ) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            
-            # Log response details for debugging (especially on errors)
-            if response.status_code != 200:
-                error_body = response.text
-                logger.error(f"AWS SSO OIDC refresh failed: status={response.status_code}, "
-                             f"body={error_body}")
-                # Try to parse AWS error for more details
-                try:
-                    error_json = response.json()
-                    error_code = error_json.get("error", "unknown")
-                    error_desc = error_json.get("error_description", "no description")
-                    logger.error(f"AWS SSO OIDC error details: error={error_code}, "
-                                 f"description={error_desc}")
-                except Exception:
-                    pass  # Body wasn't JSON, already logged as text
-                response.raise_for_status()
-            
-            result = response.json()
+        response = await self._post_refresh_request(url, payload, headers, "AWS SSO OIDC")
+
+        # Log response details for debugging (especially on errors)
+        if response.status_code != 200:
+            error_body = response.text
+            logger.error(f"AWS SSO OIDC refresh failed: status={response.status_code}, "
+                         f"body={error_body}")
+            # Try to parse AWS error for more details
+            try:
+                error_json = response.json()
+                error_code = error_json.get("error", "unknown")
+                error_desc = error_json.get("error_description", "no description")
+                logger.error(f"AWS SSO OIDC error details: error={error_code}, "
+                             f"description={error_desc}")
+            except Exception:
+                pass  # Body wasn't JSON, already logged as text
+            response.raise_for_status()
+
+        result = response.json()
         
         # AWS SSO OIDC CreateToken API returns camelCase fields
         new_access_token = result.get("accessToken")

@@ -4349,3 +4349,281 @@ class TestKiroAuthManagerModelsHost:
         assert manager.models_host == "https://q.us-east-1.amazonaws.com"
         assert manager.models_host != manager.api_host
         assert manager.models_host != manager.q_host
+
+
+def _ssl_eof_connect_error() -> httpx.ConnectError:
+    """
+    Build the error httpx raises when the TLS handshake is cut off.
+
+    httpx wraps ``ssl.SSLEOFError`` in a ``ConnectError`` whose message is empty;
+    this is what a network that drops TLS handshakes produces.
+    """
+    import ssl
+
+    cause = ssl.SSLEOFError(8, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol")
+    error = httpx.ConnectError("")
+    error.__cause__ = cause
+    return error
+
+
+def _refresh_client_factory(outcomes):
+    """
+    Patch target for ``kiro.auth.httpx.AsyncClient`` that plays ``outcomes`` in order.
+
+    Each element is either an exception (raised by ``post``) or a response mock.
+    Every attempt gets a new client, like the real code.
+
+    Returns:
+        (factory mock, list of post mocks in creation order)
+    """
+    posts = []
+    queue = list(outcomes)
+
+    def build(*args, **kwargs):
+        outcome = queue.pop(0)
+        client = AsyncMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        if isinstance(outcome, BaseException):
+            client.post = AsyncMock(side_effect=outcome)
+        else:
+            client.post = AsyncMock(return_value=outcome)
+        posts.append(client.post)
+        return client
+
+    return Mock(side_effect=build), posts
+
+
+def _oidc_manager() -> KiroAuthManager:
+    return KiroAuthManager(
+        refresh_token="test_refresh",
+        client_id="test_client_id",
+        client_secret="test_client_secret",
+        region="us-east-1",
+    )
+
+
+def _ok_response(body: dict) -> AsyncMock:
+    response = AsyncMock()
+    response.status_code = 200
+    response.json = Mock(return_value=body)
+    response.raise_for_status = Mock()
+    return response
+
+
+def _error_response(status: int) -> AsyncMock:
+    response = AsyncMock()
+    response.status_code = status
+    response.text = '{"error":"invalid_grant","error_description":"x"}'
+    response.json = Mock(return_value={"error": "invalid_grant", "error_description": "x"})
+    request = httpx.Request("POST", "https://oidc.us-east-1.amazonaws.com/token")
+    response.raise_for_status = Mock(
+        side_effect=httpx.HTTPStatusError("err", request=request, response=httpx.Response(status, request=request))
+    )
+    return response
+
+
+class TestTokenRefreshConnectionRetrySuccess:
+    """Token refresh retries connection-level failures (TLS handshake dropped, etc.)."""
+
+    @pytest.mark.asyncio
+    async def test_oidc_refresh_recovers_after_tls_eof(self, mock_aws_sso_oidc_token_response):
+        """
+        What it does: First POST fails with the empty-message ConnectError, second succeeds.
+        Purpose: One dropped handshake must not fail the refresh (and the account init).
+        """
+        manager = _oidc_manager()
+        factory, posts = _refresh_client_factory(
+            [_ssl_eof_connect_error(), _ok_response(mock_aws_sso_oidc_token_response())]
+        )
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await manager._refresh_token_aws_sso_oidc()
+
+        assert manager._access_token == "new_aws_sso_access_token"
+        assert len(posts) == 2
+        sleep.assert_awaited_once_with(0.5)
+
+    @pytest.mark.asyncio
+    async def test_each_attempt_uses_a_new_client_with_ssl_verify(self, mock_aws_sso_oidc_token_response):
+        """
+        What it does: Checks every retry builds its own client with the extra-CA trust.
+        Purpose: A retry must open a new TLS connection and keep the TLS settings.
+        """
+        import kiro.auth as auth
+
+        manager = _oidc_manager()
+        factory, posts = _refresh_client_factory(
+            [httpx.ConnectTimeout("t"), httpx.PoolTimeout("p"), _ok_response(mock_aws_sso_oidc_token_response())]
+        )
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await manager._refresh_token_aws_sso_oidc()
+
+        assert factory.call_count == 3
+        assert all(call.kwargs.get("verify") is auth.SSL_VERIFY for call in factory.call_args_list)
+        assert [c.args[0] for c in sleep.await_args_list] == [0.5, 1.0]
+        # The same payload (same refresh token) is sent each time.
+        assert len({p.call_args.kwargs["json"]["refreshToken"] for p in posts}) == 1
+
+    @pytest.mark.asyncio
+    async def test_desktop_refresh_also_retries(self, mock_kiro_token_response):
+        """
+        What it does: Kiro Desktop Auth refresh survives one dropped connection.
+        Purpose: Both auth types share the retry behaviour.
+        """
+        manager = KiroAuthManager(refresh_token="test_refresh", region="us-east-1")
+        factory, posts = _refresh_client_factory(
+            [_ssl_eof_connect_error(), _ok_response(mock_kiro_token_response())]
+        )
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock):
+            await manager._refresh_token_request()
+
+        assert manager._access_token is not None
+        assert len(posts) == 2
+
+
+class TestTokenRefreshConnectionRetryErrors:
+    """What the refresh retry must not do."""
+
+    @pytest.mark.asyncio
+    async def test_gives_up_after_max_attempts(self, monkeypatch):
+        """
+        What it does: Every attempt fails; the last ConnectError is raised.
+        Purpose: The retry is bounded and the caller still sees the transport error.
+        """
+        monkeypatch.setattr("kiro.config.TOKEN_REFRESH_MAX_ATTEMPTS", 3)
+        manager = _oidc_manager()
+        errors = [_ssl_eof_connect_error() for _ in range(3)]
+        factory, posts = _refresh_client_factory(errors)
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock):
+            with pytest.raises(httpx.ConnectError) as exc_info:
+                await manager._refresh_token_aws_sso_oidc()
+
+        assert exc_info.value is errors[-1]
+        assert len(posts) == 3
+        assert manager._access_token is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [400, 401, 500])
+    async def test_http_errors_are_not_retried_by_the_connection_retry(self, status):
+        """
+        What it does: An HTTP error response is returned on the first attempt.
+        Purpose: A rejected refresh token is not re-sent blindly; the existing
+                 400 reload-and-retry-once path stays the only HTTP-level retry.
+        """
+        manager = _oidc_manager()
+        outcomes = [_error_response(status)] * (2 if status == 400 else 1)
+        factory, posts = _refresh_client_factory(outcomes)
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            with pytest.raises(httpx.HTTPStatusError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        sleep.assert_not_awaited()
+        # 400 without SQLite: no reload path, one POST. Others: one POST.
+        assert len(posts) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [httpx.ReadError("r"), httpx.ReadTimeout("t"), httpx.WriteError("w"), httpx.RemoteProtocolError("p")],
+        ids=["read-error", "read-timeout", "write-error", "protocol-error"],
+    )
+    async def test_errors_after_sending_are_not_retried(self, error):
+        """
+        What it does: Failures that can happen after the server got the request raise at once.
+        Purpose: Never replay a refresh token the server may already have processed (rotated).
+        """
+        manager = _oidc_manager()
+        factory, posts = _refresh_client_factory([error])
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            with pytest.raises(type(error)):
+                await manager._refresh_token_aws_sso_oidc()
+
+        assert len(posts) == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_transport_errors_are_not_retried(self):
+        """
+        What it does: A programming error inside the request is not swallowed or retried.
+        Purpose: Only connection-level failures are considered transient.
+        """
+        manager = _oidc_manager()
+        factory, posts = _refresh_client_factory([RuntimeError("bug")])
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            with pytest.raises(RuntimeError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        assert len(posts) == 1
+        sleep.assert_not_awaited()
+
+
+class TestTokenRefreshConnectionRetryEdgeCases:
+    """Boundary settings and logging of the refresh retry."""
+
+    @pytest.mark.asyncio
+    async def test_single_attempt_setting_disables_retry(self, monkeypatch):
+        """
+        What it does: TOKEN_REFRESH_MAX_ATTEMPTS=1 restores the old single attempt.
+        Purpose: Operators can opt out.
+        """
+        monkeypatch.setattr("kiro.config.TOKEN_REFRESH_MAX_ATTEMPTS", 1)
+        manager = _oidc_manager()
+        factory, posts = _refresh_client_factory([_ssl_eof_connect_error()])
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            with pytest.raises(httpx.ConnectError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        assert len(posts) == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_backoff_is_capped(self, monkeypatch):
+        """
+        What it does: Many attempts never wait longer than the configured cap.
+        Purpose: A long retry budget cannot stall startup for minutes.
+        """
+        monkeypatch.setattr("kiro.config.TOKEN_REFRESH_MAX_ATTEMPTS", 6)
+        manager = _oidc_manager()
+        factory, _ = _refresh_client_factory([_ssl_eof_connect_error() for _ in range(6)])
+
+        with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            with pytest.raises(httpx.ConnectError):
+                await manager._refresh_token_aws_sso_oidc()
+
+        assert [c.args[0] for c in sleep.await_args_list] == [0.5, 1.0, 2.0, 4.0, 4.0]
+
+    @pytest.mark.asyncio
+    async def test_logs_name_the_error_and_never_the_secrets(self, mock_aws_sso_oidc_token_response):
+        """
+        What it does: Captures the retry log line.
+        Purpose: The log names SSLEOFError (not a bare colon) and contains no token or secret.
+        """
+        from loguru import logger
+
+        manager = _oidc_manager()
+        factory, _ = _refresh_client_factory(
+            [_ssl_eof_connect_error(), _ok_response(mock_aws_sso_oidc_token_response())]
+        )
+        lines = []
+        sink = logger.add(lambda m: lines.append(m.record["message"]), level="DEBUG")
+        try:
+            with patch("kiro.auth.httpx.AsyncClient", factory), patch("kiro.auth.asyncio.sleep", new_callable=AsyncMock):
+                await manager._refresh_token_aws_sso_oidc()
+        finally:
+            logger.remove(sink)
+
+        retry_lines = [line for line in lines if "connection failed" in line]
+        assert len(retry_lines) == 1
+        assert "ConnectError <- SSLEOFError" in retry_lines[0]
+        assert "attempt 1/4" in retry_lines[0]
+        joined = "\n".join(lines)
+        for secret in ("test_refresh", "test_client_secret", "new_aws_sso_access_token"):
+            assert secret not in joined

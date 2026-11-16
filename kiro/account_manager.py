@@ -74,6 +74,7 @@ from kiro.account_errors import ErrorType
 from kiro.http_client import KiroHttpClient
 from kiro.usage_limits import UsageLimitsError, UsageSnapshot, fetch_usage_limits
 from kiro.kiro_errors import format_duration as _format_duration
+from kiro.network_errors import describe_exception
 from kiro import config as kiro_config
 from kiro.account_scheduling import utilization as _utilization
 
@@ -1072,7 +1073,7 @@ class AccountManager:
             return True
         
         except Exception as e:
-            logger.error(f"Failed to initialize account {account_id}: {e}")
+            logger.error(f"Failed to initialize account {account_id}: {describe_exception(e)}")
             return False
     
     async def _refresh_account_models(self, account_id: str) -> None:

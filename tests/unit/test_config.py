@@ -1603,3 +1603,41 @@ class TestRefusalFallbackConfig:
             ]
 
         importlib.reload(config_module)
+
+
+class TestTokenRefreshRetryConfig:
+    """Tests for TOKEN_REFRESH_MAX_ATTEMPTS."""
+
+    def test_default_is_four_attempts(self) -> None:
+        """
+        What it does: Reloads config without the variable.
+        Purpose: Refresh retries connection failures by default (4 attempts, 0.5s base, 4s cap).
+        """
+        import importlib
+        import kiro.config as config_module
+
+        with patch.dict(os.environ, {}, clear=False), patch("dotenv.load_dotenv"):
+            os.environ.pop("TOKEN_REFRESH_MAX_ATTEMPTS", None)
+            importlib.reload(config_module)
+
+            assert config_module.TOKEN_REFRESH_MAX_ATTEMPTS == 4
+            assert config_module.TOKEN_REFRESH_RETRY_BASE_DELAY == 0.5
+            assert config_module.TOKEN_REFRESH_RETRY_MAX_DELAY == 4.0
+
+        importlib.reload(config_module)
+
+    @pytest.mark.parametrize(("raw", "expected"), [("1", 1), ("5", 5), ("0", 1), ("-3", 1)])
+    def test_custom_and_clamped_values(self, raw: str, expected: int) -> None:
+        """
+        What it does: Sets custom values, including ones below the minimum.
+        Purpose: At least one attempt is always made.
+        """
+        import importlib
+        import kiro.config as config_module
+
+        with patch.dict(os.environ, {"TOKEN_REFRESH_MAX_ATTEMPTS": raw}), patch("dotenv.load_dotenv"):
+            importlib.reload(config_module)
+
+            assert config_module.TOKEN_REFRESH_MAX_ATTEMPTS == expected
+
+        importlib.reload(config_module)

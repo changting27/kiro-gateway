@@ -333,6 +333,17 @@ def describe_generate_assistant_response_path_override(
 # Default 10 minutes - refresh token in advance to avoid errors
 TOKEN_REFRESH_THRESHOLD: int = 600
 
+# Total attempts for one token refresh when the connection to the auth endpoint
+# fails before the request is sent (DNS, TCP or TLS handshake errors, connect
+# timeouts). Read errors and read timeouts are not retried: the server may have
+# processed the refresh already.
+# Some networks drop a share of new TLS handshakes to the OIDC endpoint; a single
+# attempt then leaves the account uninitialized at startup. HTTP error responses
+# (400, 401, 5xx) are never retried here. Backoff: 0.5s, 1s, 2s ... (capped at 4s).
+TOKEN_REFRESH_MAX_ATTEMPTS: int = max(1, int(os.getenv("TOKEN_REFRESH_MAX_ATTEMPTS", "4")))
+TOKEN_REFRESH_RETRY_BASE_DELAY: float = 0.5
+TOKEN_REFRESH_RETRY_MAX_DELAY: float = 4.0
+
 # ==================================================================================================
 # Retry Configuration
 # ==================================================================================================

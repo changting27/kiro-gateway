@@ -855,6 +855,19 @@ A genuinely unavailable model still returns the original Kiro 400 after the
 bounded retry budget is exhausted, preserving existing error handling and
 multi-account failover.
 
+### Account fails to initialize with an empty error
+
+If the log shows `Failed to initialize account ...` for an account whose
+credentials work in `kiro-cli`, the token refresh probably failed before any
+HTTP response, for example because a TLS handshake to
+`oidc.{region}.amazonaws.com` was dropped. The gateway retries such
+failures that happen before the request is sent (connect errors and connect
+timeouts; `TOKEN_REFRESH_MAX_ATTEMPTS`, default 4), and the log line names the
+exception, such as `ConnectError <- SSLEOFError: ...`. Read errors, read
+timeouts and HTTP error responses from the auth endpoint are not retried,
+because the server may already have processed the refresh. An account that still
+fails at startup is initialized again on a later request.
+
 ### Content-filter refusals ("safeguards flagged this message")
 
 Kiro's content filter sometimes refuses a request for one model that another

@@ -810,3 +810,54 @@ class TestClassifyNetworkErrorConnectionClosed:
         short = get_short_error_message(error_info)
         print(f"Short message: {short!r}")
         assert short.strip() != ""
+
+
+class TestDescribeException:
+    """describe_exception names every exception in a chain, even with empty messages."""
+
+    def test_empty_connect_error_with_ssl_cause(self):
+        """
+        What it does: Describes httpx's empty ConnectError wrapping an SSL EOF.
+        Purpose: Log lines must say what failed instead of ending in a bare colon.
+        """
+        import ssl
+        from kiro.network_errors import describe_exception
+
+        error = httpx.ConnectError("")
+        error.__cause__ = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+
+        text = describe_exception(error)
+
+        assert text.startswith("ConnectError <- SSLEOFError")
+        assert "EOF occurred" in text
+
+    def test_message_is_kept_and_truncated(self):
+        """What it does: keeps a message, cut to max_message characters."""
+        from kiro.network_errors import describe_exception
+
+        assert describe_exception(ValueError("x" * 500), max_message=10) == "ValueError: " + "x" * 10
+
+    def test_follows_implicit_context_and_stops_at_depth(self):
+        """What it does: follows __context__ and honours max_depth."""
+        from kiro.network_errors import describe_exception
+
+        try:
+            try:
+                try:
+                    raise KeyError("a")
+                except KeyError:
+                    raise TypeError("b")
+            except TypeError:
+                raise ValueError("c")
+        except ValueError as error:
+            assert describe_exception(error) == "ValueError: c <- TypeError: b <- KeyError: 'a'"
+            assert describe_exception(error, max_depth=2) == "ValueError: c <- TypeError: b"
+
+    def test_cycle_does_not_loop_forever(self):
+        """What it does: a self-referencing chain terminates."""
+        from kiro.network_errors import describe_exception
+
+        error = RuntimeError("loop")
+        error.__cause__ = error
+
+        assert describe_exception(error) == "RuntimeError: loop"
