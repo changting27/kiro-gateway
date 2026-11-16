@@ -60,6 +60,11 @@ from kiro.converters_core import (
 )
 from kiro.kiro_errors import parse_upstream_error
 from kiro.payload_guards import check_payload_size, trim_payload_to_limit
+from kiro.refusal_fallback import (
+    current_refusal_fallback,
+    iter_with_refusal_fallback,
+    replace_model_id,
+)
 from kiro.streaming_core import FirstTokenTimeoutError, KiroEvent, UpstreamStreamError
 
 
@@ -665,6 +670,93 @@ async def iter_kiro_events(
 
     Args:
         response: Initial upstream HTTP 200 response.
+        web_search: Session, or None when the gateway tool was not injected.
+        first_token_timeout: First-token timeout in seconds.
+        enable_thinking_parser: Whether to parse ``<thinking>`` blocks.
+        parse: Stream parser; defaults to ``streaming_core.parse_kiro_stream``.
+
+    Yields:
+        KiroEvent objects, including ``web_search`` events.
+
+    Raises:
+        FirstTokenTimeoutError: From the initial response only (outer retry applies).
+        UpstreamStreamError: When a continuation request fails.
+    """
+    fallback = current_refusal_fallback()
+    if fallback is None:
+        events = _iter_kiro_events_once(
+            response, web_search, first_token_timeout, enable_thinking_parser, parse
+        )
+    else:
+
+        def iterate(current: httpx.Response) -> AsyncGenerator[KiroEvent, None]:
+            """Iterate one upstream response (initial or fallback model)."""
+            return _iter_kiro_events_once(
+                current,
+                _web_search_for_model(web_search, fallback.active_model),
+                first_token_timeout,
+                enable_thinking_parser,
+                parse,
+            )
+
+        events = iter_with_refusal_fallback(response, fallback, iterate)
+
+    try:
+        async for event in events:
+            yield event
+    finally:
+        # Close the inner generator promptly on early exit (client disconnect) so
+        # it releases continuation and fallback responses instead of waiting for GC.
+        await events.aclose()
+
+
+def _web_search_for_model(
+    web_search: Optional[WebSearchSession], model_id: str
+) -> Optional[WebSearchSession]:
+    """
+    Return the web_search session to use for a response from ``model_id``.
+
+    Continuation requests copy the current message's ``modelId`` from the
+    session payload, so a response from a fallback model needs a session whose
+    payload targets that model.
+
+    Args:
+        web_search: Session of the original request, or None.
+        model_id: Kiro model id of the response being iterated.
+
+    Returns:
+        The original session when it already targets ``model_id`` (or is None),
+        otherwise a copy whose payload targets ``model_id``.
+    """
+    if web_search is None:
+        return None
+    current = _current_user_message(web_search.payload)
+    if current is None or current.get("modelId") == model_id:
+        return web_search
+    return WebSearchSession(
+        payload=replace_model_id(web_search.payload, model_id),
+        send_request=web_search.send_request,
+        auth_manager=web_search.auth_manager,
+        max_continuations=web_search.max_continuations,
+        first_token_max_retries=web_search.first_token_max_retries,
+    )
+
+
+async def _iter_kiro_events_once(
+    response: httpx.Response,
+    web_search: Optional[WebSearchSession],
+    first_token_timeout: float,
+    enable_thinking_parser: bool,
+    parse: Optional[StreamParser],
+) -> AsyncGenerator[KiroEvent, None]:
+    """
+    Yield the Kiro events of one upstream response, with web_search continuation.
+
+    See :func:`iter_kiro_events` for the continuation rules; this is the same
+    logic without refusal fallback.
+
+    Args:
+        response: Upstream HTTP 200 response.
         web_search: Session, or None when the gateway tool was not injected.
         first_token_timeout: First-token timeout in seconds.
         enable_thinking_parser: Whether to parse ``<thinking>`` blocks.

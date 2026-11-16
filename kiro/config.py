@@ -366,6 +366,15 @@ INVALID_MODEL_RETRY_JITTER_RATIO: float = max(
     min(1.0, float(os.getenv("INVALID_MODEL_RETRY_JITTER_RATIO", "0.25"))),
 )
 
+# Ordered model chains to try when Kiro's content filter refuses a response
+# before the model produced any output (stopReason CONTENT_FILTERED). Chains are
+# separated by ";", models within a chain by ",", names normalized like client
+# model names. A request falls back along the chain that contains its model;
+# models in no chain are unchanged. Empty (default) disables the fallback and
+# keeps native Kiro behaviour: the refusal is passed on to the client.
+# Example: "claude-opus-5.5,claude-opus-5,claude-opus-4.8;claude-sonnet-5.5,claude-sonnet-5,claude-sonnet-4.6"
+REFUSAL_FALLBACK_MODELS_RAW: str = os.getenv("REFUSAL_FALLBACK_MODELS", "")
+
 # ==================================================================================================
 # Hidden Models Configuration
 # ==================================================================================================

@@ -855,6 +855,31 @@ A genuinely unavailable model still returns the original Kiro 400 after the
 bounded retry budget is exhausted, preserving existing error handling and
 multi-account failover.
 
+### Content-filter refusals ("safeguards flagged this message")
+
+Kiro's content filter sometimes refuses a request for one model that another
+model answers. Clients such as Claude Code then show a refusal message. To have
+the gateway try other models instead, list fallback chains in `.env`. Chains
+are separated by `;`, models within a chain by `,`:
+
+```env
+REFUSAL_FALLBACK_MODELS="claude-opus-5.5,claude-opus-5,claude-opus-4.8;claude-sonnet-5.5,claude-sonnet-5,claude-sonnet-4.6"
+```
+
+When a response is refused before the model produced any output, the gateway
+re-sends the same request to the next model of the chain that contains the
+requested model, and returns the first answer. With the example above, an
+`claude-opus-5.5` request tries `claude-opus-5` and then `claude-opus-4.8`, a
+`claude-sonnet-5` request tries `claude-sonnet-4.6`, and models in no chain
+(such as haiku) keep their refusal. This works on OpenAI Chat, OpenAI Responses and Anthropic Messages, in
+streaming and non-streaming modes. The response keeps the model name the
+client requested; the gateway log names the model that answered.
+
+The fallback does not apply when the refusal comes after output has started
+(the client already received part of the answer), and when every remaining
+model in the chain refuses, the original refusal is returned. The setting is empty by
+default, which keeps native Kiro behaviour.
+
 ### "Model may not exist" with an HTML 404 from upstream
 
 If clients such as Claude Code report that a model does not exist while

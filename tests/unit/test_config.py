@@ -1558,3 +1558,48 @@ class TestClientProfileConfig:
         monkeypatch.setenv("KIRO_CLI_VERSION", "  ")
         reload(config_module)
         assert config_module.KIRO_CLI_VERSION == "2.32.0"
+
+
+
+class TestRefusalFallbackConfig:
+    """Tests for the opt-in REFUSAL_FALLBACK_MODELS setting."""
+
+    def test_disabled_by_default(self) -> None:
+        """
+        What it does: Reloads config without REFUSAL_FALLBACK_MODELS set.
+        Purpose: The chain is empty, so native Kiro behaviour is the default.
+        """
+        import importlib
+        import kiro.config as config_module
+        from kiro.refusal_fallback import parse_fallback_chains
+
+        with patch.dict(os.environ, {}, clear=False), patch("dotenv.load_dotenv"):
+            os.environ.pop("REFUSAL_FALLBACK_MODELS", None)
+            importlib.reload(config_module)
+
+            assert config_module.REFUSAL_FALLBACK_MODELS_RAW == ""
+            assert parse_fallback_chains(config_module.REFUSAL_FALLBACK_MODELS_RAW) == []
+
+        importlib.reload(config_module)
+
+    def test_reads_raw_value_from_environment(self) -> None:
+        """
+        What it does: Sets two family chains in the environment.
+        Purpose: The raw value is kept verbatim; parsing happens per request.
+        """
+        import importlib
+        import kiro.config as config_module
+        from kiro.refusal_fallback import parse_fallback_chains
+
+        raw = "claude-opus-5.5,claude-opus-5;claude-sonnet-5.5, claude-sonnet-4-6"
+        env = {"REFUSAL_FALLBACK_MODELS": raw}
+        with patch.dict(os.environ, env), patch("dotenv.load_dotenv"):
+            importlib.reload(config_module)
+
+            assert config_module.REFUSAL_FALLBACK_MODELS_RAW == raw
+            assert parse_fallback_chains(config_module.REFUSAL_FALLBACK_MODELS_RAW) == [
+                ["claude-opus-5.5", "claude-opus-5"],
+                ["claude-sonnet-5.5", "claude-sonnet-4.6"],
+            ]
+
+        importlib.reload(config_module)

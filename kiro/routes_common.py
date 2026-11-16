@@ -60,6 +60,13 @@ from kiro.config import (
 )
 from kiro import config as kiro_config
 from kiro.http_client import KiroHttpClient
+from kiro.refusal_fallback import (
+    RefusalFallbackSession,
+    bind_refusal_fallback,
+    fallback_models_for,
+    parse_fallback_chains,
+    replace_model_id,
+)
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.web_search import WebSearchSession, inject_web_search_tool
 from kiro.account_scheduling import bind_credit_sink
@@ -655,6 +662,7 @@ async def _execute_with_account_system(
         web_search = _make_web_search_session(
             web_search_injected, kiro_payload, http_client, url, auth_manager
         )
+        bind_refusal_fallback(_make_refusal_fallback_session(kiro_payload, http_client, url))
 
         try:
             response = await http_client.request_with_retry(
@@ -838,6 +846,7 @@ async def _execute_legacy(
     web_search = _make_web_search_session(
         web_search_injected, kiro_payload, http_client, url, auth_manager
     )
+    bind_refusal_fallback(_make_refusal_fallback_session(kiro_payload, http_client, url))
 
     try:
         response = await http_client.request_with_retry(
@@ -937,6 +946,55 @@ def _make_web_search_session(
     return WebSearchSession(
         payload=kiro_payload, send_request=send_request, auth_manager=auth_manager
     )
+
+
+def _make_refusal_fallback_session(
+    kiro_payload: Dict[str, Any],
+    http_client: KiroHttpClient,
+    url: str,
+) -> Optional[RefusalFallbackSession]:
+    """
+    Create the refusal-fallback session for one upstream attempt.
+
+    Fallback requests go through the same per-request client, URL and retry
+    policy as the original request; only the model changes.
+
+    Args:
+        kiro_payload: Payload sent for the initial request.
+        http_client: Per-request Kiro HTTP client.
+        url: Generation URL.
+
+    Returns:
+        A RefusalFallbackSession, or None when ``REFUSAL_FALLBACK_MODELS`` is
+        empty, the request's model is in no chain (or last in its chain), or
+        the payload has no model to swap.
+    """
+    chains = parse_fallback_chains(kiro_config.REFUSAL_FALLBACK_MODELS_RAW)
+    if not chains:
+        return None
+    state = kiro_payload.get("conversationState")
+    current = state.get("currentMessage") if isinstance(state, dict) else None
+    message = current.get("userInputMessage") if isinstance(current, dict) else None
+    primary_model = message.get("modelId") if isinstance(message, dict) else None
+    if not isinstance(primary_model, str) or not primary_model:
+        logger.warning("Refusal fallback disabled for this request: payload has no modelId")
+        return None
+    chain = fallback_models_for(primary_model, chains)
+    if not chain:
+        return None
+
+    async def request_with_model(model_id: str) -> httpx.Response:
+        """POST the original payload with another model through the same client."""
+        return await http_client.request_with_retry(
+            "POST", url, replace_model_id(kiro_payload, model_id), stream=True
+        )
+
+    session = RefusalFallbackSession(
+        primary_model=primary_model, chain=chain, request_with_model=request_with_model
+    )
+    if not session.chain:
+        return None
+    return session
 
 
 def _log_kiro_payload(kiro_payload: Dict[str, Any]) -> None:
