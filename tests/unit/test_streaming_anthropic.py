@@ -1202,6 +1202,99 @@ class TestStreamingAnthropicContextUsage:
         assert usage["cache_read_input_tokens"] == 12
         assert usage["cache_creation_input_tokens"] == 34
 
+    @staticmethod
+    async def _stream_usage(events_to_yield, model_cache, auth_manager, response, estimate=40):
+        """Run the Anthropic streamer and return (message_start usage, message_delta usage)."""
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            for event in events_to_yield:
+                yield event
+
+        frames = []
+        with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+            with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                with patch('kiro.streaming_anthropic.estimate_request_tokens', return_value={"total_tokens": estimate}):
+                    async for frame in stream_kiro_to_anthropic(
+                        response, "claude-opus-5.5", model_cache, auth_manager,
+                        request_messages=[{"role": "user", "content": "hi"}]
+                    ):
+                        frames.append(frame)
+
+        def data_of(event_name):
+            frame = next(f for f in frames if f.startswith(f"event: {event_name}"))
+            return json.loads(frame.split("data: ", 1)[1])
+
+        return data_of("message_start")["message"]["usage"], data_of("message_delta")["usage"]
+
+    @pytest.mark.asyncio
+    async def test_message_delta_carries_real_input_tokens(self, mock_response, mock_auth_manager):
+        """
+        What it does: Kiro reports 66% of a 1M window; message_delta.input_tokens reflects it.
+        Goal: Claude Code bases auto-compaction on message_delta input_tokens; the
+              local message_start estimate (here 40) must not be the last word.
+        """
+        cache = MagicMock()
+        cache.get_max_input_tokens.return_value = 1_000_000
+
+        start_usage, delta_usage = await self._stream_usage(
+            [KiroEvent(type="content", content="Hello"),
+             KiroEvent(type="context_usage", context_usage_percentage=66.0)],
+            cache, mock_auth_manager, mock_response,
+        )
+
+        assert start_usage["input_tokens"] == 40
+        assert delta_usage["input_tokens"] == 660_000 - delta_usage["output_tokens"]
+        assert delta_usage["input_tokens"] > start_usage["input_tokens"]
+
+    @pytest.mark.asyncio
+    async def test_message_delta_input_tokens_without_context_usage_keeps_estimate(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: No contextUsagePercentage from Kiro; message_delta repeats the estimate.
+        Goal: Never report 0 or drop the field; the value matches message_start.
+        """
+        start_usage, delta_usage = await self._stream_usage(
+            [KiroEvent(type="content", content="Hello")],
+            mock_model_cache, mock_auth_manager, mock_response, estimate=123,
+        )
+
+        assert start_usage["input_tokens"] == 123
+        assert delta_usage["input_tokens"] == 123
+
+    @pytest.mark.asyncio
+    async def test_message_delta_input_tokens_with_zero_context_usage_keeps_estimate(
+        self, mock_response, mock_model_cache, mock_auth_manager
+    ):
+        """
+        What it does: Kiro reports 0% context usage; message_delta keeps the estimate.
+        Goal: A zero upstream value must not overwrite the estimate with 0.
+        """
+        _, delta_usage = await self._stream_usage(
+            [KiroEvent(type="content", content="Hello"),
+             KiroEvent(type="context_usage", context_usage_percentage=0.0)],
+            mock_model_cache, mock_auth_manager, mock_response, estimate=77,
+        )
+
+        assert delta_usage["input_tokens"] == 77
+
+    @pytest.mark.asyncio
+    async def test_message_delta_keeps_cache_and_output_fields(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Adding input_tokens does not drop the other usage fields.
+        Goal: output_tokens and upstream cache counters are still reported.
+        """
+        _, delta_usage = await self._stream_usage(
+            [KiroEvent(type="content", content="Hello"),
+             KiroEvent(type="usage", usage={"cacheReadInputTokens": 5, "cacheCreationInputTokens": 6}),
+             KiroEvent(type="context_usage", context_usage_percentage=10.0)],
+            mock_model_cache, mock_auth_manager, mock_response,
+        )
+
+        assert delta_usage["output_tokens"] >= 1
+        assert delta_usage["cache_read_input_tokens"] == 5
+        assert delta_usage["cache_creation_input_tokens"] == 6
+        assert delta_usage["input_tokens"] == 20_000 - delta_usage["output_tokens"]
+
 
 # ==================================================================================================
 # Tests for generate_thinking_signature()

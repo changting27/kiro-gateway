@@ -703,8 +703,15 @@ async def stream_kiro_to_anthropic(
         else:
             stop_reason = "end_turn"
         
-        # Send message_delta with stop_reason and usage
+        # Send message_delta with stop_reason and usage.
+        # input_tokens is repeated here because message_start had to carry a
+        # local estimate (it is sent before Kiro answers). Kiro's
+        # contextUsagePercentage, available only now, gives the real prompt
+        # size; clients such as Claude Code take a non-zero message_delta
+        # input_tokens over the message_start value and base auto-compaction
+        # on it. Without it they under-count the context and never compact.
         usage_payload = {
+            "input_tokens": input_tokens,
             "output_tokens": output_tokens
         }
         usage_payload.update(upstream_cache_usage)
