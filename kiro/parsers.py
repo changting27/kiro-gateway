@@ -27,6 +27,7 @@ Contains classes and functions for:
 - Content deduplication
 """
 
+import codecs
 import json
 import re
 from typing import Any, Dict, List, Optional
@@ -252,6 +253,9 @@ class AwsEventStreamParser:
         ('{"stop":', 'tool_stop'),
         ('{"followupPrompt":', 'followup'),
         ('{"usage":', 'usage'),
+        # Kiro meteringEvent puts unit metadata before the amount:
+        # {"unit":"credit","unitPlural":"credits","usage":0.25}
+        ('{"unit":', 'usage'),
         ('{"contextUsagePercentage":', 'context_usage'),
         # Kiro metadataEvent carrying a terminal stop decision. The content-filter
         # refusal object always begins with "stopDetails"; a bare "stopReason"
@@ -264,6 +268,8 @@ class AwsEventStreamParser:
     def __init__(self):
         """Initializes the parser."""
         self.buffer = ""
+        # Incremental decoder: keeps the bytes of a UTF-8 character split across chunks
+        self._decoder = codecs.getincrementaldecoder('utf-8')(errors='ignore')
         self.last_content: Optional[str] = None  # For deduplicating repeating content
         self.current_tool_call: Optional[Dict[str, Any]] = None
         self.tool_calls: List[Dict[str, Any]] = []
@@ -279,7 +285,7 @@ class AwsEventStreamParser:
             List of events in {"type": str, "data": Any} format
         """
         try:
-            self.buffer += chunk.decode('utf-8', errors='ignore')
+            self.buffer += self._decoder.decode(chunk)
         except Exception:
             return []
         
@@ -338,7 +344,10 @@ class AwsEventStreamParser:
         elif event_type == 'tool_stop':
             return self._process_tool_stop_event(data)
         elif event_type == 'usage':
-            return {"type": "usage", "data": data.get('usage', 0)}
+            # A {"unit": ...} object without an amount is not a metering event
+            if 'usage' not in data:
+                return None
+            return {"type": "usage", "data": data['usage']}
         elif event_type == 'context_usage':
             return {"type": "context_usage", "data": data.get('contextUsagePercentage', 0)}
         elif event_type == 'stop_metadata':
@@ -643,6 +652,7 @@ class AwsEventStreamParser:
     def reset(self) -> None:
         """Resets parser state."""
         self.buffer = ""
+        self._decoder.reset()
         self.last_content = None
         self.current_tool_call = None
         self.tool_calls = []

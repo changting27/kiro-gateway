@@ -5,6 +5,7 @@ Unit tests for AwsEventStreamParser and auxiliary parsing functions.
 Tests the parsing logic for AWS SSE stream from Kiro API.
 """
 
+import json
 import pytest
 import sys
 from unittest.mock import patch, MagicMock
@@ -1575,3 +1576,188 @@ class TestContentFilteredRefusal:
         types = [e["type"] for e in events]
         assert "refusal" in types
         assert "context_usage" in types
+
+
+# Tail of a Kiro response stream: metadataEvent, contextUsageEvent and meteringEvent
+# frames with the exact AWS event-stream framing (headers and CRCs) seen in a
+# captured upstream stream. The numeric values are fictional.
+_REAL_STREAM_TAIL = (
+    b'\x00\x00\x00|\x00\x00\x00S\xabb\xd2\xe9\x0b:event-type\x07\x00\rmetadataEvent'
+    b'\r:content-type\x07\x00\x10application/json\r:message-type\x07\x00\x05event'
+    b'{"stopReason":"TOOL_USE"}^\x05\xfb\xb9'
+    b'\x00\x00\x00\x86\x00\x00\x00W\xae\x8b^\x0c\x0b:event-type\x07\x00\x11contextUsageEvent'
+    b'\r:content-type\x07\x00\x10application/json\r:message-type\x07\x00\x05event'
+    b'{"contextUsagePercentage":12.5}wT\x90\xdf'
+    b'\x00\x00\x00\x9a\x00\x00\x00S\x0c\xf6\xe0\x96\x0b:event-type\x07\x00\rmeteringEvent'
+    b'\r:content-type\x07\x00\x10application/json\r:message-type\x07\x00\x05event'
+    b'{"unit":"credit","unitPlural":"credits","usage":0.4375}\x12\x1f\xfb\x1b'
+)
+
+
+class TestMeteringEvent:
+    """Tests for Kiro meteringEvent parsing.
+
+    Real meteringEvent payloads put ``unit`` and ``unitPlural`` before ``usage``,
+    e.g. ``{"unit":"credit","unitPlural":"credits","usage":0.25}``.
+    """
+
+    def test_real_stream_tail_yields_usage_event(self, aws_event_parser):
+        """
+        What it does: Feeds the real end of a Kiro stream, framing bytes included.
+        Goal: The meteringEvent becomes a usage event carrying the credit amount.
+        """
+        events = aws_event_parser.feed(_REAL_STREAM_TAIL)
+
+        assert [e["type"] for e in events] == ["context_usage", "usage"]
+        assert events[1]["data"] == 0.4375
+
+    def test_real_stream_tail_split_into_small_chunks(self, aws_event_parser):
+        """
+        What it does: Feeds the same bytes 7 at a time, splitting the metering JSON.
+        Goal: The parser waits for the complete object and still emits one usage event.
+        """
+        events = []
+        for start in range(0, len(_REAL_STREAM_TAIL), 7):
+            events += aws_event_parser.feed(_REAL_STREAM_TAIL[start:start + 7])
+
+        usage = [e for e in events if e["type"] == "usage"]
+        assert usage == [{"type": "usage", "data": 0.4375}]
+
+    def test_metering_event_without_unit_plural(self, aws_event_parser):
+        """
+        What it does: A metering payload with only ``unit`` before ``usage``.
+        Goal: Optional metadata fields do not stop the credit amount being read.
+        """
+        events = aws_event_parser.feed(b'{"unit":"credit","usage":0.25}')
+
+        assert events == [{"type": "usage", "data": 0.25}]
+
+    def test_metering_event_after_content_in_one_chunk(self, aws_event_parser):
+        """
+        What it does: Content followed by a real-format metering payload in one chunk.
+        Goal: Both are parsed, in stream order.
+        """
+        chunk = b'{"content":"Hi"}{"unit":"credit","unitPlural":"credits","usage":1.5}'
+
+        events = aws_event_parser.feed(chunk)
+
+        assert events == [
+            {"type": "content", "data": "Hi"},
+            {"type": "usage", "data": 1.5},
+        ]
+
+    def test_unit_object_without_usage_is_ignored(self, aws_event_parser):
+        """
+        What it does: An object that starts with ``unit`` but has no ``usage`` field.
+        Goal: No usage event is invented; the parser keeps going.
+        """
+        chunk = b'{"unit":"credit"}{"content":"after"}'
+
+        events = aws_event_parser.feed(chunk)
+
+        assert events == [{"type": "content", "data": "after"}]
+
+    def test_unit_text_inside_content_is_not_metering(self, aws_event_parser):
+        """
+        What it does: Assistant text that contains a metering-looking JSON string.
+        Goal: Escaped quotes inside content never produce a usage event.
+        """
+        chunk = b'{"content":"see {\\"unit\\":\\"credit\\",\\"usage\\":9} here"}'
+
+        events = aws_event_parser.feed(chunk)
+
+        assert events == [{"type": "content", "data": 'see {"unit":"credit","usage":9} here'}]
+
+
+class TestMultiByteChunkBoundaries:
+    """Tests for UTF-8 characters split across network chunks.
+
+    The upstream byte stream is cut wherever the network delivers it, so a
+    multi-byte UTF-8 character can arrive half in one chunk and half in the next.
+    """
+
+    def test_cjk_character_split_between_chunks(self, aws_event_parser):
+        """
+        What it does: Splits the 3-byte character 网 (e7 bd 91) after its first byte.
+        Goal: The character is kept, not silently dropped.
+        """
+        chunk = '{"content":"网关"}'.encode("utf-8")
+        split = chunk.index("网".encode("utf-8")) + 1
+
+        events = aws_event_parser.feed(chunk[:split]) + aws_event_parser.feed(chunk[split:])
+
+        assert events == [{"type": "content", "data": "网关"}]
+
+    def test_every_byte_fed_separately(self, aws_event_parser):
+        """
+        What it does: Feeds a mixed CJK/ASCII payload one byte at a time.
+        Goal: Byte-by-byte delivery yields exactly the original text.
+        """
+        chunk = '{"content":"恢复，旧进程 ok"}'.encode("utf-8")
+
+        events = []
+        for index in range(len(chunk)):
+            events += aws_event_parser.feed(chunk[index:index + 1])
+
+        assert events == [{"type": "content", "data": "恢复，旧进程 ok"}]
+
+    def test_four_byte_emoji_split_after_each_byte(self):
+        """
+        What it does: Splits the 4-byte emoji 🚀 (f0 9f 9a 80) at every inner position.
+        Goal: Each split point still yields the full emoji.
+        """
+        from kiro.parsers import AwsEventStreamParser
+
+        chunk = '{"content":"go 🚀"}'.encode("utf-8")
+        start = chunk.index("🚀".encode("utf-8"))
+
+        for offset in (1, 2, 3):
+            parser = AwsEventStreamParser()
+            split = start + offset
+            events = parser.feed(chunk[:split]) + parser.feed(chunk[split:])
+            assert events == [{"type": "content", "data": "go 🚀"}], f"split at +{offset}"
+
+    def test_split_character_inside_tool_input(self, aws_event_parser):
+        """
+        What it does: Splits a CJK character inside streamed tool-call arguments.
+        Goal: The finalized tool arguments keep the character.
+        """
+        chunk = (
+            b'{"name":"Bash","toolUseId":"t1"}'
+            + '{"input":"{\\"description\\": \\"抓包\\"}"}'.encode("utf-8")
+            + b'{"stop":true}'
+        )
+        split = chunk.index("抓".encode("utf-8")) + 2
+
+        aws_event_parser.feed(chunk[:split])
+        aws_event_parser.feed(chunk[split:])
+        tool_calls = aws_event_parser.get_tool_calls()
+
+        assert len(tool_calls) == 1
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"description": "抓包"}
+
+    def test_invalid_byte_is_skipped_and_parsing_continues(self, aws_event_parser):
+        """
+        What it does: A stray 0xff byte (never valid UTF-8) sits between two events.
+        Goal: The bad byte is ignored and both events still parse.
+        """
+        chunk = b'{"content":"a"}\xff{"content":"b"}'
+
+        events = aws_event_parser.feed(chunk)
+
+        assert events == [
+            {"type": "content", "data": "a"},
+            {"type": "content", "data": "b"},
+        ]
+
+    def test_reset_drops_pending_partial_character(self, aws_event_parser):
+        """
+        What it does: Feeds the first two bytes of 网, resets, then feeds its last byte.
+        Goal: Bytes from before the reset never complete a character after it.
+        """
+        aws_event_parser.feed(b'\xe7\xbd')
+        aws_event_parser.reset()
+
+        aws_event_parser.feed(b'\x91')
+
+        assert aws_event_parser.buffer == ""

@@ -2113,7 +2113,11 @@ def temp_account_credentials_files(tmp_path):
 # Multi-account pool fixture (shared executor failover tests)
 # =============================================================================
 
-POOL_SUCCESS_CHUNKS = [b'{"content":"Hello"}', b'{"usage":1.0}']
+# The metering payload uses Kiro's real field order (unit fields before usage)
+POOL_SUCCESS_CHUNKS = [
+    b'{"content":"Hello"}',
+    b'{"unit":"credit","unitPlural":"credits","usage":1.0}',
+]
 
 
 def _pool_upstream(status: int, body: bytes = b"") -> AsyncMock:
