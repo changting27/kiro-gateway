@@ -535,6 +535,8 @@ async def stream_kiro_to_responses_internal(
                 if not reasoning_open:
                     reasoning_open = True
                     reasoning_id = _new_id("rs")
+                    # A new reasoning item (e.g. after a web search) starts empty
+                    reasoning_text = ""
                     reasoning_index = next_index
                     next_index += 1
                     yield _sse(

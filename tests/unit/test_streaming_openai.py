@@ -1560,3 +1560,41 @@ class TestOpenAIToolNameRestoration:
         blob = json.dumps(result)
         assert self.LONG in blob, "original tool name must be restored in non-streaming result"
         assert norm not in blob, "normalized alias must not leak to the client"
+
+
+# ==================================================================================================
+# Native reasoning (Kiro reasoningContentEvent)
+# ==================================================================================================
+
+class TestNativeReasoningEvents:
+    """Kiro's native reasoning is sent as reasoning_content."""
+
+    @pytest.mark.asyncio
+    async def test_native_reasoning_and_signature(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Native reasoning, a signature-only event, then the answer.
+        Goal: reasoning_content carries the text; the signature adds no delta.
+        """
+        async def fake_parse(*args, **kwargs):
+            yield KiroEvent(type="thinking", thinking_content="abc", native=True)
+            yield KiroEvent(type="thinking", thinking_content="", native=True, signature="sig-test-0001")
+            yield KiroEvent(type="content", content="Done.")
+            yield KiroEvent(type="context_usage", context_usage_percentage=1.0)
+
+        chunks = []
+        with patch('kiro.streaming_openai.parse_kiro_stream', fake_parse), \
+             patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]), \
+             patch('kiro.streaming_openai.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            async for chunk in stream_kiro_to_openai(
+                mock_http_client, mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+            ):
+                chunks.append(chunk)
+
+        deltas = [
+            json.loads(c[len("data: "):])["choices"][0]["delta"]
+            for c in chunks if c.startswith("data: {")
+        ]
+        content_deltas = [d for d in deltas if d.get("content") or d.get("reasoning_content")]
+        assert [d.get("reasoning_content") for d in content_deltas if "reasoning_content" in d] == ["abc"]
+        assert [d.get("content") for d in content_deltas if d.get("content")] == ["Done."]
+        assert not [d for d in deltas if "reasoning_content" in d and not d["reasoning_content"]]

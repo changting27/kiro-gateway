@@ -282,3 +282,106 @@ class TestCollectResponses:
         )
         assert obj["status"] == "completed"
         assert obj["output"] == []
+
+
+def _frame(event_type, payload):
+    """Encode one AWS event-stream message the way Kiro sends it."""
+    import struct
+    import zlib
+
+    headers = b""
+    for name, value in ((":event-type", event_type), (":content-type", "application/json"),
+                        (":message-type", "event")):
+        encoded = value.encode("utf-8")
+        headers += bytes([len(name)]) + name.encode("ascii") + b"\x07"
+        headers += struct.pack(">H", len(encoded)) + encoded
+    total = 12 + len(headers) + len(payload) + 4
+    prelude = struct.pack(">II", total, len(headers))
+    prelude += struct.pack(">I", zlib.crc32(prelude))
+    message = prelude + headers + payload
+    return message + struct.pack(">I", zlib.crc32(message))
+
+
+_NATIVE_CHUNKS = [
+    _frame("reasoningContentEvent", b'{"text":"ab"}'),
+    _frame("reasoningContentEvent", b'{"text":"c"}'),
+    _frame("reasoningContentEvent", b'{"signature":"sig-test-0001"}'),
+    _frame("assistantResponseEvent", b'{"content":"Done."}'),
+    _frame("contextUsageEvent", b'{"contextUsagePercentage":1.0}'),
+]
+
+
+class TestNativeReasoningEvents:
+    """Kiro's native reasoning (reasoningContentEvent) becomes a reasoning item."""
+
+    async def test_streaming_native_reasoning_then_message(self):
+        """
+        What it does: Native reasoning deltas, a signature frame, then the answer.
+        Purpose: One reasoning item with the joined text, then one message item;
+                 the signature produces no summary delta.
+        """
+        events = _parse_events(await _run_stream(_NATIVE_CHUNKS))
+
+        deltas = [e["delta"] for e in events if e["type"] == "response.reasoning_summary_text.delta"]
+        assert deltas == ["ab", "c"]
+        completed = events[-1]["response"]
+        assert [o["type"] for o in completed["output"]] == ["reasoning", "message"]
+        assert completed["output"][0]["summary"][0]["text"] == "abc"
+        assert completed["output"][1]["content"][0]["text"] == "Done."
+
+    async def test_collect_native_reasoning(self):
+        """What it does: non-streaming collects native reasoning into one reasoning item."""
+        obj = await collect_responses_response(
+            None, FakeResponse(_NATIVE_CHUNKS),
+            "claude-sonnet-4-5", ModelInfoCache(), None,
+            response_id=generate_response_id(), base_response=BASE_RESPONSE,
+            request_messages=[{"role": "user", "content": "hi"}], request_tools=None,
+        )
+
+        assert [o["type"] for o in obj["output"]] == ["reasoning", "message"]
+        assert obj["output"][0]["summary"][0]["text"] == "abc"
+
+    async def test_signature_only_opens_no_reasoning_item(self):
+        """What it does: a signature frame with no reasoning text before the answer."""
+        events = _parse_events(await _run_stream([
+            _frame("reasoningContentEvent", b'{"signature":"sig-test-0001"}'),
+            _frame("assistantResponseEvent", b'{"content":"Done."}'),
+        ]))
+
+        completed = events[-1]["response"]
+        assert [o["type"] for o in completed["output"]] == ["message"]
+
+    async def test_second_reasoning_item_has_only_its_own_text(self):
+        """
+        What it does: Reasoning, a gateway web search, then the continuation reasons again.
+        Purpose: Each reasoning item carries only its own text, not the previous round's.
+        """
+        from unittest.mock import patch
+
+        from kiro.streaming_core import KiroEvent
+        from kiro.web_search import WebSearchCall
+
+        call = WebSearchCall(
+            tool_use_id="tu-1", server_tool_use_id="srvtoolu_1", query="q",
+            results=None, error_code="unavailable", summary="SUMMARY",
+        )
+        events = [
+            KiroEvent(type="thinking", thinking_content="FIRST", native=True),
+            KiroEvent(type="web_search", web_search=call),
+            KiroEvent(type="thinking", thinking_content="SECOND", native=True),
+            KiroEvent(type="content", content="Answer."),
+            KiroEvent(type="context_usage", context_usage_percentage=1.0),
+        ]
+
+        async def fake_iter(*args, **kwargs):
+            for event in events:
+                yield event
+
+        with patch("kiro.streaming_responses.iter_kiro_events", fake_iter):
+            stream_events = _parse_events(await _run_stream([]))
+
+        done = [e["text"] for e in stream_events if e["type"] == "response.reasoning_summary_text.done"]
+        assert done == ["FIRST", "SECOND"]
+        completed = stream_events[-1]["response"]
+        reasoning = [o["summary"][0]["text"] for o in completed["output"] if o["type"] == "reasoning"]
+        assert reasoning == ["FIRST", "SECOND"]

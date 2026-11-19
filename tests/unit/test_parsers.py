@@ -1761,3 +1761,113 @@ class TestMultiByteChunkBoundaries:
         aws_event_parser.feed(b'\x91')
 
         assert aws_event_parser.buffer == ""
+
+
+def _frame(event_type: str, payload: bytes) -> bytes:
+    """
+    Encode one AWS event-stream message the way Kiro sends it.
+
+    Args:
+        event_type: Value of the ``:event-type`` header.
+        payload: JSON payload bytes.
+
+    Returns:
+        The framed message: prelude, prelude CRC, string headers, payload, message CRC.
+    """
+    import struct
+    import zlib
+
+    headers = b""
+    for name, value in (
+        (":event-type", event_type),
+        (":content-type", "application/json"),
+        (":message-type", "event"),
+    ):
+        encoded = value.encode("utf-8")
+        headers += bytes([len(name)]) + name.encode("ascii") + b"\x07"
+        headers += struct.pack(">H", len(encoded)) + encoded
+    total = 12 + len(headers) + len(payload) + 4
+    prelude = struct.pack(">II", total, len(headers))
+    prelude += struct.pack(">I", zlib.crc32(prelude))
+    message = prelude + headers + payload
+    return message + struct.pack(">I", zlib.crc32(message))
+
+
+# Reasoning frames as Kiro streams them before the answer (fictional text).
+_REASONING_STREAM = b"".join([
+    _frame("reasoningContentEvent", b'{"text":"Check the "}'),
+    _frame("reasoningContentEvent", b'{"text":"config."}'),
+    _frame("reasoningContentEvent", b'{"signature":"sig-test-0001"}'),
+    _frame("assistantResponseEvent", b'{"content":"Done."}'),
+])
+_REASONING_EVENTS = [
+    {"type": "reasoning", "data": "Check the "},
+    {"type": "reasoning", "data": "config."},
+    {"type": "reasoning_signature", "data": "sig-test-0001"},
+    {"type": "content", "data": "Done."},
+]
+
+
+class TestReasoningContentEvent:
+    """Tests for Kiro reasoningContentEvent parsing.
+
+    Kiro streams the model's reasoning as ``{"text": ...}`` deltas followed by one
+    ``{"signature": ...}`` frame, before the answer.
+    """
+
+    def test_reasoning_text_frames_yield_reasoning_events(self, aws_event_parser):
+        """
+        What it does: Feeds framed reasoning deltas, a signature and an answer.
+        Goal: Each reasoning frame becomes an event, in stream order.
+        """
+        events = aws_event_parser.feed(_REASONING_STREAM)
+
+        assert events == _REASONING_EVENTS
+
+    def test_reasoning_split_into_two_byte_chunks(self, aws_event_parser):
+        """
+        What it does: Feeds the same stream two bytes at a time.
+        Goal: Chunk boundaries do not change the events.
+        """
+        events = []
+        for start in range(0, len(_REASONING_STREAM), 2):
+            events += aws_event_parser.feed(_REASONING_STREAM[start:start + 2])
+
+        assert events == _REASONING_EVENTS
+
+    def test_redacted_content_is_ignored(self, aws_event_parser):
+        """
+        What it does: An encrypted reasoning frame followed by an answer.
+        Goal: Redacted reasoning produces no event and does not leak as text.
+        """
+        chunk = (
+            _frame("reasoningContentEvent", b'{"redactedContent":"AAAA"}')
+            + _frame("assistantResponseEvent", b'{"content":"x"}')
+        )
+
+        events = aws_event_parser.feed(chunk)
+
+        assert events == [{"type": "content", "data": "x"}]
+
+    def test_empty_reasoning_text_is_dropped(self, aws_event_parser):
+        """
+        What it does: A reasoning frame with empty text.
+        Goal: No empty reasoning event is emitted.
+        """
+        events = aws_event_parser.feed(_frame("reasoningContentEvent", b'{"text":""}'))
+
+        assert events == []
+
+    def test_reasoning_markers_inside_content_stay_content(self, aws_event_parser):
+        """
+        What it does: Answer text that contains reasoning-looking JSON strings.
+        Goal: Escaped quotes inside content never produce reasoning events.
+        """
+        chunk = _frame(
+            "assistantResponseEvent",
+            b'{"content":"see {\\"text\\":\\"a\\"} and {\\"signature\\":\\"b\\"}"}',
+        )
+
+        events = aws_event_parser.feed(chunk)
+
+        assert events == [{"type": "content", "data": 'see {"text":"a"} and {"signature":"b"}'}]

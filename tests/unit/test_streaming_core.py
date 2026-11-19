@@ -13,6 +13,7 @@ Tests for:
 - calculate_tokens_from_context_usage() function
 """
 
+import json
 import pytest
 import asyncio
 import httpx
@@ -2274,3 +2275,204 @@ class TestFormatRefusalMessage:
     def test_falls_back_on_non_string_explanation(self):
         """Goal: Non-string explanation is rejected and the default is used."""
         assert format_refusal_message({"explanation": 123}) == DEFAULT_REFUSAL_MESSAGE
+
+
+# ==================================================================================================
+# Native reasoning (Kiro reasoningContentEvent)
+# ==================================================================================================
+
+def _frame(event_type: str, payload: bytes) -> bytes:
+    """
+    Encode one AWS event-stream message the way Kiro sends it.
+
+    Args:
+        event_type: Value of the ``:event-type`` header.
+        payload: JSON payload bytes.
+
+    Returns:
+        The framed message: prelude, prelude CRC, string headers, payload, message CRC.
+    """
+    import struct
+    import zlib
+
+    headers = b""
+    for name, value in (
+        (":event-type", event_type),
+        (":content-type", "application/json"),
+        (":message-type", "event"),
+    ):
+        encoded = value.encode("utf-8")
+        headers += bytes([len(name)]) + name.encode("ascii") + b"\x07"
+        headers += struct.pack(">H", len(encoded)) + encoded
+    total = 12 + len(headers) + len(payload) + 4
+    prelude = struct.pack(">II", total, len(headers))
+    prelude += struct.pack(">I", zlib.crc32(prelude))
+    message = prelude + headers + payload
+    return message + struct.pack(">I", zlib.crc32(message))
+
+
+_NATIVE_REASONING_STREAM = b"".join([
+    _frame("reasoningContentEvent", b'{"text":"Check the "}'),
+    _frame("reasoningContentEvent", b'{"text":"config."}'),
+    _frame("reasoningContentEvent", b'{"signature":"sig-test-0001"}'),
+    _frame("assistantResponseEvent", b'{"content":"Done."}'),
+])
+
+
+class TestNativeReasoning:
+    """Kiro's native reasoning becomes ``thinking`` events marked ``native``."""
+
+    @pytest.mark.asyncio
+    async def test_reasoning_maps_to_native_thinking_events(self):
+        """
+        What it does: Runs real parser output for reasoning, signature and answer through _process_chunk.
+        Goal: Reasoning text and signature become native thinking events; the answer stays content.
+        """
+        from kiro.parsers import AwsEventStreamParser
+
+        with patch('kiro.streaming_core.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            events = [e async for e in _process_chunk(AwsEventStreamParser(), _NATIVE_REASONING_STREAM, None)]
+
+        assert events == [
+            KiroEvent(type="thinking", thinking_content="Check the ", native=True),
+            KiroEvent(type="thinking", thinking_content="config.", native=True),
+            KiroEvent(type="thinking", thinking_content="", native=True, signature="sig-test-0001"),
+            KiroEvent(type="content", content="Done."),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_remove_mode_drops_native_reasoning(self):
+        """
+        What it does: Same stream with FAKE_REASONING_HANDLING=remove.
+        Goal: Reasoning and its signature are not passed on; the answer is.
+        """
+        from kiro.parsers import AwsEventStreamParser
+
+        with patch('kiro.streaming_core.FAKE_REASONING_HANDLING', 'remove'):
+            events = [e async for e in _process_chunk(AwsEventStreamParser(), _NATIVE_REASONING_STREAM, None)]
+
+        assert events == [KiroEvent(type="content", content="Done.")]
+
+    @pytest.mark.asyncio
+    async def test_collect_keeps_reasoning_and_signature(self, mock_response):
+        """
+        What it does: Collects a stream with reasoning, signature and answer, split into 3-byte chunks.
+        Goal: StreamResult holds the joined reasoning text and the signature.
+        """
+        async def aiter_bytes():
+            for start in range(0, len(_NATIVE_REASONING_STREAM), 3):
+                yield _NATIVE_REASONING_STREAM[start:start + 3]
+
+        mock_response.aiter_bytes = aiter_bytes
+
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False), \
+             patch('kiro.streaming_core.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            result = await collect_stream_to_result(mock_response, first_token_timeout=5)
+
+        assert result.thinking_content == "Check the config."
+        assert result.thinking_signature == "sig-test-0001"
+        assert result.content == "Done."
+
+    @pytest.mark.asyncio
+    async def test_collect_keeps_last_signature(self, mock_response):
+        """
+        What it does: Two signature frames in one response.
+        Goal: The last signature wins.
+        """
+        stream = (
+            _frame("reasoningContentEvent", b'{"text":"a"}')
+            + _frame("reasoningContentEvent", b'{"signature":"sig-first"}')
+            + _frame("reasoningContentEvent", b'{"text":"b"}')
+            + _frame("reasoningContentEvent", b'{"signature":"sig-second"}')
+        )
+
+        async def aiter_bytes():
+            yield stream
+
+        mock_response.aiter_bytes = aiter_bytes
+
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False), \
+             patch('kiro.streaming_core.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            result = await collect_stream_to_result(mock_response, first_token_timeout=5)
+
+        assert result.thinking_content == "ab"
+        assert result.thinking_signature == "sig-second"
+
+    @pytest.mark.asyncio
+    async def test_reasoning_first_chunk_then_answer(self, mock_response):
+        """
+        What it does: The first chunk carries only reasoning; the answer comes in a later chunk.
+        Goal: parse_kiro_stream yields both, in order, across chunks.
+        """
+        async def aiter_bytes():
+            yield _frame("reasoningContentEvent", b'{"text":"thinking"}')
+            yield _frame("assistantResponseEvent", b'{"content":"answer"}')
+
+        mock_response.aiter_bytes = aiter_bytes
+
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False), \
+             patch('kiro.streaming_core.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            events = [e async for e in parse_kiro_stream(mock_response, first_token_timeout=5)]
+
+        assert [e.type for e in events] == ["thinking", "content"]
+
+
+class TestNativeReasoningFixes:
+    """Regressions found in review of native reasoning handling."""
+
+    @pytest.mark.asyncio
+    async def test_bracket_text_in_reasoning_is_not_a_tool_call(self, mock_response):
+        """
+        What it does: Native reasoning quotes a bracket-style tool call; the answer does not.
+        Goal: Only the model's answer is scanned for bracket tool calls, as in streaming.
+        """
+        bracket = "[" + 'Called get_weather with args: {"city": "London"}' + "]"
+        stream = (
+            _frame("reasoningContentEvent", json.dumps({"text": "Do not emit " + bracket}).encode())
+            + _frame("assistantResponseEvent", b'{"content":"Done."}')
+        )
+
+        async def aiter_bytes():
+            yield stream
+
+        mock_response.aiter_bytes = aiter_bytes
+
+        with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False), \
+             patch('kiro.streaming_core.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            result = await collect_stream_to_result(mock_response, first_token_timeout=5)
+
+        assert result.tool_calls == []
+        assert bracket in result.thinking_content
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["pass", "strip_tags", "remove"])
+    async def test_native_reasoning_shown_only_as_reasoning_content(self, mode):
+        """
+        What it does: Native reasoning under the modes that put fake thinking into the answer.
+        Goal: Native reasoning is never glued into the answer text; it is dropped instead.
+        """
+        from kiro.parsers import AwsEventStreamParser
+
+        with patch('kiro.streaming_core.FAKE_REASONING_HANDLING', mode):
+            events = [e async for e in _process_chunk(AwsEventStreamParser(), _NATIVE_REASONING_STREAM, None)]
+
+        assert events == [KiroEvent(type="content", content="Done.")]
+
+    @pytest.mark.asyncio
+    async def test_frame_with_text_and_signature_keeps_both(self):
+        """
+        What it does: One reasoningContentEvent frame carries both text and signature.
+        Goal: Neither the reasoning text nor the signature is lost, in either key order.
+        """
+        from kiro.parsers import AwsEventStreamParser
+
+        for payload in (b'{"text":"plan","signature":"sig-x"}', b'{"signature":"sig-x","text":"plan"}'):
+            with patch('kiro.streaming_core.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+                events = [e async for e in _process_chunk(
+                    AwsEventStreamParser(), _frame("reasoningContentEvent", payload), None
+                )]
+
+            assert events == [
+                KiroEvent(type="thinking", thinking_content="plan", native=True),
+                KiroEvent(type="thinking", thinking_content="", native=True, signature="sig-x"),
+            ], payload

@@ -108,6 +108,53 @@ def generate_thinking_signature() -> str:
     return f"sig_{uuid.uuid4().hex[:32]}"
 
 
+def _block_signature(native: bool, kiro_signature: Optional[str]) -> Optional[str]:
+    """
+    Choose the signature sent when a streamed thinking block closes.
+
+    Args:
+        native: Whether the block holds Kiro's native reasoning.
+        kiro_signature: Signature Kiro sent for the block, if any.
+
+    Returns:
+        Kiro's signature, a placeholder for a native block Kiro sent none for,
+        or None for fake reasoning (its placeholder went out at block start).
+    """
+    if not native:
+        return None
+    return kiro_signature or generate_thinking_signature()
+
+
+def _close_thinking_block(index: int, signature: Optional[str]) -> List[str]:
+    """
+    Build the SSE events that end a streamed thinking block.
+
+    A block of Kiro's native reasoning starts with an empty signature; Kiro's
+    signature arrives after the reasoning text, so it is sent here as a
+    ``signature_delta`` just before ``content_block_stop``.
+
+    Args:
+        index: Content block index of the thinking block.
+        signature: Kiro's reasoning signature, or None (fake reasoning, whose
+            placeholder signature was already sent at block start).
+
+    Returns:
+        SSE event strings to yield, in order.
+    """
+    events = []
+    if signature:
+        events.append(format_sse_event("content_block_delta", {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "signature_delta", "signature": signature},
+        }))
+    events.append(format_sse_event("content_block_stop", {
+        "type": "content_block_stop",
+        "index": index,
+    }))
+    return events
+
+
 def _extract_cache_usage_fields(usage: Optional[Dict[str, Any]]) -> Dict[str, int]:
     """
     Extract cache token fields from upstream usage (if present).
@@ -306,6 +353,10 @@ async def stream_kiro_to_anthropic(
     
     # Generate signature for thinking block (used if thinking is present)
     thinking_signature = generate_thinking_signature()
+    # Kiro's signature for the open native thinking block (sent when it closes)
+    native_signature: Optional[str] = None
+    # Whether the open thinking block holds native reasoning (needs a signature at close)
+    thinking_block_native = False
     
     # Track context usage for token calculation
     context_usage_percentage: Optional[float] = None
@@ -345,10 +396,9 @@ async def stream_kiro_to_anthropic(
                 # search as native server_tool_use + web_search_tool_result blocks.
                 # The model's continuation follows in new blocks.
                 if thinking_block_started and thinking_block_index is not None:
-                    yield format_sse_event("content_block_stop", {
-                        "type": "content_block_stop",
-                        "index": thinking_block_index
-                    })
+                    for sse_event in _close_thinking_block(thinking_block_index, _block_signature(thinking_block_native, native_signature)):
+                        yield sse_event
+                    native_signature = None
                     thinking_block_started = False
                     current_block_index += 1
                 if text_block_started and text_block_index is not None:
@@ -370,10 +420,9 @@ async def stream_kiro_to_anthropic(
                 
                 # Close thinking block if it was open and we're now getting regular content
                 if thinking_block_started and thinking_block_index is not None:
-                    yield format_sse_event("content_block_stop", {
-                        "type": "content_block_stop",
-                        "index": thinking_block_index
-                    })
+                    for sse_event in _close_thinking_block(thinking_block_index, _block_signature(thinking_block_native, native_signature)):
+                        yield sse_event
+                    native_signature = None
                     thinking_block_started = False
                     current_block_index += 1
                 
@@ -404,19 +453,37 @@ async def stream_kiro_to_anthropic(
             elif event.type == "thinking":
                 thinking_content = event.thinking_content or ""
                 full_thinking_content += thinking_content
+
+                if event.signature:
+                    # Kiro's signature for its native reasoning: attach it to the
+                    # open thinking block (last one wins); never opens a block.
+                    if thinking_block_started:
+                        native_signature = event.signature
+                    continue
                 
                 # Handle thinking content based on mode
                 if FAKE_REASONING_HANDLING == "as_reasoning_content":
                     # Use native Anthropic thinking content blocks
                     if not thinking_block_started:
+                        # Reasoning after text: the text block ends before the
+                        # thinking block starts, so each block keeps its own index.
+                        if text_block_started and text_block_index is not None:
+                            yield format_sse_event("content_block_stop", {
+                                "type": "content_block_stop",
+                                "index": text_block_index
+                            })
+                            text_block_started = False
+                            current_block_index += 1
                         thinking_block_index = current_block_index
+                        thinking_block_native = event.native
                         yield format_sse_event("content_block_start", {
                             "type": "content_block_start",
                             "index": thinking_block_index,
                             "content_block": {
                                 "type": "thinking",
                                 "thinking": "",
-                                "signature": thinking_signature
+                                # Native reasoning gets its signature at block end
+                                "signature": "" if event.native else thinking_signature
                             }
                         })
                         thinking_block_started = True
@@ -435,10 +502,9 @@ async def stream_kiro_to_anthropic(
                     # Include thinking as regular text content
                     # Close thinking block if it was open (shouldn't happen in this mode)
                     if thinking_block_started and thinking_block_index is not None:
-                        yield format_sse_event("content_block_stop", {
-                            "type": "content_block_stop",
-                            "index": thinking_block_index
-                        })
+                        for sse_event in _close_thinking_block(thinking_block_index, _block_signature(thinking_block_native, native_signature)):
+                            yield sse_event
+                        native_signature = None
                         thinking_block_started = False
                         current_block_index += 1
                     
@@ -469,10 +535,9 @@ async def stream_kiro_to_anthropic(
             elif event.type == "tool_use" and event.tool_use:
                 # Close thinking block if open
                 if thinking_block_started and thinking_block_index is not None:
-                    yield format_sse_event("content_block_stop", {
-                        "type": "content_block_stop",
-                        "index": thinking_block_index
-                    })
+                    for sse_event in _close_thinking_block(thinking_block_index, _block_signature(thinking_block_native, native_signature)):
+                        yield sse_event
+                    native_signature = None
                     thinking_block_started = False
                     current_block_index += 1
                 
@@ -557,10 +622,9 @@ async def stream_kiro_to_anthropic(
 
                 # Close an open thinking block before opening the text block.
                 if thinking_block_started and thinking_block_index is not None:
-                    yield format_sse_event("content_block_stop", {
-                        "type": "content_block_stop",
-                        "index": thinking_block_index
-                    })
+                    for sse_event in _close_thinking_block(thinking_block_index, _block_signature(thinking_block_native, native_signature)):
+                        yield sse_event
+                    native_signature = None
                     thinking_block_started = False
                     current_block_index += 1
 
@@ -587,10 +651,9 @@ async def stream_kiro_to_anthropic(
         if bracket_tool_calls:
             # Close thinking block if open
             if thinking_block_started and thinking_block_index is not None:
-                yield format_sse_event("content_block_stop", {
-                    "type": "content_block_stop",
-                    "index": thinking_block_index
-                })
+                for sse_event in _close_thinking_block(thinking_block_index, _block_signature(thinking_block_native, native_signature)):
+                    yield sse_event
+                native_signature = None
                 thinking_block_started = False
                 current_block_index += 1
             
@@ -649,10 +712,9 @@ async def stream_kiro_to_anthropic(
         
         # Close thinking block if still open
         if thinking_block_started and thinking_block_index is not None:
-            yield format_sse_event("content_block_stop", {
-                "type": "content_block_stop",
-                "index": thinking_block_index
-            })
+            for sse_event in _close_thinking_block(thinking_block_index, _block_signature(thinking_block_native, native_signature)):
+                yield sse_event
+            native_signature = None
             current_block_index += 1
         
         # Close text block if still open
@@ -847,7 +909,7 @@ async def collect_anthropic_response(
         content_blocks.append({
             "type": "thinking",
             "thinking": result.thinking_content,
-            "signature": generate_thinking_signature()
+            "signature": result.thinking_signature or generate_thinking_signature()
         })
     
     # Add text block if there's content

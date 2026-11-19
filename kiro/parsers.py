@@ -263,6 +263,12 @@ class AwsEventStreamParser:
         # only emits an event for the exact CONTENT_FILTERED sentinel.
         ('{"stopDetails":', 'stop_metadata'),
         ('{"stopReason":', 'stop_metadata'),
+        # Kiro reasoningContentEvent: the model's reasoning as {"text": ...} deltas,
+        # then one {"signature": ...}. Encrypted {"redactedContent": ...} reasoning
+        # is matched only so it is consumed without producing an event.
+        ('{"text":', 'reasoning'),
+        ('{"signature":', 'reasoning_signature'),
+        ('{"redactedContent":', 'reasoning_redacted'),
     ]
     
     def __init__(self):
@@ -273,6 +279,8 @@ class AwsEventStreamParser:
         self.last_content: Optional[str] = None  # For deduplicating repeating content
         self.current_tool_call: Optional[Dict[str, Any]] = None
         self.tool_calls: List[Dict[str, Any]] = []
+        # Extra events produced by one JSON object (e.g. reasoning text + signature)
+        self._pending_events: List[Dict[str, Any]] = []
     
     def feed(self, chunk: bytes) -> List[Dict[str, Any]]:
         """
@@ -319,6 +327,8 @@ class AwsEventStreamParser:
                 event = self._process_event(data, earliest_type)
                 if event:
                     events.append(event)
+                    events.extend(self._pending_events)
+                    self._pending_events.clear()
             except json.JSONDecodeError:
                 logger.warning(f"Failed to parse JSON: {json_str[:100]}")
         
@@ -352,9 +362,40 @@ class AwsEventStreamParser:
             return {"type": "context_usage", "data": data.get('contextUsagePercentage', 0)}
         elif event_type == 'stop_metadata':
             return self._process_stop_metadata_event(data)
+        elif event_type in ('reasoning', 'reasoning_signature'):
+            return self._process_reasoning_event(data)
+        elif event_type == 'reasoning_redacted':
+            logger.debug("Ignoring redacted reasoning content from Kiro")
+            return None
         
         return None
     
+    def _process_reasoning_event(self, data: dict) -> Optional[Dict[str, Any]]:
+        """
+        Processes a Kiro reasoningContentEvent payload.
+
+        A frame normally carries either ``text`` or ``signature``. When one frame
+        carries both, the text is emitted first and the signature is queued so the
+        next ``feed`` loop iteration returns it (``_pending_events``).
+
+        Args:
+            data: Parsed reasoning JSON, e.g. ``{"text": "..."}``.
+
+        Returns:
+            A ``reasoning`` event, a ``reasoning_signature`` event, or None.
+        """
+        text = data.get('text')
+        signature = data.get('signature')
+        events = []
+        if isinstance(text, str) and text:
+            events.append({"type": "reasoning", "data": text})
+        if isinstance(signature, str) and signature:
+            events.append({"type": "reasoning_signature", "data": signature})
+        if not events:
+            return None
+        self._pending_events.extend(events[1:])
+        return events[0]
+
     def _process_stop_metadata_event(self, data: dict) -> Optional[Dict[str, Any]]:
         """
         Processes a Kiro metadataEvent carrying a terminal stop decision.
@@ -653,6 +694,7 @@ class AwsEventStreamParser:
         """Resets parser state."""
         self.buffer = ""
         self._decoder.reset()
+        self._pending_events = []
         self.last_content = None
         self.current_tool_call = None
         self.tool_calls = []

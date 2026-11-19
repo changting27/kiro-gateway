@@ -84,6 +84,10 @@ class KiroEvent:
             ``kiro.web_search.WebSearchCall``. Emitted between continuation rounds.
         is_first_thinking_chunk: Whether this is the first thinking chunk
         is_last_thinking_chunk: Whether this is the last thinking chunk
+        native: True for reasoning Kiro streamed itself (``reasoningContentEvent``),
+            False for reasoning extracted from ``<thinking>`` tags (fake reasoning)
+        signature: Kiro's reasoning signature (native thinking events only; the
+            event then carries no text)
     """
     type: str
     content: Optional[str] = None
@@ -95,6 +99,8 @@ class KiroEvent:
     web_search: Optional[Any] = None
     is_first_thinking_chunk: bool = False
     is_last_thinking_chunk: bool = False
+    native: bool = False
+    signature: Optional[str] = None
 
 
 @dataclass
@@ -105,6 +111,7 @@ class StreamResult:
     Attributes:
         content: Full text content
         thinking_content: Full thinking/reasoning content
+        thinking_signature: Last reasoning signature Kiro sent, or None
         tool_calls: List of tool calls
         usage: Usage information
         context_usage_percentage: Context usage percentage from Kiro API
@@ -117,6 +124,7 @@ class StreamResult:
     """
     content: str = ""
     thinking_content: str = ""
+    thinking_signature: Optional[str] = None
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
@@ -434,6 +442,19 @@ async def _process_chunk(
         elif event["type"] == "refusal":
             yield KiroEvent(type="refusal", refusal=event["data"])
 
+        elif event["type"] == "reasoning":
+            # Kiro's native reasoning is shown only as a separate reasoning field.
+            # The other modes would put it into the answer text, where it has no
+            # tags to pass through or strip, so it is dropped there.
+            if FAKE_REASONING_HANDLING == "as_reasoning_content":
+                yield KiroEvent(type="thinking", thinking_content=event["data"], native=True)
+
+        elif event["type"] == "reasoning_signature":
+            if FAKE_REASONING_HANDLING == "as_reasoning_content":
+                yield KiroEvent(
+                    type="thinking", thinking_content="", native=True, signature=event["data"]
+                )
+
 
 # ==================================================================================================
 # Full Response Collection
@@ -478,7 +499,12 @@ async def collect_stream_to_result(
             full_content_for_bracket_tools += event.content
         elif event.type == "thinking" and event.thinking_content:
             result.thinking_content += event.thinking_content
-            full_content_for_bracket_tools += event.thinking_content
+            # Native reasoning is not the answer: like streaming, bracket tool
+            # calls are only taken from text the model wrote as output
+            if not event.native:
+                full_content_for_bracket_tools += event.thinking_content
+        elif event.type == "thinking" and event.signature:
+            result.thinking_signature = event.signature
         elif event.type == "tool_use" and event.tool_use:
             result.tool_calls.append(event.tool_use)
         elif event.type == "usage" and event.usage:

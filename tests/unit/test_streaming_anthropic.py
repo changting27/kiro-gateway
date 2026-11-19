@@ -1854,3 +1854,244 @@ class TestAnthropicToolNameRestoration:
         tool_blocks = [b for b in result["content"] if b.get("type") == "tool_use"]
         assert len(tool_blocks) == 1
         assert tool_blocks[0]["name"] == self.LONG
+
+
+# ==================================================================================================
+# Native reasoning: real Kiro signature on thinking blocks
+# ==================================================================================================
+
+def _sse_events(frames: list) -> list:
+    """Parse ``event:``/``data:`` SSE frames into ``(event_type, data)`` pairs."""
+    parsed = []
+    for frame in frames:
+        lines = frame.strip().splitlines()
+        event_type = lines[0][len("event: "):]
+        data = json.loads(lines[1][len("data: "):])
+        parsed.append((event_type, data))
+    return parsed
+
+
+def _native(text: str = "", signature: str = None) -> KiroEvent:
+    """Build a native (Kiro reasoningContentEvent) thinking event."""
+    return KiroEvent(type="thinking", thinking_content=text, native=True, signature=signature)
+
+
+async def _stream(events: list, mock_response, mock_model_cache, mock_auth_manager) -> list:
+    """Run stream_kiro_to_anthropic over fixed KiroEvents and return parsed SSE events."""
+    async def fake_parse(*args, **kwargs):
+        for event in events:
+            yield event
+
+    frames = []
+    with patch('kiro.streaming_anthropic.parse_kiro_stream', fake_parse), \
+         patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]), \
+         patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+        async for frame in stream_kiro_to_anthropic(
+            mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+        ):
+            frames.append(frame)
+    return _sse_events(frames)
+
+
+def _block_events(parsed: list) -> list:
+    """Keep only content-block events as compact tuples."""
+    compact = []
+    for event_type, data in parsed:
+        if event_type == "content_block_start":
+            compact.append(("start", data["index"], data["content_block"]["type"]))
+        elif event_type == "content_block_delta":
+            delta = data["delta"]
+            value = delta.get("thinking", delta.get("text", delta.get("signature", delta.get("partial_json"))))
+            compact.append(("delta", data["index"], delta["type"], value))
+        elif event_type == "content_block_stop":
+            compact.append(("stop", data["index"]))
+    return compact
+
+
+class TestNativeThinkingSignature:
+    """Anthropic thinking blocks carry Kiro's real reasoning signature."""
+
+    @pytest.mark.asyncio
+    async def test_streaming_sends_real_signature_before_block_stop(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Native reasoning, its signature, then the answer.
+        Goal: The thinking block ends with a signature_delta carrying Kiro's signature.
+        """
+        parsed = await _stream(
+            [_native("abc"), _native(signature="sig-test-0001"), KiroEvent(type="content", content="Done.")],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        starts = [d for t, d in parsed if t == "content_block_start" and d["content_block"]["type"] == "thinking"]
+        assert starts[0]["content_block"]["signature"] == ""
+        assert _block_events(parsed) == [
+            ("start", 0, "thinking"),
+            ("delta", 0, "thinking_delta", "abc"),
+            ("delta", 0, "signature_delta", "sig-test-0001"),
+            ("stop", 0),
+            ("start", 1, "text"),
+            ("delta", 1, "text_delta", "Done."),
+            ("stop", 1),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_streaming_reasoning_then_tool_use(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Native reasoning and signature followed directly by a tool call (no text).
+        Goal: Signature and thinking stop come before the tool block starts.
+        """
+        tool = {"id": "toolu_test1", "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}
+        parsed = await _stream(
+            [_native("plan"), _native(signature="sig-test-0001"), KiroEvent(type="tool_use", tool_use=tool)],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        assert _block_events(parsed)[:5] == [
+            ("start", 0, "thinking"),
+            ("delta", 0, "thinking_delta", "plan"),
+            ("delta", 0, "signature_delta", "sig-test-0001"),
+            ("stop", 0),
+            ("start", 1, "tool_use"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_streaming_signature_without_reasoning_text_opens_no_block(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: A signature arrives with no reasoning text before it.
+        Goal: No empty thinking block is opened.
+        """
+        parsed = await _stream(
+            [_native(signature="sig-test-0001"), KiroEvent(type="content", content="Done.")],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        assert _block_events(parsed) == [
+            ("start", 0, "text"),
+            ("delta", 0, "text_delta", "Done."),
+            ("stop", 0),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_streaming_last_signature_wins(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Two signatures arrive before the thinking block closes.
+        Goal: One signature_delta, with the last value.
+        """
+        parsed = await _stream(
+            [_native("a"), _native(signature="sig-first"), _native(signature="sig-second"),
+             KiroEvent(type="content", content="Done.")],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        signatures = [e for e in _block_events(parsed) if e[0] == "delta" and e[2] == "signature_delta"]
+        assert signatures == [("delta", 0, "signature_delta", "sig-second")]
+
+    @pytest.mark.asyncio
+    async def test_streaming_signature_at_end_of_stream(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: The stream ends right after reasoning and its signature.
+        Goal: The block still gets its signature before the final stop.
+        """
+        parsed = await _stream(
+            [_native("only thinking"), _native(signature="sig-test-0001")],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        assert _block_events(parsed) == [
+            ("start", 0, "thinking"),
+            ("delta", 0, "thinking_delta", "only thinking"),
+            ("delta", 0, "signature_delta", "sig-test-0001"),
+            ("stop", 0),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_streaming_fake_thinking_keeps_placeholder(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Fake (tag-extracted) thinking, not native.
+        Goal: Unchanged behaviour: placeholder signature at block start, no signature_delta.
+        """
+        parsed = await _stream(
+            [KiroEvent(type="thinking", thinking_content="hmm"), KiroEvent(type="content", content="Done.")],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        starts = [d for t, d in parsed if t == "content_block_start" and d["content_block"]["type"] == "thinking"]
+        assert starts[0]["content_block"]["signature"].startswith("sig_")
+        assert not [e for e in _block_events(parsed) if e[0] == "delta" and e[2] == "signature_delta"]
+
+    @pytest.mark.asyncio
+    async def test_nonstreaming_uses_real_signature(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Collected result with native reasoning and a Kiro signature.
+        Goal: The thinking block carries that signature.
+        """
+        result = StreamResult(content="Done.", thinking_content="abc", thinking_signature="sig-test-0001")
+
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=result), \
+             patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            body = await collect_anthropic_response(
+                mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+            )
+
+        assert body["content"][0] == {"type": "thinking", "thinking": "abc", "signature": "sig-test-0001"}
+
+    @pytest.mark.asyncio
+    async def test_nonstreaming_without_signature_uses_placeholder(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Collected thinking with no Kiro signature (fake reasoning).
+        Goal: The placeholder signature is used, as before.
+        """
+        result = StreamResult(content="Done.", thinking_content="abc")
+
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=result), \
+             patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            body = await collect_anthropic_response(
+                mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+            )
+
+        assert body["content"][0]["signature"].startswith("sig_")
+
+
+class TestNativeThinkingFixes:
+    """Regressions found in review of native reasoning output."""
+
+    @pytest.mark.asyncio
+    async def test_reasoning_after_text_closes_text_block_first(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Text, then native reasoning, then more text, in one response.
+        Goal: Every block gets its own index and is closed before the next one starts.
+        """
+        parsed = await _stream(
+            [KiroEvent(type="content", content="Part one. "), _native("late"),
+             _native(signature="sig-late"), KiroEvent(type="content", content="Part two.")],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        assert _block_events(parsed) == [
+            ("start", 0, "text"),
+            ("delta", 0, "text_delta", "Part one. "),
+            ("stop", 0),
+            ("start", 1, "thinking"),
+            ("delta", 1, "thinking_delta", "late"),
+            ("delta", 1, "signature_delta", "sig-late"),
+            ("stop", 1),
+            ("start", 2, "text"),
+            ("delta", 2, "text_delta", "Part two."),
+            ("stop", 2),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_native_block_without_kiro_signature_gets_placeholder(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Native reasoning with no signature frame before the answer.
+        Goal: The block still ends with a non-empty (placeholder) signature.
+        """
+        parsed = await _stream(
+            [_native("abc"), KiroEvent(type="content", content="Done.")],
+            mock_response, mock_model_cache, mock_auth_manager,
+        )
+
+        signatures = [e for e in _block_events(parsed) if e[0] == "delta" and e[2] == "signature_delta"]
+        assert len(signatures) == 1
+        assert signatures[0][1] == 0
+        assert signatures[0][3].startswith("sig_")

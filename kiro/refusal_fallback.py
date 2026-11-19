@@ -223,14 +223,21 @@ def is_output_event(event: Any) -> bool:
         event: A ``streaming_core.KiroEvent``.
 
     Returns:
-        True for non-empty text or thinking, tool use, web search and unknown
-        events; False for usage, context usage, refusal and empty deltas.
+        True for non-empty text, fake (tag-extracted) thinking, tool use, web
+        search and unknown events; False for usage, context usage, refusal,
+        Kiro's native reasoning and empty deltas.
     """
     if event.type in NON_OUTPUT_EVENT_TYPES:
         return False
     if event.type == "content":
         return bool(event.content)
     if event.type == "thinking":
+        # Kiro's native reasoning is held with the refusal decision: a refusal
+        # after it can still fall back, and the refused model's reasoning is not
+        # shown when another model answers. Fake (<thinking> tag) reasoning is
+        # model output.
+        if getattr(event, "native", False):
+            return False
         return bool(event.thinking_content)
     if event.type == "tool_use":
         return bool(event.tool_use)

@@ -309,8 +309,13 @@ class TestIsOutputEvent:
             KiroEvent(type="content", content=None),
             KiroEvent(type="thinking", thinking_content=""),
             KiroEvent(type="tool_use", tool_use=None),
+            KiroEvent(type="thinking", thinking_content="hmm", native=True),
+            KiroEvent(type="thinking", thinking_content="", native=True, signature="sig-test-0001"),
         ],
-        ids=["usage", "context", "refusal", "empty-text", "none-text", "empty-thinking", "empty-tool"],
+        ids=[
+            "usage", "context", "refusal", "empty-text", "none-text", "empty-thinking", "empty-tool",
+            "native-reasoning", "native-signature",
+        ],
     )
     def test_non_output_events(self, event: KiroEvent) -> None:
         """What it does: metadata and empty deltas do not release the response."""
