@@ -1624,6 +1624,49 @@ class TestThinkingSignatureRetry:
         assert "reasoningContent" in json.dumps(payload), "caller's payload must not be mutated"
 
     @pytest.mark.asyncio
+    async def test_later_sends_on_the_same_client_skip_rejected_reasoning(self, mock_auth_manager_for_http) -> None:
+        """
+        What it does: After a stripped retry succeeds, the same client sends another payload with reasoning
+                      (a first-token retry or a web-search continuation of the same client request).
+        Purpose: The later send goes out once, already without reasoning, instead of paying a second 400.
+        """
+        sent = []
+        responses = [
+            self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"}),
+            self._response(200),
+            self._response(200),
+        ]
+
+        async def request(method, url, **kwargs):
+            sent.append(json.loads(kwargs["content"]))
+            return responses.pop(0)
+
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(side_effect=request)
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        payload = self._payload()
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_generation_headers", return_value={}):
+            await http_client.request_with_retry("POST", "https://api.example.com/generate", payload)
+            second = await http_client.request_with_retry("POST", "https://api.example.com/generate", payload)
+
+        assert second.status_code == 200
+        assert len(sent) == 3
+        assert "reasoningContent" not in json.dumps(sent[2])
+        assert "reasoningContent" in json.dumps(payload), "caller's payload must not be mutated"
+
+    @pytest.mark.asyncio
+    async def test_new_client_still_sends_reasoning(self, mock_auth_manager_for_http) -> None:
+        """What it does: the rejection is remembered per client (one client request), not globally."""
+        first = KiroHttpClient(mock_auth_manager_for_http)
+        first._reasoning_rejected = True
+
+        response, sent, _ = await self._send(mock_auth_manager_for_http, [self._response(200)], self._payload())
+
+        assert response.status_code == 200
+        assert "reasoningContent" in json.dumps(sent[0])
+
+    @pytest.mark.asyncio
     async def test_second_signature_error_is_returned(self, mock_auth_manager_for_http) -> None:
         """What it does: the stripped retry also fails; the final 400 is returned, no third send."""
         first = self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"})

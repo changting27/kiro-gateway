@@ -904,8 +904,23 @@ async def collect_anthropic_response(
     # Build content blocks
     content_blocks = []
     
+    # With gateway web searches, Kiro's native reasoning goes before the output of
+    # its own round (as in streaming), so each block keeps its own signature.
+    rounds_by_index: Dict[int, List[Dict[str, Any]]] = {}
+    per_round = bool(
+        result.web_searches and result.native_rounds
+        and FAKE_REASONING_HANDLING == "as_reasoning_content"
+    )
+    if per_round:
+        for native_round in result.native_rounds:
+            rounds_by_index.setdefault(native_round["round"], []).append({
+                "type": "thinking",
+                "thinking": native_round["text"],
+                "signature": native_round["signature"] or generate_thinking_signature(),
+            })
+
     # Add thinking block FIRST if there's thinking content and mode is as_reasoning_content
-    if result.thinking_content and FAKE_REASONING_HANDLING == "as_reasoning_content":
+    if result.thinking_content and FAKE_REASONING_HANDLING == "as_reasoning_content" and not per_round:
         content_blocks.append({
             "type": "thinking",
             "thinking": result.thinking_content,
@@ -918,7 +933,20 @@ async def collect_anthropic_response(
     if result.thinking_content and FAKE_REASONING_HANDLING == "include_as_text":
         text_content = result.thinking_content + text_content
     
-    if result.web_searches:
+    if per_round:
+        # Round k: its reasoning, the text written in it, then the k-th search.
+        prefix_length = len(text_content) - len(result.content)
+        segments = split_text_at_offsets(
+            text_content, [offset + prefix_length for offset, _ in result.web_searches]
+        )
+        calls = [call for _, call in result.web_searches]
+        for index, segment in enumerate(segments):
+            content_blocks.extend(rounds_by_index.get(index, []))
+            if segment:
+                content_blocks.append({"type": "text", "text": segment})
+            if index < len(calls):
+                content_blocks.extend(_web_search_blocks(calls[index]))
+    elif result.web_searches:
         # Interleave gateway searches with the text written before and after them.
         offsets, groups = group_web_searches(result.web_searches)
         prefix_length = len(text_content) - len(result.content)

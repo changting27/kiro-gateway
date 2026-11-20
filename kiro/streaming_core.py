@@ -112,6 +112,8 @@ class StreamResult:
         content: Full text content
         thinking_content: Full thinking/reasoning content
         thinking_signature: Last reasoning signature Kiro sent, or None
+        native_rounds: Kiro's native reasoning per web-search round, in order:
+            ``{"round": <searches before it>, "text": ..., "signature": ... or None}``
         tool_calls: List of tool calls
         usage: Usage information
         context_usage_percentage: Context usage percentage from Kiro API
@@ -125,6 +127,7 @@ class StreamResult:
     content: str = ""
     thinking_content: str = ""
     thinking_signature: Optional[str] = None
+    native_rounds: List[Dict[str, Any]] = field(default_factory=list)
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     usage: Optional[Dict[str, Any]] = None
     context_usage_percentage: Optional[float] = None
@@ -503,8 +506,12 @@ async def collect_stream_to_result(
             # calls are only taken from text the model wrote as output
             if not event.native:
                 full_content_for_bracket_tools += event.thinking_content
+            else:
+                _add_native_round_text(result, event.thinking_content)
         elif event.type == "thinking" and event.signature:
             result.thinking_signature = event.signature
+            if event.native:
+                _set_native_round_signature(result, event.signature)
         elif event.type == "tool_use" and event.tool_use:
             result.tool_calls.append(event.tool_use)
         elif event.type == "usage" and event.usage:
@@ -520,6 +527,38 @@ async def collect_stream_to_result(
         result.tool_calls = deduplicate_tool_calls(result.tool_calls + bracket_tool_calls)
     
     return result
+
+
+def _add_native_round_text(result: StreamResult, text: str) -> None:
+    """
+    Append native reasoning text to the current web-search round.
+
+    The round is the number of gateway web searches seen so far, so reasoning
+    from a continuation response starts a new round.
+
+    Args:
+        result: Collection result being built.
+        text: Reasoning text delta.
+    """
+    current = len(result.web_searches)
+    if result.native_rounds and result.native_rounds[-1]["round"] == current:
+        result.native_rounds[-1]["text"] += text
+    else:
+        result.native_rounds.append({"round": current, "text": text, "signature": None})
+
+
+def _set_native_round_signature(result: StreamResult, signature: str) -> None:
+    """
+    Attach Kiro's signature to the current round's reasoning (last one wins).
+
+    A signature with no reasoning text in the current round is not attached.
+
+    Args:
+        result: Collection result being built.
+        signature: Reasoning signature.
+    """
+    if result.native_rounds and result.native_rounds[-1]["round"] == len(result.web_searches):
+        result.native_rounds[-1]["signature"] = signature
 
 
 # ==================================================================================================

@@ -14,7 +14,9 @@ These tests drive the full FastAPI app (routes, shared executor, real
 Only the HTTP transport is mocked. For OpenAI Chat, OpenAI Responses and Anthropic
 Messages in streaming and non-streaming modes, they assert that:
 
-* with the flag on, only Anthropic requests carry reasoningContent upstream;
+* with the flag on, only Anthropic requests carry reasoningContent upstream (the
+  OpenAI rows guard against regressions: those converters drop reasoning by
+  design, since their clients send no signatures);
 * with the flag off, no request does;
 * a signature rejection leads to one retry without reasoning and a normal 200.
 
@@ -135,7 +137,6 @@ def _kiro_transport(responses: List[tuple]) -> Iterator[List[Dict[str, Any]]]:
     transport.is_closed = False
     transport.build_request = Mock(side_effect=build_request)
     transport.send = AsyncMock(side_effect=make_response)
-    transport.request = AsyncMock(side_effect=lambda method, url, **kwargs: (build_request(method, url, **kwargs), make_response())[1])
     with patch.object(KiroHttpClient, "_get_client", new=AsyncMock(return_value=transport)), \
          patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock):
         yield sent

@@ -108,6 +108,10 @@ class KiroHttpClient:
         self._shared_client = shared_client
         self._owns_client = shared_client is None
         self.client: Optional[httpx.AsyncClient] = shared_client
+        # Set when Kiro rejected the replayed reasoning on this client. The
+        # client serves one client request (first-token retries and web-search
+        # continuations reuse it), so later sends drop the reasoning up front.
+        self._reasoning_rejected = False
     
     async def _get_client(self, stream: bool = False) -> httpx.AsyncClient:
         """
@@ -294,6 +298,11 @@ class KiroHttpClient:
         last_error_info: Optional[NetworkErrorInfo] = None
         is_generation = isinstance(json_data, dict) and "conversationState" in json_data
         signature_retry_used = False
+        if is_generation and self._reasoning_rejected:
+            stripped = copy.deepcopy(json_data)
+            if strip_reasoning(stripped):
+                logger.debug("Sending without replayed reasoning (rejected earlier in this request)")
+                json_data = stripped
 
         # The signature retry is one extra send on top of the usual budgets: it
         # does not advance ``attempt``, so 403/429/5xx/INVALID_MODEL_ID retries
@@ -343,6 +352,7 @@ class KiroHttpClient:
                         stripped = copy.deepcopy(json_data)
                         if strip_reasoning(stripped):
                             signature_retry_used = True
+                            self._reasoning_rejected = True
                             logger.warning(
                                 "Kiro rejected the replayed reasoning (THINKING_SIGNATURE_INVALID); "
                                 "retrying once without it"

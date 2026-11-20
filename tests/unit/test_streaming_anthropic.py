@@ -2095,3 +2095,60 @@ class TestNativeThinkingFixes:
         assert len(signatures) == 1
         assert signatures[0][1] == 0
         assert signatures[0][3].startswith("sig_")
+
+
+class TestNativeThinkingWithWebSearch:
+    """Non-streaming Anthropic puts each round's native reasoning before that round's output."""
+
+    @pytest.mark.asyncio
+    async def test_one_thinking_block_per_round(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Two rounds around a gateway web search, each with Kiro reasoning and a signature.
+        Goal: thinking(t0, s0), text, search blocks, thinking(t1, s1), text: the order streaming sends.
+        """
+        from kiro.web_search import WebSearchCall
+
+        call = WebSearchCall(tool_use_id="tu-1", server_tool_use_id="srvtoolu_1", query="q",
+                             results=None, error_code="unavailable", summary="SUMMARY")
+        result = StreamResult(
+            content="A B", thinking_content="t0t1", thinking_signature="s1",
+            web_searches=[(2, call)],
+            native_rounds=[{"round": 0, "text": "t0", "signature": "s0"},
+                           {"round": 1, "text": "t1", "signature": "s1"}],
+        )
+
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=result), \
+             patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            body = await collect_anthropic_response(
+                mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+            )
+
+        shape = [(b["type"], b.get("thinking") or b.get("text"), b.get("signature")) for b in body["content"]]
+        assert shape == [
+            ("thinking", "t0", "s0"),
+            ("text", "A ", None),
+            ("server_tool_use", None, None),
+            ("web_search_tool_result", None, None),
+            ("thinking", "t1", "s1"),
+            ("text", "B", None),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_round_without_signature_gets_placeholder(self, mock_response, mock_model_cache, mock_auth_manager):
+        """What it does: a round whose reasoning had no Kiro signature still gets a non-empty signature."""
+        from kiro.web_search import WebSearchCall
+
+        call = WebSearchCall(tool_use_id="tu-1", server_tool_use_id="srvtoolu_1", query="q",
+                             results=None, error_code="unavailable", summary="SUMMARY")
+        result = StreamResult(content="A B", thinking_content="t0", web_searches=[(2, call)],
+                              native_rounds=[{"round": 1, "text": "t0", "signature": None}])
+
+        with patch('kiro.streaming_anthropic.collect_stream_to_result', return_value=result), \
+             patch('kiro.streaming_anthropic.FAKE_REASONING_HANDLING', 'as_reasoning_content'):
+            body = await collect_anthropic_response(
+                mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+            )
+
+        thinking = [b for b in body["content"] if b["type"] == "thinking"]
+        assert len(thinking) == 1 and thinking[0]["signature"].startswith("sig_")
+        assert [b["type"] for b in body["content"]][:3] == ["text", "server_tool_use", "web_search_tool_result"]

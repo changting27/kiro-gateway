@@ -2259,3 +2259,56 @@ class TestReasoningReplay:
         users = [e["userInputMessage"]["content"] for e in payload["conversationState"]["history"]
                  if "userInputMessage" in e]
         assert any(u.startswith("question 0") for u in users), "no conversation turn trimmed"
+
+    def test_web_search_rounds_replay_their_own_reasoning(self):
+        """
+        What it does: An assistant turn as the gateway returns it after a web search (both modes):
+                      thinking t0, text, server_tool_use + result, thinking t1, text.
+        Purpose: Each history segment carries its own round's reasoning and signature.
+        """
+        content = [
+            {"type": "thinking", "thinking": "search first", "signature": "sig-round-zero"},
+            {"type": "text", "text": "Let me check. "},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "q"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1",
+             "content": [{"type": "web_search_result", "url": "https://example.com", "title": "t",
+                          "encrypted_content": "x", "page_age": None}]},
+            {"type": "thinking", "thinking": "now answer", "signature": "sig-round-one"},
+            {"type": "text", "text": "Answer."},
+        ]
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5", max_tokens=1024, tools=[_BASH_TOOL],
+            messages=[
+                AnthropicMessage(role="user", content="question"),
+                AnthropicMessage(role="assistant", content=content),
+                AnthropicMessage(role="user", content="thanks"),
+            ],
+        )
+
+        with patch("kiro.config.WEB_SEARCH_ENABLED", True):
+            entries = _assistant_entries(_to_kiro(request, replay=True))
+
+        reasoning = [e.get("reasoningContent", {}).get("reasoningText") for e in entries]
+        assert {"text": "search first", "signature": "sig-round-zero"} in reasoning
+        assert {"text": "now answer", "signature": "sig-round-one"} in reasoning
+
+    def test_trailing_assistant_message_reasoning_is_not_replayed(self):
+        """
+        What it does: The request ends with an assistant message that has signed thinking.
+        Purpose: Only history turns Kiro produced earlier are replayed; the trailing turn is not.
+        """
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5", max_tokens=1024, tools=[_BASH_TOOL],
+            messages=[
+                AnthropicMessage(role="user", content="q"),
+                AnthropicMessage(role="assistant", content=[
+                    {"type": "thinking", "thinking": "draft", "signature": _REAL_SIG},
+                    {"type": "text", "text": "Partial"},
+                ]),
+            ],
+        )
+
+        payload = _to_kiro(request, replay=True)
+
+        assert "reasoningContent" not in json.dumps(payload)
+

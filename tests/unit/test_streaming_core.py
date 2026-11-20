@@ -2476,3 +2476,51 @@ class TestNativeReasoningFixes:
                 KiroEvent(type="thinking", thinking_content="plan", native=True),
                 KiroEvent(type="thinking", thinking_content="", native=True, signature="sig-x"),
             ], payload
+
+
+class TestNativeReasoningRounds:
+    """Non-streaming collection keeps native reasoning per web-search round."""
+
+    @pytest.mark.asyncio
+    async def test_rounds_split_at_web_searches(self, mock_response):
+        """
+        What it does: Reasoning, text, a gateway web search, then the continuation reasons and answers.
+        Goal: Each round keeps its own reasoning text and signature, as streaming does.
+        """
+        call = object()
+        events = [
+            KiroEvent(type="thinking", thinking_content="t0", native=True),
+            KiroEvent(type="thinking", thinking_content="", native=True, signature="s0"),
+            KiroEvent(type="content", content="A "),
+            KiroEvent(type="web_search", web_search=call),
+            KiroEvent(type="thinking", thinking_content="t1", native=True),
+            KiroEvent(type="thinking", thinking_content="", native=True, signature="s1"),
+            KiroEvent(type="content", content="B"),
+        ]
+
+        async def fake_iter(*args, **kwargs):
+            for event in events:
+                yield event
+
+        with patch("kiro.web_search.iter_kiro_events", fake_iter):
+            result = await collect_stream_to_result(mock_response, first_token_timeout=5)
+
+        assert result.native_rounds == [
+            {"round": 0, "text": "t0", "signature": "s0"},
+            {"round": 1, "text": "t1", "signature": "s1"},
+        ]
+        assert result.thinking_content == "t0t1"
+        assert result.thinking_signature == "s1"
+
+    @pytest.mark.asyncio
+    async def test_fake_thinking_is_not_a_native_round(self, mock_response):
+        """What it does: tag-extracted (fake) thinking does not create native rounds."""
+        async def fake_iter(*args, **kwargs):
+            yield KiroEvent(type="thinking", thinking_content="fake")
+            yield KiroEvent(type="content", content="x")
+
+        with patch("kiro.web_search.iter_kiro_events", fake_iter):
+            result = await collect_stream_to_result(mock_response, first_token_timeout=5)
+
+        assert result.native_rounds == []
+        assert result.thinking_content == "fake"
