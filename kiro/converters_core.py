@@ -45,6 +45,8 @@ from kiro.config import (
     AUTO_TRIM_PAYLOAD,
 )
 from kiro.payload_guards import check_payload_size, trim_payload_to_limit
+from kiro import config as kiro_config
+from kiro.reasoning_replay import cap_reasoning
 from kiro.tool_names import normalize_tool_name
 from kiro import client_profile
 
@@ -124,7 +126,10 @@ def _history_user_message(content: str, model_id: str) -> Dict[str, Any]:
 
 
 def _history_assistant_message(
-    content: str, tool_uses: List[Dict[str, Any]], model_response: bool = True
+    content: str,
+    tool_uses: List[Dict[str, Any]],
+    model_response: bool = True,
+    reasoning: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
     Build an ``assistantResponseMessage`` history entry.
@@ -134,6 +139,8 @@ def _history_assistant_message(
         tool_uses: Tool uses in Kiro format.
         model_response: False for the synthetic system-prompt acknowledgement,
             which kiro-cli sends without a ``messageId``.
+        reasoning: Kiro reasoning to replay (``{"text", "signature"}``), sent as
+            ``reasoningContent.reasoningText`` like kiro-cli does.
 
     Returns:
         assistantResponseMessage dict (with ``messageId`` for model responses in
@@ -145,6 +152,8 @@ def _history_assistant_message(
     message["content"] = content if content else assistant_fallback_content(bool(tool_uses))
     if tool_uses:
         message["toolUses"] = tool_uses
+    if reasoning:
+        message["reasoningContent"] = {"reasoningText": dict(reasoning)}
     return message
 
 
@@ -196,12 +205,15 @@ class UnifiedMessage:
         tool_results: List of tool results (for user messages with tool responses)
         images: List of images in unified format (for multimodal user messages)
                 Format: [{"media_type": "image/jpeg", "data": "base64..."}]
+        reasoning: Kiro reasoning to replay for an assistant message,
+                ``{"text": ..., "signature": ...}`` (REASONING_REPLAY only)
     """
     role: str
     content: Any = ""
     tool_calls: Optional[List[Dict[str, Any]]] = None
     tool_results: Optional[List[Dict[str, Any]]] = None
     images: Optional[List[Dict[str, Any]]] = None
+    reasoning: Optional[Dict[str, str]] = None
 
 
 @dataclass
@@ -1127,7 +1139,8 @@ def strip_all_tool_content(messages: List[UnifiedMessage]) -> Tuple[List[Unified
             content = "\n\n".join(content_parts) if content_parts else EMPTY_CONTENT_PLACEHOLDER
             
             # Create a copy of the message without tool content but with text representation
-            # IMPORTANT: Preserve images from the original message (e.g., screenshots from MCP tools)
+            # IMPORTANT: Preserve images from the original message (e.g., screenshots from MCP tools).
+            # Replayed reasoning is not kept: the turn no longer matches what Kiro signed.
             cleaned_msg = UnifiedMessage(
                 role=msg.role,
                 content=content,
@@ -1216,7 +1229,8 @@ def ensure_assistant_before_tool_results(messages: List[UnifiedMessage]) -> Tupl
                     content=new_content,
                     tool_calls=msg.tool_calls,
                     tool_results=None,  # Remove orphaned tool_results (now in text)
-                    images=msg.images
+                    images=msg.images,
+                    reasoning=msg.reasoning,
                 )
                 result.append(cleaned_msg)
                 converted_any_tool_results = True
@@ -1269,6 +1283,11 @@ def merge_adjacent_messages(messages: List[UnifiedMessage]) -> List[UnifiedMessa
                 last.content = f"{last_text}\n{current_text}"
             
             # Merge tool_calls for assistant messages
+            # Merged assistant turns keep one reasoning record, the latest
+            # (kiro-cli also keeps one per assistant message)
+            if msg.role == "assistant" and msg.reasoning:
+                last.reasoning = msg.reasoning
+
             if msg.role == "assistant" and msg.tool_calls:
                 if last.tool_calls is None:
                     last.tool_calls = []
@@ -1537,7 +1556,9 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
         elif msg.role == "assistant":
             content = extract_text_content(msg.content)
             tool_uses = extract_tool_uses_from_message(msg.content, msg.tool_calls)
-            history.append({"assistantResponseMessage": _history_assistant_message(content, tool_uses)})
+            history.append({"assistantResponseMessage": _history_assistant_message(
+                content, tool_uses, reasoning=msg.reasoning
+            )})
     
     return history
 
@@ -1749,6 +1770,20 @@ def build_kiro_payload(
     # Add profileArn
     if profile_arn:
         payload["profileArn"] = profile_arn
+
+    # Replayed reasoning must not push the request past its size budget. With
+    # auto-trim on, reasoning goes before any conversation turn is trimmed.
+    if kiro_config.REASONING_REPLAY:
+        reasoning_limit = kiro_config.REASONING_REPLAY_MAX_PAYLOAD_BYTES
+        if AUTO_TRIM_PAYLOAD:
+            reasoning_limit = min(reasoning_limit, KIRO_MAX_PAYLOAD_BYTES)
+        dropped = cap_reasoning(payload, reasoning_limit, kiro_config.REASONING_REPLAY_MAX_GROWTH)
+        if dropped:
+            logger.info(
+                f"Dropped replayed reasoning from {dropped} history entries "
+                f"(limits: {reasoning_limit} bytes, "
+                f"+{kiro_config.REASONING_REPLAY_MAX_GROWTH:.0%} growth)"
+            )
 
     # Payload size guard — auto-trim if enabled
     if AUTO_TRIM_PAYLOAD:

@@ -1560,3 +1560,241 @@ class TestKiroHttpClientClientProfileHeaders:
         headers = transport.build_request.call_args.kwargs["headers"]
         assert "KiroIDE" in headers["User-Agent"]
         assert headers["x-amzn-kiro-agent-mode"] == "vibe"
+
+
+class TestThinkingSignatureRetry:
+    """A THINKING_SIGNATURE_INVALID 400 is retried once without the replayed reasoning."""
+
+    @staticmethod
+    def _response(status_code: int, body: object = None) -> AsyncMock:
+        """Build a mock HTTP response with a JSON body."""
+        response = AsyncMock(spec=httpx.Response)
+        response.status_code = status_code
+        response.aread = AsyncMock(return_value=json.dumps(body).encode("utf-8") if body is not None else b"")
+        response.aclose = AsyncMock()
+        return response
+
+    @staticmethod
+    def _payload(with_reasoning: bool = True) -> dict:
+        """A generation payload whose history may carry replayed reasoning."""
+        assistant = {"content": "ok"}
+        if with_reasoning:
+            assistant["reasoningContent"] = {"reasoningText": {"text": "plan", "signature": "sig-real"}}
+        return {"conversationState": {
+            "history": [{"userInputMessage": {"content": "q"}}, {"assistantResponseMessage": assistant}],
+            "currentMessage": {"userInputMessage": {"content": "next"}},
+        }}
+
+    async def _send(self, auth, responses: list, payload: dict):
+        """Send one generation request through request_with_retry; return (response, bodies sent)."""
+        sent = []
+
+        async def request(method, url, **kwargs):
+            sent.append(json.loads(kwargs["content"]))
+            return responses.pop(0)
+
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(side_effect=request)
+        http_client = KiroHttpClient(auth)
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_generation_headers", return_value={}), \
+             patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            response = await http_client.request_with_retry("POST", "https://api.example.com/generate", payload)
+        return response, sent, sleep
+
+    @pytest.mark.asyncio
+    async def test_retries_once_without_reasoning(self, mock_auth_manager_for_http) -> None:
+        """
+        What it does: Kiro rejects the replayed reasoning, then accepts the stripped request.
+        Purpose: The client gets the 200; the retry carries no reasoningContent; no token refresh.
+        """
+        invalid = self._response(400, {"message": "bad signature", "reason": "THINKING_SIGNATURE_INVALID"})
+        success = self._response(200)
+        payload = self._payload()
+
+        response, sent, sleep = await self._send(mock_auth_manager_for_http, [invalid, success], payload)
+
+        assert response is success
+        assert len(sent) == 2
+        assert "reasoningContent" in json.dumps(sent[0])
+        assert "reasoningContent" not in json.dumps(sent[1])
+        invalid.aclose.assert_awaited_once()
+        sleep.assert_not_awaited()
+        mock_auth_manager_for_http.force_refresh.assert_not_awaited()
+        assert "reasoningContent" in json.dumps(payload), "caller's payload must not be mutated"
+
+    @pytest.mark.asyncio
+    async def test_second_signature_error_is_returned(self, mock_auth_manager_for_http) -> None:
+        """What it does: the stripped retry also fails; the final 400 is returned, no third send."""
+        first = self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"})
+        second = self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"})
+
+        response, sent, _ = await self._send(mock_auth_manager_for_http, [first, second], self._payload())
+
+        assert response is second
+        assert len(sent) == 2
+
+    @pytest.mark.asyncio
+    async def test_no_reasoning_means_no_retry(self, mock_auth_manager_for_http) -> None:
+        """What it does: the error arrives for a payload without reasoningContent; returned at once."""
+        invalid = self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"})
+
+        response, sent, _ = await self._send(mock_auth_manager_for_http, [invalid], self._payload(with_reasoning=False))
+
+        assert response is invalid
+        assert len(sent) == 1
+
+    @pytest.mark.asyncio
+    async def test_other_400_reason_is_not_retried(self, mock_auth_manager_for_http) -> None:
+        """What it does: a different 400 reason with reasoning present is returned unchanged."""
+        invalid = self._response(400, {"reason": "CONTENT_LENGTH_EXCEEDS_THRESHOLD"})
+
+        response, sent, _ = await self._send(mock_auth_manager_for_http, [invalid], self._payload())
+
+        assert response is invalid
+        assert len(sent) == 1
+
+    @pytest.mark.asyncio
+    async def test_signature_retry_then_invalid_model_retry(self, mock_auth_manager_for_http) -> None:
+        """
+        What it does: Signature error, then a transient INVALID_MODEL_ID, then success.
+        Purpose: The two retries are independent and the request still recovers.
+        """
+        responses = [
+            self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"}),
+            self._response(400, {"reason": "INVALID_MODEL_ID"}),
+            self._response(200),
+        ]
+        final = responses[-1]
+
+        with patch("kiro.http_client.random.uniform", return_value=0.0):
+            response, sent, _ = await self._send(mock_auth_manager_for_http, responses, self._payload())
+
+        assert response is final
+        assert len(sent) == 3
+        assert all("reasoningContent" not in json.dumps(body) for body in sent[1:])
+
+    @pytest.mark.asyncio
+    async def test_signature_retry_does_not_use_up_the_429_budget(self, mock_auth_manager_for_http) -> None:
+        """
+        What it does: Signature error, then 429 on every remaining general attempt but the last.
+        Purpose: The signature retry is extra; the usual 429 retries still all happen.
+        """
+        from kiro.config import MAX_RETRIES
+
+        responses = [self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"})]
+        responses += [self._response(429) for _ in range(MAX_RETRIES - 1)]
+        responses.append(self._response(200))
+        final = responses[-1]
+
+        response, sent, _ = await self._send(mock_auth_manager_for_http, responses, self._payload())
+
+        assert response is final
+        assert len(sent) == MAX_RETRIES + 1
+
+
+class TestRetryBudgetExhaustion:
+    """Every retry branch stops after its budget (guards the while-loop attempt counter)."""
+
+    @staticmethod
+    def _response(status_code: int, body: object = None) -> AsyncMock:
+        response = AsyncMock(spec=httpx.Response)
+        response.status_code = status_code
+        response.aread = AsyncMock(return_value=json.dumps(body).encode("utf-8") if body is not None else b"")
+        response.aclose = AsyncMock()
+        return response
+
+    async def _run(self, auth, side_effect, payload=None):
+        """Send one generation request; return (result or exception, send count, sleep mock)."""
+        mock_client = AsyncMock()
+        mock_client.request = AsyncMock(side_effect=side_effect)
+        http_client = KiroHttpClient(auth)
+        payload = payload or {"conversationState": {"currentMessage": {"userInputMessage": {"content": "q"}}}}
+        with patch.object(http_client, "_get_client", return_value=mock_client), \
+             patch("kiro.http_client.get_kiro_generation_headers", return_value={}), \
+             patch("kiro.http_client.random.uniform", return_value=0.0), \
+             patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            try:
+                result = await http_client.request_with_retry("POST", "https://api.example.com/generate", payload)
+            except HTTPException as error:
+                result = error
+        return result, mock_client.request.call_count, sleep
+
+    @pytest.mark.asyncio
+    async def test_403_stops_after_budget(self, mock_auth_manager_for_http) -> None:
+        """What it does: constant 403 returns the final 403 after MAX_RETRIES sends."""
+        from kiro.config import MAX_RETRIES
+        responses = [self._response(403) for _ in range(MAX_RETRIES)]
+
+        result, sends, _ = await self._run(mock_auth_manager_for_http, responses)
+
+        assert result is responses[-1]
+        assert sends == MAX_RETRIES
+        assert mock_auth_manager_for_http.force_refresh.await_count == MAX_RETRIES - 1
+
+    @pytest.mark.asyncio
+    async def test_5xx_stops_after_budget(self, mock_auth_manager_for_http) -> None:
+        """What it does: constant 500 returns the final 500 after MAX_RETRIES sends."""
+        from kiro.config import MAX_RETRIES
+        responses = [self._response(500) for _ in range(MAX_RETRIES)]
+
+        result, sends, sleep = await self._run(mock_auth_manager_for_http, responses)
+
+        assert result is responses[-1]
+        assert sends == MAX_RETRIES
+        assert sleep.await_count == MAX_RETRIES - 1
+
+    @pytest.mark.asyncio
+    async def test_429_stops_after_budget(self, mock_auth_manager_for_http) -> None:
+        """What it does: constant 429 returns the final 429 after MAX_RETRIES sends."""
+        from kiro.config import MAX_RETRIES
+        responses = [self._response(429) for _ in range(MAX_RETRIES)]
+
+        result, sends, _ = await self._run(mock_auth_manager_for_http, responses)
+
+        assert result is responses[-1]
+        assert sends == MAX_RETRIES
+
+    @pytest.mark.asyncio
+    async def test_connect_errors_stop_after_budget(self, mock_auth_manager_for_http) -> None:
+        """What it does: a connection that always fails raises after MAX_RETRIES sends."""
+        from kiro.config import MAX_RETRIES
+
+        result, sends, sleep = await self._run(
+            mock_auth_manager_for_http, httpx.ConnectError("connection refused")
+        )
+
+        assert isinstance(result, HTTPException)
+        assert sends == MAX_RETRIES
+        assert sleep.await_count == MAX_RETRIES - 1
+
+    @pytest.mark.asyncio
+    async def test_read_timeouts_stop_after_budget(self, mock_auth_manager_for_http) -> None:
+        """What it does: a request that always times out raises after MAX_RETRIES sends."""
+        from kiro.config import MAX_RETRIES
+
+        result, sends, _ = await self._run(mock_auth_manager_for_http, httpx.ReadTimeout("slow"))
+
+        assert isinstance(result, HTTPException)
+        assert sends == MAX_RETRIES
+
+    @pytest.mark.asyncio
+    async def test_signature_retry_keeps_full_invalid_model_budget(self, mock_auth_manager_for_http) -> None:
+        """
+        What it does: a signature error, then INVALID_MODEL_ID on every remaining attempt but the last.
+        Purpose: the signature retry is one extra send; all INVALID_MODEL_ID retries still happen.
+        """
+        from kiro.config import INVALID_MODEL_MAX_RETRIES
+        payload = {"conversationState": {
+            "history": [{"assistantResponseMessage": {"content": "a",
+                         "reasoningContent": {"reasoningText": {"text": "r", "signature": "s"}}}}],
+            "currentMessage": {"userInputMessage": {"content": "q"}}}}
+        responses = [self._response(400, {"reason": "THINKING_SIGNATURE_INVALID"})]
+        responses += [self._response(400, {"reason": "INVALID_MODEL_ID"}) for _ in range(INVALID_MODEL_MAX_RETRIES - 1)]
+        responses.append(self._response(200))
+
+        result, sends, _ = await self._run(mock_auth_manager_for_http, responses, payload)
+
+        assert result is responses[-1]
+        assert sends == INVALID_MODEL_MAX_RETRIES + 1
+

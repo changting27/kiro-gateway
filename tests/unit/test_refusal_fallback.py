@@ -276,6 +276,23 @@ class TestReplaceModelIdEdgeCases:
 
         assert "additionalModelRequestFields" not in result
 
+    def test_drops_replayed_reasoning(self) -> None:
+        """
+        What it does: History carries reasoning replayed from the primary model.
+        Purpose: Another model cannot verify it, so the fallback request has none; the
+                 original payload (used for retries on the primary model) keeps it.
+        """
+        original = _payload()
+        reasoning = {"reasoningText": {"text": "plan", "signature": "sig-real"}}
+        original["conversationState"]["history"].append(
+            {"assistantResponseMessage": {"content": "ok", "reasoningContent": reasoning}}
+        )
+
+        result = replace_model_id(original, "claude-opus-5")
+
+        assert result["conversationState"]["history"][-1] == {"assistantResponseMessage": {"content": "ok"}}
+        assert original["conversationState"]["history"][-1]["assistantResponseMessage"]["reasoningContent"] == reasoning
+
 
 class TestReplaceModelIdErrors:
     """replace_model_id rejects payloads without a current message."""

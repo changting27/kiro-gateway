@@ -98,6 +98,7 @@ tests/
 │   ├── test_models_openai.py       # OpenAI Pydantic models tests (messages, tools, responses, streaming)
 │   ├── test_network_errors.py      # Network error handling tests
 │   ├── test_parsers.py             # AwsEventStreamParser tests (JSON truncation diagnostics, truncation recovery integration, meteringEvent, UTF-8 chunk boundaries, reasoningContentEvent)
+│   ├── test_reasoning_replay.py    # Reasoning replay helpers (real-signature check, extraction from thinking blocks, strip, oldest-first size cap)
 │   ├── test_refusal_fallback.py    # Refusal fallback (chain parsing, payload model swap, peek-buffer loop, cleanup)
 │   ├── test_routes_anthropic.py    # Anthropic API endpoint tests (/v1/messages, truncation recovery, WebSearch, Account System failover)
 │   ├── test_routes_openai.py       # OpenAI API endpoint tests (/v1/chat/completions, truncation recovery, WebSearch, Account System failover)
@@ -123,6 +124,7 @@ tests/
 │   ├── test_web_search_continuation_flow.py # web_search continues the response (not end_turn) across all surfaces/modes
 │   ├── test_account_scheduling_flow.py # session key + metered credits reach the account pool on all surfaces/modes
 │   ├── test_raw_stream_flow.py     # real-format AWS event stream in tiny chunks: intact UTF-8 text + metered credits on all surfaces/modes
+│   ├── test_reasoning_replay_flow.py # REASONING_REPLAY: only Anthropic sends signed reasoning back to Kiro; THINKING_SIGNATURE_INVALID retries once without it, on all surfaces/modes
 │   ├── test_native_reasoning_flow.py # Kiro's native reasoning reaches clients (Anthropic with Kiro's signature) and is not shown for a refused model when the fallback answers, on all surfaces/modes
 │   ├── test_kiro_cli_request_format_flow.py # generation requests match the captured kiro-cli format on all surfaces/modes
 │   ├── test_tool_result_content_flow.py # tool-result turns sent as "(tool results attached)", not "(empty placeholder)", on all surfaces/modes

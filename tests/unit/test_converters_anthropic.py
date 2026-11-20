@@ -13,6 +13,7 @@ Tests for Anthropic Messages API to Kiro format conversion:
 """
 
 import json
+import re
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -2045,3 +2046,216 @@ class TestExpandWebSearchHistory:
         payload = anthropic_to_kiro(request, "conv", "")
         dumped = json.dumps(payload)
         assert "srvtoolu_1" not in dumped
+
+
+# ==================================================================================================
+# Reasoning replay (REASONING_REPLAY)
+# ==================================================================================================
+
+_REAL_SIG = "EtQBCkYICxgCKkCfakeSignatureForTests0001"
+
+
+_BASH_TOOL = {"name": "Bash", "description": "Run a command",
+              "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+
+
+def _replay_request(assistant_content, tools: bool = True) -> AnthropicMessagesRequest:
+    """A three-message conversation whose assistant turn has the given content."""
+    return AnthropicMessagesRequest(
+        model="claude-sonnet-4-5",
+        max_tokens=1024,
+        tools=[_BASH_TOOL] if tools else None,
+        messages=[
+            AnthropicMessage(role="user", content="Fix the build."),
+            AnthropicMessage(role="assistant", content=assistant_content),
+            AnthropicMessage(role="user", content=[
+                {"type": "tool_result", "tool_use_id": "toolu_t1", "content": "ok"},
+            ]),
+        ],
+    )
+
+
+def _to_kiro(request: AnthropicMessagesRequest, replay: bool, max_bytes: int = 2500000,
+             max_growth: float = 10.0) -> dict:
+    """Convert with fake reasoning off and the replay flag set as given."""
+    with patch("kiro.converters_anthropic.get_model_id_for_kiro", return_value="claude-sonnet-4.5"), \
+         patch("kiro.converters_core.FAKE_REASONING_ENABLED", False), \
+         patch("kiro.config.REASONING_REPLAY", replay), \
+         patch("kiro.config.REASONING_REPLAY_MAX_PAYLOAD_BYTES", max_bytes), \
+         patch("kiro.config.REASONING_REPLAY_MAX_GROWTH", max_growth):
+        return anthropic_to_kiro(request, "conv-1", "")
+
+
+def _assistant_entries(payload: dict) -> list:
+    return [
+        entry["assistantResponseMessage"]
+        for entry in payload["conversationState"].get("history", [])
+        if "assistantResponseMessage" in entry
+    ]
+
+
+class TestReasoningReplay:
+    """Thinking blocks with Kiro's signature go back into Kiro history when enabled."""
+
+    _CONTENT = [
+        {"type": "thinking", "thinking": "Check the config first.", "signature": _REAL_SIG},
+        {"type": "text", "text": "Running the build."},
+        {"type": "tool_use", "id": "toolu_t1", "name": "Bash", "input": {"command": "make"}},
+    ]
+
+    def test_enabled_adds_reasoning_content(self):
+        """
+        What it does: Assistant turn with a signed thinking block, text and a tool call.
+        Purpose: The history entry carries reasoningContent; text and tool use are unchanged.
+        """
+        payload = _to_kiro(_replay_request(self._CONTENT), replay=True)
+
+        message = _assistant_entries(payload)[-1]
+        assert message["reasoningContent"] == {
+            "reasoningText": {"text": "Check the config first.", "signature": _REAL_SIG}
+        }
+        assert message["content"] == "Running the build."
+        assert [tool["toolUseId"] for tool in message["toolUses"]] == ["toolu_t1"]
+
+    def test_disabled_payload_is_unchanged(self):
+        """
+        What it does: Same request with the flag off.
+        Purpose: No reasoningContent, and the payload equals the one built without thinking blocks.
+        """
+        with_thinking = _to_kiro(_replay_request(self._CONTENT), replay=False)
+        without_thinking = _to_kiro(_replay_request(self._CONTENT[1:]), replay=False)
+
+        assert "reasoningContent" not in json.dumps(with_thinking)
+        strip_ids = lambda p: json.loads(re.sub(r'"messageId": "[^"]+"', '"messageId": "x"', json.dumps(p)))
+        assert strip_ids(with_thinking) == strip_ids(without_thinking)
+
+    def test_no_tools_defined_drops_reasoning(self):
+        """
+        What it does: Same conversation without tool definitions.
+        Purpose: Tool calls are rewritten as text, so the turn no longer matches what Kiro
+                 signed; its reasoning is not replayed.
+        """
+        payload = _to_kiro(_replay_request(self._CONTENT, tools=False), replay=True)
+
+        assert "reasoningContent" not in json.dumps(payload)
+
+    def test_placeholder_signature_is_not_replayed(self):
+        """What it does: a gateway placeholder signature (fake reasoning) is never sent to Kiro."""
+        content = [{"type": "thinking", "thinking": "x", "signature": "sig_" + "ab" * 16},
+                   {"type": "text", "text": "ok"}]
+
+        payload = _to_kiro(_replay_request(content), replay=True)
+
+        assert "reasoningContent" not in json.dumps(payload)
+
+    def test_reasoning_only_turn_stays_valid(self):
+        """
+        What it does: An assistant turn with only a thinking block (no text, no tool).
+        Purpose: The entry keeps its fallback content and carries the reasoning.
+        """
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5", max_tokens=1024,
+            messages=[
+                AnthropicMessage(role="user", content="Hi"),
+                AnthropicMessage(role="assistant", content=[
+                    {"type": "thinking", "thinking": "Nothing to do.", "signature": _REAL_SIG},
+                ]),
+                AnthropicMessage(role="user", content="Go on"),
+            ],
+        )
+
+        message = _assistant_entries(_to_kiro(request, replay=True))[-1]
+
+        assert message["content"]
+        assert message["reasoningContent"]["reasoningText"]["text"] == "Nothing to do."
+
+    def test_size_cap_drops_oldest_reasoning_first(self):
+        """
+        What it does: Two assistant turns with reasoning and a cap that fits only one.
+        Purpose: The older turn loses its reasoning; the newer keeps it.
+        """
+        def turn(text: str) -> list:
+            return [{"type": "thinking", "thinking": text * 400, "signature": _REAL_SIG},
+                    {"type": "text", "text": "step"}]
+
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5", max_tokens=1024,
+            messages=[
+                AnthropicMessage(role="user", content="q1"),
+                AnthropicMessage(role="assistant", content=turn("a")),
+                AnthropicMessage(role="user", content="q2"),
+                AnthropicMessage(role="assistant", content=turn("b")),
+                AnthropicMessage(role="user", content="q3"),
+            ],
+        )
+        full = len(json.dumps(_to_kiro(request, replay=True), separators=(",", ":")).encode())
+
+        payload = _to_kiro(request, replay=True, max_bytes=full - 100)
+
+        older, newer = _assistant_entries(payload)[-2:]
+        assert "reasoningContent" not in older
+        assert newer["reasoningContent"]["reasoningText"]["text"] == "b" * 400
+
+    def test_growth_cap_applies_through_the_converter(self):
+        """
+        What it does: Reasoning far larger than the rest of a short conversation, default growth 25%.
+        Purpose: The converter passes REASONING_REPLAY_MAX_GROWTH to the cap; the newest turn keeps
+                 its reasoning only if it fits.
+        """
+        request = _replay_request([
+            {"type": "thinking", "thinking": "r" * 50_000, "signature": _REAL_SIG},
+            {"type": "text", "text": "step"},
+        ])
+
+        payload = _to_kiro(request, replay=True, max_growth=0.25)
+
+        assert "reasoningContent" not in json.dumps(payload)
+
+    def test_adjacent_assistant_messages_keep_reasoning(self):
+        """
+        What it does: Two consecutive assistant messages (merged before sending), the second signed.
+        Purpose: The merged history entry still carries the reasoning.
+        """
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5", max_tokens=1024, tools=[_BASH_TOOL],
+            messages=[
+                AnthropicMessage(role="user", content="q"),
+                AnthropicMessage(role="assistant", content="Looking."),
+                AnthropicMessage(role="assistant", content=[
+                    {"type": "thinking", "thinking": "Then run it.", "signature": _REAL_SIG},
+                    {"type": "text", "text": "Running."},
+                ]),
+                AnthropicMessage(role="user", content="go"),
+            ],
+        )
+
+        message = _assistant_entries(_to_kiro(request, replay=True))[-1]
+
+        assert message["reasoningContent"]["reasoningText"]["text"] == "Then run it."
+
+    def test_auto_trim_caps_reasoning_at_its_limit(self):
+        """
+        What it does: AUTO_TRIM_PAYLOAD on with a payload limit the conversation fits only without reasoning.
+        Purpose: Reasoning is dropped before any conversation turn is trimmed.
+        """
+        def turn(i: int) -> list:
+            return [{"type": "thinking", "thinking": f"r{i}" * 2000, "signature": _REAL_SIG},
+                    {"type": "text", "text": f"answer {i}"}]
+
+        messages = []
+        for i in range(4):
+            messages += [AnthropicMessage(role="user", content=f"question {i} " + "q" * 3000),
+                         AnthropicMessage(role="assistant", content=turn(i))]
+        messages.append(AnthropicMessage(role="user", content="last"))
+        request = AnthropicMessagesRequest(model="claude-sonnet-4-5", max_tokens=1024, messages=messages)
+        plain = _to_kiro(request, replay=False)
+        limit = len(json.dumps(plain, separators=(",", ":")).encode()) + 500
+
+        with patch("kiro.converters_core.AUTO_TRIM_PAYLOAD", True), \
+             patch("kiro.converters_core.KIRO_MAX_PAYLOAD_BYTES", limit), \
+             patch("kiro.config.KIRO_MAX_PAYLOAD_BYTES", limit):
+            payload = _to_kiro(request, replay=True)
+
+        users = [e["userInputMessage"]["content"] for e in payload["conversationState"]["history"]
+                 if "userInputMessage" in e]
+        assert any(u.startswith("question 0") for u in users), "no conversation turn trimmed"

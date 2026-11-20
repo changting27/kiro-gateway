@@ -32,6 +32,7 @@ with connection pooling for better resource management.
 """
 
 import asyncio
+import copy
 import json
 import random
 from typing import Optional
@@ -54,6 +55,7 @@ from kiro.config import (
 from kiro.auth import KiroAuthManager
 from kiro.utils import get_kiro_generation_headers, get_kiro_headers
 from kiro.network_errors import classify_network_error, get_short_error_message, NetworkErrorInfo
+from kiro.reasoning_replay import strip_reasoning
 
 
 class KiroHttpClient:
@@ -259,6 +261,9 @@ class KiroHttpClient:
 
         Automatically handles various error types:
         - 400 + ``INVALID_MODEL_ID``: bounded jittered backoff without auth refresh
+        - 400 + ``THINKING_SIGNATURE_INVALID`` when the payload replays reasoning:
+          one immediate retry with every ``reasoningContent`` removed (the
+          caller's payload is not changed)
         - 403: refreshes token via ``auth_manager.force_refresh()`` and retries
         - 429: waits with exponential backoff
         - 5xx: waits with exponential backoff
@@ -288,8 +293,15 @@ class KiroHttpClient:
         client = await self._get_client(stream=stream)
         last_error_info: Optional[NetworkErrorInfo] = None
         is_generation = isinstance(json_data, dict) and "conversationState" in json_data
+        signature_retry_used = False
 
-        for attempt in range(max_attempts):
+        # The signature retry is one extra send on top of the usual budgets: it
+        # does not advance ``attempt``, so 403/429/5xx/INVALID_MODEL_ID retries
+        # after it keep their full count.
+        attempt = 0
+        sends_left = max_attempts + 1
+        while attempt < max_attempts and sends_left > 0:
+            sends_left -= 1
             try:
                 token = await self.auth_manager.get_access_token()
                 if is_generation:
@@ -323,6 +335,22 @@ class KiroHttpClient:
 
                 if response.status_code == 400:
                     reason = await self._get_error_reason(response)
+                    if (
+                        reason == "THINKING_SIGNATURE_INVALID"
+                        and is_generation
+                        and not signature_retry_used
+                    ):
+                        stripped = copy.deepcopy(json_data)
+                        if strip_reasoning(stripped):
+                            signature_retry_used = True
+                            logger.warning(
+                                "Kiro rejected the replayed reasoning (THINKING_SIGNATURE_INVALID); "
+                                "retrying once without it"
+                            )
+                            json_data = stripped
+                            await self._close_response_for_retry(response)
+                            continue
+                        return response
                     if reason == "INVALID_MODEL_ID":
                         if attempt >= INVALID_MODEL_MAX_RETRIES - 1:
                             logger.warning(
@@ -340,6 +368,7 @@ class KiroHttpClient:
                         )
                         await self._close_response_for_retry(response)
                         await asyncio.sleep(delay)
+                        attempt += 1
                         continue
 
                     return response
@@ -357,6 +386,7 @@ class KiroHttpClient:
                     )
                     await self._close_response_for_retry(response)
                     await self.auth_manager.force_refresh()
+                    attempt += 1
                     continue
 
                 if response.status_code == 429:
@@ -373,6 +403,7 @@ class KiroHttpClient:
                     )
                     await self._close_response_for_retry(response)
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
 
                 if 500 <= response.status_code < 600:
@@ -389,6 +420,7 @@ class KiroHttpClient:
                     )
                     await self._close_response_for_retry(response)
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
 
                 return response
@@ -405,6 +437,7 @@ class KiroHttpClient:
                         f"(attempt {attempt + 1}/{general_max_attempts})"
                     )
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
 
                 logger.error(
@@ -425,6 +458,7 @@ class KiroHttpClient:
                         f"(attempt {attempt + 1}/{general_max_attempts})"
                     )
                     await asyncio.sleep(delay)
+                    attempt += 1
                     continue
 
                 logger.error(

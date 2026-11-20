@@ -251,7 +251,8 @@ def replace_model_id(payload: Dict[str, Any], model_id: str) -> Dict[str, Any]:
     Only the current message's ``modelId`` changes. History entries keep their
     original ``modelId``, as they would in a conversation where the user
     switched models. ``additionalModelRequestFields`` (reasoning effort) is kept
-    only if the new model accepts it.
+    only if the new model accepts it. Replayed reasoning (``reasoningContent``)
+    is dropped: it is signed for the primary model.
 
     Args:
         payload: Original Kiro payload (not modified).
@@ -278,7 +279,28 @@ def replace_model_id(payload: Dict[str, Any], model_id: str) -> Dict[str, Any]:
 
     if "additionalModelRequestFields" in new_payload and not client_profile.model_supports_effort(model_id):
         del new_payload["additionalModelRequestFields"]
+
+    history = state.get("history")
+    if isinstance(history, list):
+        new_state["history"] = [_without_reasoning(entry) for entry in history]
     return new_payload
+
+
+def _without_reasoning(entry: Any) -> Any:
+    """
+    Return a history entry without replayed reasoning, copying only when needed.
+
+    Args:
+        entry: A Kiro history entry.
+
+    Returns:
+        The same entry, or a copy whose assistant message has no ``reasoningContent``.
+    """
+    message = entry.get("assistantResponseMessage") if isinstance(entry, dict) else None
+    if not isinstance(message, dict) or "reasoningContent" not in message:
+        return entry
+    stripped = {key: value for key, value in message.items() if key != "reasoningContent"}
+    return {**entry, "assistantResponseMessage": stripped}
 
 
 async def _close_quietly(response: httpx.Response) -> None:

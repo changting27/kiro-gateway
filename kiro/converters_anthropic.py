@@ -34,6 +34,7 @@ from kiro import mcp_tools
 from kiro.config import HIDDEN_MODELS
 from kiro.web_search import ERROR_MESSAGES, WEB_SEARCH_TOOL_NAME, format_error_summary
 from kiro.model_resolver import get_model_id_for_kiro
+from kiro.reasoning_replay import reasoning_from_anthropic_content
 from kiro.models_anthropic import (
     AnthropicMessagesRequest,
     AnthropicMessage,
@@ -407,12 +408,16 @@ def convert_anthropic_messages(
         tool_calls = None
         tool_results = None
         images = None
+        reasoning = None
 
         if role == "assistant":
             # Assistant messages may contain tool_use blocks
             tool_calls = extract_tool_uses_from_anthropic_content(content)
             if tool_calls:
                 total_tool_calls += len(tool_calls)
+            # Thinking blocks signed by Kiro are replayed into history when enabled
+            if kiro_config.REASONING_REPLAY:
+                reasoning = reasoning_from_anthropic_content(content)
 
         elif role == "user":
             # User messages may contain tool_result blocks and images
@@ -441,6 +446,7 @@ def convert_anthropic_messages(
             tool_calls=tool_calls if tool_calls else None,
             tool_results=tool_results if tool_results else None,
             images=images if images else None,
+            reasoning=reasoning,
         )
         unified_messages.append(unified_msg)
 

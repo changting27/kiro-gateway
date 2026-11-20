@@ -711,6 +711,19 @@ KIRO_MAX_PAYLOAD_BYTES: int = int(os.getenv("KIRO_MAX_PAYLOAD_BYTES", "600000"))
 # When false, returns a clear error instead of trimming
 AUTO_TRIM_PAYLOAD: bool = os.getenv("AUTO_TRIM_PAYLOAD", "false").lower() in ("true", "1", "yes")
 
+# Replay Kiro's reasoning into history (default: false).
+# When true, thinking blocks that Anthropic clients send back with Kiro's real
+# signature are put into the Kiro history as reasoningContent, so the model keeps
+# its earlier reasoning across tool-call turns. A signature error from Kiro makes
+# the gateway drop the reasoning and retry the request once.
+REASONING_REPLAY: bool = os.getenv("REASONING_REPLAY", "false").lower() in ("true", "1", "yes")
+
+# Replayed reasoning is dropped, oldest first, when the payload would exceed this
+# size, or when the reasoning would add more than REASONING_REPLAY_MAX_GROWTH of the
+# payload's size without it. Requests up to ~2.9 MB are accepted by Kiro today.
+REASONING_REPLAY_MAX_PAYLOAD_BYTES: int = int(os.getenv("REASONING_REPLAY_MAX_PAYLOAD_BYTES", "2500000"))
+REASONING_REPLAY_MAX_GROWTH: float = max(0.0, float(os.getenv("REASONING_REPLAY_MAX_GROWTH", "0.25")))
+
 # ==================================================================================================
 # Client Profile (generation request wire format)
 # ==================================================================================================
