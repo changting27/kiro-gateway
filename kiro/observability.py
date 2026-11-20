@@ -48,6 +48,7 @@ Design rules:
 """
 
 import json
+import math
 import time
 import uuid
 import threading
@@ -142,6 +143,8 @@ class RequestMetrics:
         account_id: Account used (multi-account mode), else None.
         upstream_status: HTTP status returned by the upstream Kiro API.
         retries: Number of upstream re-attempts performed for this request.
+        credits: Credits Kiro metered for this request (summed over every upstream
+            response it used, e.g. web-search continuations), or None if none.
     """
 
     request_id: str
@@ -164,6 +167,7 @@ class RequestMetrics:
     account_id: Optional[str] = None
     upstream_status: Optional[int] = None
     retries: int = 0
+    credits: Optional[float] = None
 
     # Internal monotonic start time (seconds); excluded from serialization.
     start_monotonic: float = field(default_factory=time.monotonic, repr=False)
@@ -226,6 +230,8 @@ class RequestMetrics:
             parts.append(f"upstream={self.upstream_status}")
         if self.retries:
             parts.append(f"retries={self.retries}")
+        if self.credits is not None:
+            parts.append(f"credits={self.credits:.4f}")
         if self.account_id:
             parts.append(f"account={self.account_id}")
         return " ".join(parts)
@@ -500,6 +506,26 @@ def add_token_usage(prompt_tokens: Optional[int], completion_tokens: Optional[in
         metrics.prompt_tokens = prompt_tokens
     if completion_tokens is not None:
         metrics.completion_tokens = completion_tokens
+
+
+def add_credits(value: Any) -> None:
+    """
+    Add credits Kiro metered (``meteringEvent``) to the current request's metrics.
+
+    Accumulated, because one client request can use several upstream responses.
+    No-ops when there is no active request, and for values that are not finite
+    positive numbers.
+
+    Args:
+        value: The metered amount.
+    """
+    metrics = _current_metrics.get()
+    if metrics is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return
+    credits = float(value)
+    if not math.isfinite(credits) or credits <= 0:
+        return
+    metrics.credits = (metrics.credits or 0.0) + credits
 
 
 def note_retry(count: int = 1) -> None:

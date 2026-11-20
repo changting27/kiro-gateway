@@ -246,3 +246,32 @@ def test_real_stream_keeps_text_and_meters_credits(
 
     assert text == _TEXT
     manager.record_credits.assert_called_once_with("acc-a", _CREDITS)
+
+
+@pytest.mark.parametrize(("endpoint", "stream"), _SURFACES, ids=_SURFACE_IDS)
+def test_request_log_records_metered_credits(test_client, valid_proxy_api_key, endpoint, stream) -> None:
+    """
+    What it does: Sends the real-format stream (meteringEvent 0.4375) through the gateway.
+    Purpose: The per-request observability record carries the credits Kiro metered,
+             on every surface and mode, so cost per request can be compared.
+    """
+    import kiro.observability as obs
+
+    recorded = []
+    original = obs.record_request
+
+    def capture(metrics):
+        recorded.append(metrics)
+        original(metrics)
+
+    with _kiro_transport(), patch.object(obs, "record_request", side_effect=capture):
+        response = test_client.post(
+            endpoint, headers={"Authorization": f"Bearer {valid_proxy_api_key}"}, json=_body(endpoint, stream)
+        )
+        assert response.status_code == 200, response.text
+        _ = response.text
+
+    generation = [m for m in recorded if m.path == endpoint]
+    assert len(generation) == 1
+    assert generation[0].credits == pytest.approx(_CREDITS)
+    assert f"credits={_CREDITS:.4f}" in generation[0].summary_line()

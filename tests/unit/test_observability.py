@@ -649,3 +649,53 @@ class TestPrometheus:
         assert response.headers["content-type"].startswith("text/plain")
         assert "kiro_gateway_requests_total" in response.text
         assert 'kiro_gateway_requests_by_api{api="anthropic"}' in response.text
+
+
+# ==================================================================================================
+# Per-request credits
+# ==================================================================================================
+
+class TestRequestCredits:
+    """Credits Kiro meters for a request are summed on its metrics record."""
+
+    def test_add_credits_accumulates(self):
+        """
+        What it does: Two metering events in one request (e.g. a web-search continuation).
+        Purpose: The request's credits are their sum.
+        """
+        m = _make_metrics()
+        token = obs._current_metrics.set(m)
+        try:
+            obs.add_credits(0.25)
+            obs.add_credits(0.5)
+        finally:
+            obs._current_metrics.reset(token)
+
+        assert m.credits == pytest.approx(0.75)
+
+    @pytest.mark.parametrize("value", [True, "0.5", None, float("nan"), float("inf"), -1.0, 0.0],
+                             ids=["bool", "string", "none", "nan", "inf", "negative", "zero"])
+    def test_add_credits_ignores_invalid_values(self, value):
+        """What it does: non-numeric, non-finite and non-positive values leave credits unset."""
+        m = _make_metrics()
+        token = obs._current_metrics.set(m)
+        try:
+            obs.add_credits(value)
+        finally:
+            obs._current_metrics.reset(token)
+
+        assert m.credits is None
+
+    def test_add_credits_without_request_is_a_noop(self):
+        """What it does: called outside a request it does nothing and does not raise."""
+        assert obs.current_metrics() is None
+        obs.add_credits(1.0)
+        assert obs.current_metrics() is None
+
+    def test_summary_line_and_dict_show_credits(self):
+        """What it does: credits appear in the log line (4 decimals) and in the JSONL record."""
+        m = _make_metrics(credits=0.43751)
+
+        assert "credits=0.4375" in m.summary_line()
+        assert m.to_dict()["credits"] == 0.43751
+        assert "credits=" not in _make_metrics().summary_line()

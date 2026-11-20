@@ -40,7 +40,7 @@ from loguru import logger
 from kiro.account_scheduling import record_credits
 from kiro.parsers import AwsEventStreamParser, parse_bracket_tool_calls, deduplicate_tool_calls
 from kiro.network_errors import classify_network_error
-from kiro.observability import mark_first_token, note_retry
+from kiro.observability import add_credits, mark_first_token, note_retry
 from kiro.config import (
     FIRST_TOKEN_TIMEOUT,
     FIRST_TOKEN_MAX_RETRIES,
@@ -436,7 +436,9 @@ async def _process_chunk(
         
         elif event["type"] == "usage":
             # Credits consumed by this response, for balanced account scheduling
+            # and the per-request observability record
             record_credits(event["data"])
+            add_credits(event["data"])
             yield KiroEvent(type="usage", usage=event["data"])
         
         elif event["type"] == "context_usage":
