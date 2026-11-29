@@ -101,6 +101,7 @@ tests/
 │   ├── test_reasoning_replay.py    # Reasoning replay helpers (real-signature check, extraction from thinking blocks, strip, oldest-first size cap)
 │   ├── test_refusal_fallback.py    # Refusal fallback (chain parsing, payload model swap, peek-buffer loop, cleanup)
 │   ├── test_routes_anthropic.py    # Anthropic API endpoint tests (/v1/messages, truncation recovery, WebSearch, Account System failover)
+│   ├── test_routes_common.py       # Shared stream lifecycle: keepalives, disconnect outcome, non-streaming cancellation
 │   ├── test_routes_openai.py       # OpenAI API endpoint tests (/v1/chat/completions, truncation recovery, WebSearch, Account System failover)
 │   ├── test_streaming_anthropic.py # Anthropic streaming response tests (truncation detection, stop_reason priority, initial_response reuse)
 │   ├── test_streaming_core.py      # Shared streaming logic tests (first-token retry, initial_response parameter)
@@ -118,6 +119,7 @@ tests/
 │   ├── test_generate_assistant_response_url_flow.py # Canonical POST / generation URL across all surfaces/modes/account paths
 │   ├── test_upstream_intermediary_error_flow.py # Non-AWS proxy errors → actionable 502 across all surfaces/modes/account paths
 │   ├── test_invalid_model_retry_flow.py # INVALID_MODEL_ID retry consistency across all API surfaces/modes
+│   ├── test_client_disconnect_flow.py # Client disconnect outcome, upstream cancellation and stream keepalives across all surfaces/modes
 │   ├── test_content_filter_refusal_flow.py # CONTENT_FILTERED refusal surfaced (not silent empty 200) across all surfaces/modes
 │   ├── test_refusal_fallback_flow.py # REFUSAL_FALLBACK_MODELS: refused request answered by the next model across all surfaces/modes/account paths
 │   ├── test_prompt_token_usage_flow.py # Final usage reports Kiro's real prompt size (not the local estimate) across all surfaces/modes

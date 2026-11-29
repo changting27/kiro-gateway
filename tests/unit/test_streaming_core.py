@@ -2059,7 +2059,35 @@ class TestCollectNonstreamingWithRetry:
 
         assert result == {"ok": True}
         assert make_calls["n"] == 0
-        assert initial.closed is False
+        # The final response is always released (no-op once fully consumed).
+        assert initial.closed is True
+
+    @pytest.mark.asyncio
+    async def test_cancellation_closes_inflight_response(self):
+        """
+        What it does: Cancelling the collection closes the in-flight upstream response.
+        Purpose: A client disconnect must stop the upstream generation on the
+        pooled non-streaming client instead of leaving the connection running.
+        """
+        initial = _FakeResponse(200)
+        started = asyncio.Event()
+
+        async def make_request():
+            return _FakeResponse(200)
+
+        async def collect(resp):
+            started.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.ensure_future(
+            collect_nonstreaming_with_retry(initial, make_request, collect, max_attempts=3)
+        )
+        await started.wait()
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert initial.closed is True
 
     @pytest.mark.asyncio
     async def test_retries_once_then_succeeds(self):

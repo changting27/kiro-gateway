@@ -196,6 +196,9 @@ async def collect_nonstreaming_with_retry(
     interruption is surfaced so the caller's existing error handling renders a readable
     response rather than masking it with the retry's status body.
 
+    The last upstream response is always closed before returning, including when the
+    collection is cancelled (client disconnect), so the upstream generation stops.
+
     Args:
         initial_response: The already-obtained HTTP 200 response used for attempt 1.
         make_request: Coroutine factory that issues a fresh upstream request (typically
@@ -216,35 +219,41 @@ async def collect_nonstreaming_with_retry(
             unchanged, so genuine (non-transport) failures are never masked.
     """
     response = initial_response
-    for attempt in range(1, max(1, max_attempts) + 1):
-        try:
-            return await collect(response)
-        except UpstreamStreamError as error:
-            if not error.is_retryable or attempt >= max_attempts:
-                raise
-            logger.warning(
-                f"Upstream stream interrupted during non-streaming collection "
-                f"(attempt {attempt}/{max_attempts}); re-issuing request: {error}"
-            )
-            # Observability: count this upstream re-issue (no-op if disabled).
-            note_retry()
-            # Best-effort cleanup of the broken response before re-issuing. Closing
-            # must never mask the interruption we are recovering from.
+    try:
+        for attempt in range(1, max(1, max_attempts) + 1):
             try:
-                await response.aclose()
-            except Exception as close_error:
-                logger.debug(f"Error closing interrupted response: {close_error}")
-
-            response = await make_request()
-            if response.status_code != 200:
-                # The retry attempt failed at the request level. Surface the original
-                # interruption (readable via UpstreamStreamError) instead of the retry's
-                # status body, and release the freshly opened response.
+                return await collect(response)
+            except UpstreamStreamError as error:
+                if not error.is_retryable or attempt >= max_attempts:
+                    raise
+                logger.warning(
+                    f"Upstream stream interrupted during non-streaming collection "
+                    f"(attempt {attempt}/{max_attempts}); re-issuing request: {error}"
+                )
+                # Observability: count this upstream re-issue (no-op if disabled).
+                note_retry()
+                # Best-effort cleanup of the broken response before re-issuing. Closing
+                # must never mask the interruption we are recovering from.
                 try:
                     await response.aclose()
                 except Exception as close_error:
-                    logger.debug(f"Error closing non-200 retry response: {close_error}")
-                raise
+                    logger.debug(f"Error closing interrupted response: {close_error}")
+
+                response = await make_request()
+                if response.status_code != 200:
+                    # The retry attempt failed at the request level. Surface the original
+                    # interruption (readable via UpstreamStreamError) instead of the retry's
+                    # status body; the finally block releases the freshly opened response.
+                    raise
+    finally:
+        # Always release the last upstream response. Non-streaming requests use the
+        # pooled client, so an unclosed response would keep the upstream connection
+        # (and Kiro's generation) running after a cancellation, e.g. when the client
+        # disconnects. Closing an already consumed response is a no-op.
+        try:
+            await response.aclose()
+        except Exception as close_error:
+            logger.debug(f"Error closing upstream response: {close_error}")
 
     # Defensive: the loop always returns a payload or raises on its final attempt.
     raise UpstreamStreamError(

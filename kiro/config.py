@@ -554,6 +554,43 @@ FIRST_TOKEN_TIMEOUT: float = float(os.getenv("FIRST_TOKEN_TIMEOUT", "15"))
 # Default: 300 seconds (5 minutes) - generous timeout to avoid premature disconnects.
 STREAMING_READ_TIMEOUT: float = float(os.getenv("STREAMING_READ_TIMEOUT", "300"))
 
+# Seconds without any SSE output after which a streaming response gets a keepalive
+# frame (Anthropic: ``event: ping``; OpenAI Chat/Responses: an SSE comment line).
+# Kiro can stay silent towards the client for minutes while it streams a large
+# tool-call argument, which the gateway must buffer until the call is complete;
+# clients with a stream idle timeout (Claude Code: CLAUDE_STREAM_IDLE_TIMEOUT_MS)
+# then abort and fall back to a much slower non-streaming retry.
+# 0 disables keepalives. Negative or non-numeric values fall back to the default.
+# Default: 15 seconds.
+STREAMING_KEEPALIVE_INTERVAL_DEFAULT: float = 15.0
+
+
+def _parse_keepalive_interval(raw_value: Optional[str]) -> float:
+    """
+    Parse STREAMING_KEEPALIVE_INTERVAL.
+
+    Args:
+        raw_value: Raw environment value, or None when unset.
+
+    Returns:
+        The interval in seconds; 0 disables keepalives. Invalid, negative or
+        non-finite values return the default.
+    """
+    if raw_value is None or not raw_value.strip():
+        return STREAMING_KEEPALIVE_INTERVAL_DEFAULT
+    try:
+        value = float(raw_value)
+    except ValueError:
+        return STREAMING_KEEPALIVE_INTERVAL_DEFAULT
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return STREAMING_KEEPALIVE_INTERVAL_DEFAULT
+    return value
+
+
+STREAMING_KEEPALIVE_INTERVAL: float = _parse_keepalive_interval(
+    os.getenv("STREAMING_KEEPALIVE_INTERVAL")
+)
+
 # Maximum number of attempts on first token timeout.
 # After exhausting all attempts, an error will be returned.
 # Default: 3 attempts

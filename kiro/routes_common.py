@@ -42,16 +42,20 @@ module stays endpoint-agnostic. This is the single source of truth for the
 failover/error behaviour — endpoints must not re-implement it.
 """
 
+import asyncio
 import functools
 import json
 import math
 import time
+from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, Tuple
 
+import anyio
 import httpx
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from loguru import logger
+from starlette.types import Message, Receive
 
 from kiro.config import (
     ACCOUNT_FAILOVER_MAX_SECONDS,
@@ -67,6 +71,7 @@ from kiro.refusal_fallback import (
     parse_fallback_chains,
     replace_model_id,
 )
+from kiro.observability import OUTCOME_CLIENT_DISCONNECTED, enrich_current_metrics
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.web_search import WebSearchSession, inject_web_search_tool
 from kiro.account_scheduling import bind_credit_sink
@@ -118,6 +123,69 @@ ClientErrorBuilder = Callable[..., Dict[str, Any]]
 # Exception -> terminal SSE text emitted when a stream fails mid-way. When
 # omitted the stream wrapper emits ``data: [DONE]``.
 StreamErrorChunk = Callable[[Exception], str]
+
+
+@dataclass(frozen=True)
+class StreamKeepalive:
+    """
+    Keepalive frame an endpoint emits while its stream has nothing to forward.
+
+    Attributes:
+        chunk: SSE text sent as keepalive.
+        after_first_chunk: Only send keepalives once the stream has produced
+            its first real chunk. Needed when the frame is a protocol event that
+            must not precede the stream's opening event (Anthropic ``ping``
+            before ``message_start``); SSE comments may be sent at any time.
+    """
+
+    chunk: str
+    after_first_chunk: bool = False
+
+
+# SSE comment line: ignored by every SSE parser, so it is valid on any surface.
+SSE_COMMENT_KEEPALIVE = StreamKeepalive(chunk=": keepalive\n\n")
+
+# Seconds the stream wrapper waits for upstream cleanup after the client left.
+STREAM_CLEANUP_TIMEOUT_SECONDS: float = 5.0
+
+# Status recorded for a request whose client disconnected before the response
+# was sent (nginx convention; never actually delivered to anyone).
+CLIENT_CLOSED_REQUEST_STATUS_CODE: int = 499
+
+
+class ClientDisconnectedError(Exception):
+    """Raised when the client disconnects while a non-streaming response is collected."""
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """
+    StreamingResponse that finalizes its body generator before returning.
+
+    On a client disconnect Starlette cancels the response task. When the
+    cancellation lands while the task waits in ``send()`` (the client stopped
+    reading), the body generator stays suspended at a ``yield`` and is only
+    finalized later by the event loop - after the request has been recorded as
+    completed, and with the upstream response still open until then. Closing it
+    here runs the stream wrapper's cleanup and outcome recording in time.
+    """
+
+    async def __call__(self, scope: Any, receive: Receive, send: Any) -> None:
+        """
+        Send the response, then close the body generator.
+
+        Args:
+            scope: ASGI connection scope.
+            receive: ASGI receive callable.
+            send: ASGI send callable.
+        """
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            closer = getattr(self.body_iterator, "aclose", None)
+            if closer is not None:
+                with anyio.CancelScope(shield=True):
+                    with anyio.move_on_after(STREAM_CLEANUP_TIMEOUT_SECONDS):
+                        await closer()
 
 
 def _upstream_error_response(
@@ -326,21 +394,126 @@ def _upstream_disconnect_response(
     return _gateway_error(build_client_error, UPSTREAM_DISCONNECT_STATUS_CODE, message)
 
 
+async def _pump_stream(
+    source: AsyncGenerator[str, None], queue: "asyncio.Queue[str]"
+) -> None:
+    """
+    Move every chunk of ``source`` into ``queue`` (producer side of the keepalive wrapper).
+
+    Runs as a single task for the whole stream, so the API generator always
+    executes in one task and one context. An exception raised by ``source`` ends
+    this task and is re-raised by the consumer when it reads the task result.
+
+    Args:
+        source: The API-specific SSE generator.
+        queue: Bounded queue the consumer reads from (keeps backpressure).
+    """
+    try:
+        async for chunk in source:
+            await queue.put(chunk)
+    finally:
+        # Cancelled while waiting on the queue: the generator is still suspended
+        # and must be finalized here so its own cleanup (response close) runs.
+        await source.aclose()
+
+
+async def _iter_with_keepalive(
+    source: AsyncGenerator[str, None],
+    interval: float,
+    keepalive: StreamKeepalive,
+) -> AsyncGenerator[str, None]:
+    """
+    Yield ``source`` chunks, inserting a keepalive frame after ``interval`` idle seconds.
+
+    Kiro can keep streaming for minutes without the gateway forwarding anything,
+    e.g. while it sends a large tool-call argument that is buffered until the call
+    is complete. Without output, clients with a stream idle timeout abort.
+
+    Args:
+        source: The API-specific SSE generator.
+        interval: Idle seconds before a keepalive; ``<= 0`` passes chunks through.
+        keepalive: The endpoint's keepalive frame.
+
+    Yields:
+        Source chunks and keepalive frames.
+
+    Raises:
+        Exception: Whatever ``source`` raised, unchanged.
+    """
+    if interval <= 0:
+        try:
+            async for chunk in source:
+                yield chunk
+        finally:
+            await source.aclose()
+        return
+
+    queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=1)
+    producer = asyncio.ensure_future(_pump_stream(source, queue))
+    getter: Optional["asyncio.Future[str]"] = None
+    started = False
+    try:
+        while True:
+            if getter is None:
+                getter = asyncio.ensure_future(queue.get())
+            done, _ = await asyncio.wait(
+                {getter, producer}, timeout=interval, return_when=asyncio.FIRST_COMPLETED
+            )
+            if getter in done:
+                chunk = getter.result()
+                getter = None
+                started = True
+                yield chunk
+                continue
+            if producer in done:
+                # The producer's final put completed, so any remaining chunk is
+                # already queued. Stop the getter without losing it, drain, then
+                # surface the producer's outcome (re-raises its exception).
+                getter.cancel()
+                try:
+                    await getter
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    queue.put_nowait(getter.result())
+                getter = None
+                while not queue.empty():
+                    yield queue.get_nowait()
+                producer.result()
+                return
+            if started or not keepalive.after_first_chunk:
+                logger.debug(f"Stream idle for {interval:g}s; sending keepalive")
+                yield keepalive.chunk
+    finally:
+        pending = [task for task in (getter, producer) if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            # The host task may itself be cancelled (client disconnect); shield so
+            # the generator cleanup actually runs, but never wait unboundedly.
+            with anyio.CancelScope(shield=True):
+                with anyio.move_on_after(STREAM_CLEANUP_TIMEOUT_SECONDS):
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+
 def _make_stream_wrapper(
     *,
     endpoint: str,
     http_client: KiroHttpClient,
     stream_source: AsyncGenerator[str, None],
     stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_keepalive: StreamKeepalive = SSE_COMMENT_KEEPALIVE,
 ) -> Callable[[], AsyncGenerator[str, None]]:
     """
     Wrap a client-facing SSE generator with the shared lifecycle handling.
 
     The wrapper is responsible for the concerns that are identical across every
-    streaming endpoint: swallowing client disconnects (GeneratorExit), emitting a
-    terminal frame (``data: [DONE]`` by default) on error so clients do not hang, always
-    closing the per-request HTTP client, writing the access log line, and
-    flushing or discarding debug buffers.
+    streaming endpoint: keepalive frames while nothing is forwarded, recognising
+    client disconnects (GeneratorExit when the server closes the generator,
+    CancelledError when it cancels the response task), emitting a terminal frame
+    (``data: [DONE]`` by default) on error so clients do not hang, always closing
+    the per-request HTTP client, recording the outcome, writing the access log
+    line, and flushing or discarding debug buffers.
 
     Args:
         endpoint: Endpoint label for log lines (e.g. ``/v1/responses``).
@@ -348,6 +521,8 @@ def _make_stream_wrapper(
         stream_source: The already-constructed API-specific SSE generator.
         stream_error_chunk: Builds the terminal SSE text from the failure;
             ``None`` emits ``data: [DONE]``.
+        stream_keepalive: Frame sent after ``STREAMING_KEEPALIVE_INTERVAL`` idle
+            seconds (default: an SSE comment).
 
     Returns:
         A zero-argument async generator function suitable for StreamingResponse.
@@ -356,13 +531,23 @@ def _make_stream_wrapper(
     async def stream_wrapper() -> AsyncGenerator[str, None]:
         streaming_error: Optional[Exception] = None
         client_disconnected = False
+        chunks = _iter_with_keepalive(
+            stream_source, kiro_config.STREAMING_KEEPALIVE_INTERVAL, stream_keepalive
+        )
         try:
-            async for chunk in stream_source:
+            async for chunk in chunks:
                 yield chunk
         except GeneratorExit:
             # Client disconnected - normal, not an error.
             client_disconnected = True
             logger.debug(f"Client disconnected during streaming (GeneratorExit, {endpoint})")
+        except asyncio.CancelledError:
+            # Starlette cancels the response task when the client disconnects
+            # (ASGI spec < 2.4, as served by uvicorn). Record it, then let the
+            # cancellation propagate.
+            client_disconnected = True
+            logger.debug(f"Client disconnected during streaming (cancelled, {endpoint})")
+            raise
         except (
             httpx.HTTPError, HTTPException, ValueError, RuntimeError, UpstreamStreamError
         ) as e:
@@ -379,7 +564,12 @@ def _make_stream_wrapper(
                 pass
             raise
         finally:
-            await http_client.close()
+            # Shielded: after a disconnect the task is cancelled, and an unshielded
+            # await would abort the cleanup and leak the per-request client.
+            with anyio.CancelScope(shield=True):
+                with anyio.move_on_after(STREAM_CLEANUP_TIMEOUT_SECONDS):
+                    await chunks.aclose()
+                    await http_client.close()
             error_status = _stream_error_status(streaming_error)
             if streaming_error:
                 error_type = type(streaming_error).__name__
@@ -388,6 +578,7 @@ def _make_stream_wrapper(
                     f"HTTP {error_status} - POST {endpoint} (streaming) - [{error_type}] {error_msg[:100]}"
                 )
             elif client_disconnected:
+                enrich_current_metrics(outcome=OUTCOME_CLIENT_DISCONNECTED)
                 logger.info(f"HTTP 200 - POST {endpoint} (streaming) - client disconnected")
             else:
                 logger.info(f"HTTP 200 - POST {endpoint} (streaming) - completed")
@@ -398,6 +589,70 @@ def _make_stream_wrapper(
                     debug_logger.discard_buffers()
 
     return stream_wrapper
+
+
+async def _wait_for_client_disconnect(receive: Receive) -> None:
+    """
+    Return once the ASGI server reports that the client disconnected.
+
+    Only valid after the request body has been read: from then on the server
+    sends nothing but ``http.disconnect``.
+
+    Args:
+        receive: The request's ASGI receive callable.
+    """
+    while True:
+        message: Message = await receive()
+        if message.get("type") == "http.disconnect":
+            return
+
+
+async def _collect_unless_client_disconnects(
+    collect: Awaitable[Any], receive: Optional[Receive]
+) -> Any:
+    """
+    Await a non-streaming collection, cancelling it if the client disconnects.
+
+    A non-streaming response is only written after the whole upstream response
+    has been collected, which can take many minutes. When the client gives up
+    first (e.g. its own request timeout), finishing the upstream generation only
+    burns credits for an answer nobody receives.
+
+    Args:
+        collect: The collection coroutine.
+        receive: The request's ASGI receive callable, or None to skip watching.
+
+    Returns:
+        The collection result.
+
+    Raises:
+        ClientDisconnectedError: The client disconnected; the collection was cancelled.
+    """
+    if receive is None:
+        return await collect
+
+    collect_task = asyncio.ensure_future(collect)
+    watch_task = asyncio.ensure_future(_wait_for_client_disconnect(receive))
+    try:
+        done, _ = await asyncio.wait(
+            {collect_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if collect_task in done:
+            return collect_task.result()
+        if watch_task.exception() is not None:
+            # The watcher itself failed (unexpected receive error): stop watching,
+            # but keep serving the request.
+            logger.debug(f"Client disconnect watcher stopped: {watch_task.exception()!r}")
+            return await collect_task
+        raise ClientDisconnectedError("Client disconnected before the response was complete.")
+    finally:
+        pending = [task for task in (collect_task, watch_task) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            with anyio.CancelScope(shield=True):
+                with anyio.move_on_after(STREAM_CLEANUP_TIMEOUT_SECONDS):
+                    await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _dispatch_success(
@@ -414,6 +669,8 @@ async def _dispatch_success(
     stream_error_chunk: Optional[StreamErrorChunk] = None,
     stream_headers: Optional[Dict[str, str]] = None,
     web_search: Optional[WebSearchSession] = None,
+    stream_keepalive: StreamKeepalive = SSE_COMMENT_KEEPALIVE,
+    receive: Optional[Receive] = None,
 ) -> Any:
     """
     Turn a successful (HTTP 200) Kiro response into a client response.
@@ -438,9 +695,15 @@ async def _dispatch_success(
         web_search: Gateway web_search session when the tool was injected; passed
             to the stream factory and collector so they continue the response
             after a search.
+        stream_keepalive: Keepalive frame for streaming responses.
+        receive: The request's ASGI receive callable. For non-streaming
+            requests it is watched for a client disconnect, which cancels the
+            upstream collection; ``None`` disables the watch.
 
     Returns:
-        A StreamingResponse (streaming) or JSONResponse (non-streaming).
+        A StreamingResponse (streaming), a JSONResponse (non-streaming), or an
+        empty 499 Response when the client disconnected before the
+        non-streaming response was ready.
     """
     if stream:
         stream_source = make_stream(
@@ -456,25 +719,40 @@ async def _dispatch_success(
             http_client=http_client,
             stream_source=stream_source,
             stream_error_chunk=stream_error_chunk,
+            stream_keepalive=stream_keepalive,
         )
-        return StreamingResponse(
+        return _ClosingStreamingResponse(
             wrapper(), media_type="text/event-stream", headers=stream_headers
         )
 
     # Non-streaming: collect the whole response. A mid-response disconnect
     # (UpstreamStreamError) is safe to retry here because no bytes have reached
     # the client yet - the JSONResponse below is only built after full collection.
-    client_body = await collect_nonstreaming_with_retry(
-        initial_response=response,
-        make_request=make_retry_request,
-        collect=lambda _resp: collect_response(
-            http_client=http_client,
-            response=_resp,
-            auth_manager=auth_manager,
-            model_cache=model_cache,
-            web_search=web_search,
-        ),
-    )
+    try:
+        client_body = await _collect_unless_client_disconnects(
+            collect_nonstreaming_with_retry(
+                initial_response=response,
+                make_request=make_retry_request,
+                collect=lambda _resp: collect_response(
+                    http_client=http_client,
+                    response=_resp,
+                    auth_manager=auth_manager,
+                    model_cache=model_cache,
+                    web_search=web_search,
+                ),
+            ),
+            receive,
+        )
+    except ClientDisconnectedError:
+        await http_client.close()
+        enrich_current_metrics(outcome=OUTCOME_CLIENT_DISCONNECTED)
+        logger.info(
+            f"HTTP {CLIENT_CLOSED_REQUEST_STATUS_CODE} - POST {endpoint} (non-streaming) - "
+            f"client disconnected; upstream request cancelled"
+        )
+        if debug_logger:
+            debug_logger.discard_buffers()
+        return Response(status_code=CLIENT_CLOSED_REQUEST_STATUS_CODE)
     await http_client.close()
     logger.info(f"HTTP 200 - POST {endpoint} (non-streaming) - completed")
     if debug_logger:
@@ -494,6 +772,7 @@ async def execute_kiro_request(
     build_error_response: ErrorResponseBuilder,
     build_client_error: Optional[ClientErrorBuilder] = None,
     stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_keepalive: StreamKeepalive = SSE_COMMENT_KEEPALIVE,
     stream_headers: Optional[Dict[str, str]] = None,
     session_key: Optional[str] = None,
 ) -> Any:
@@ -523,6 +802,8 @@ async def execute_kiro_request(
             failed). ``None`` raises ``HTTPException`` instead.
         stream_error_chunk: ``exception -> SSE text`` emitted when a stream
             fails mid-way. ``None`` emits ``data: [DONE]``.
+        stream_keepalive: Frame sent while a stream has nothing to forward
+            (default: an SSE comment; Anthropic uses ``event: ping``).
         stream_headers: Extra headers for streaming responses.
         session_key: Conversation key for balanced account scheduling
             (``account_scheduling.derive_session_key``); ignored in legacy mode.
@@ -547,6 +828,7 @@ async def execute_kiro_request(
             build_error_response=build_error_response,
             build_client_error=build_client_error,
             stream_error_chunk=stream_error_chunk,
+            stream_keepalive=stream_keepalive,
             stream_headers=stream_headers,
             session_key=session_key,
         )
@@ -561,6 +843,7 @@ async def execute_kiro_request(
         build_error_response=build_error_response,
         build_client_error=build_client_error,
         stream_error_chunk=stream_error_chunk,
+        stream_keepalive=stream_keepalive,
         stream_headers=stream_headers,
     )
 
@@ -577,6 +860,7 @@ async def _execute_with_account_system(
     build_error_response: ErrorResponseBuilder,
     build_client_error: Optional[ClientErrorBuilder] = None,
     stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_keepalive: StreamKeepalive = SSE_COMMENT_KEEPALIVE,
     stream_headers: Optional[Dict[str, str]] = None,
     session_key: Optional[str] = None,
 ) -> Any:
@@ -682,6 +966,8 @@ async def _execute_with_account_system(
                     make_stream=make_stream,
                     collect_response=collect_response,
                     stream_error_chunk=stream_error_chunk,
+                    stream_keepalive=stream_keepalive,
+                    receive=request.receive,
                     stream_headers=stream_headers,
                     web_search=web_search,
                 )
@@ -802,6 +1088,7 @@ async def _execute_legacy(
     build_error_response: ErrorResponseBuilder,
     build_client_error: Optional[ClientErrorBuilder] = None,
     stream_error_chunk: Optional[StreamErrorChunk] = None,
+    stream_keepalive: StreamKeepalive = SSE_COMMENT_KEEPALIVE,
     stream_headers: Optional[Dict[str, str]] = None,
 ) -> Any:
     """
@@ -888,6 +1175,8 @@ async def _execute_legacy(
             make_stream=make_stream,
             collect_response=collect_response,
             stream_error_chunk=stream_error_chunk,
+            stream_keepalive=stream_keepalive,
+            receive=request.receive,
             stream_headers=stream_headers,
             web_search=web_search,
         )

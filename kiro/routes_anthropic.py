@@ -52,7 +52,7 @@ from kiro.streaming_anthropic import (
 )
 from kiro.observability import enrich_current_metrics
 from kiro.http_client import KiroHttpClient
-from kiro.routes_common import execute_kiro_request
+from kiro.routes_common import StreamKeepalive, execute_kiro_request
 from kiro.account_scheduling import derive_session_key
 from kiro.tokenizer import estimate_request_tokens
 from kiro.web_search import WebSearchSession
@@ -144,6 +144,15 @@ def _anthropic_stream_error_chunk(error: Exception) -> str:
     """
     payload = {"type": "error", "error": {"type": "api_error", "message": str(error)}}
     return f"event: error\ndata: {json.dumps(payload)}\n\n"
+
+
+# Anthropic's API sends ``ping`` events while a response is in progress; clients
+# such as Claude Code rely on them to tell a slow response from a dead stream.
+# A ping must follow ``message_start``.
+_ANTHROPIC_STREAM_KEEPALIVE = StreamKeepalive(
+    chunk=f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n",
+    after_first_chunk=True,
+)
 
 
 # --- Security scheme ---
@@ -461,6 +470,7 @@ async def messages(
         build_error_response=_build_error,
         build_client_error=_anthropic_client_error,
         stream_error_chunk=_anthropic_stream_error_chunk,
+        stream_keepalive=_ANTHROPIC_STREAM_KEEPALIVE,
         stream_headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",

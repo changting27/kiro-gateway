@@ -893,6 +893,30 @@ The fallback does not apply when the refusal comes after output has started
 model in the chain refuses, the original refusal is returned. The setting is empty by
 default, which keeps native Kiro behaviour.
 
+### Slow responses, idle-stream aborts and client timeouts
+
+With a large context, Kiro can take minutes to produce one response, for example
+when the model writes a long tool-call argument such as a whole file. The gateway
+must buffer a tool call until it is complete, so the client may receive nothing
+for that time. To keep the stream alive, the gateway sends a keepalive frame after
+`STREAMING_KEEPALIVE_INTERVAL` seconds without output (`event: ping` on
+Anthropic Messages, an SSE comment on OpenAI Chat and Responses):
+
+```env
+STREAMING_KEEPALIVE_INTERVAL=15   # 0 disables keepalives
+```
+
+When a client gives up on a request (stream closed, or a non-streaming request
+timed out), the gateway stops reading the upstream response so Kiro stops
+generating an answer nobody receives. Such requests are logged as
+`client disconnected` and recorded with `outcome=client_disconnected` in the
+observability metrics (status `499` for non-streaming requests).
+
+If a client still times out, raise its own limits; for Claude Code these are
+`API_TIMEOUT_MS` (whole request, default 600000) and
+`CLAUDE_STREAM_IDLE_TIMEOUT_MS` (silence within a stream). Asking the model to
+write large files in several smaller edits avoids the long silent stretches.
+
 ### "Model may not exist" with an HTML 404 from upstream
 
 If clients such as Claude Code report that a model does not exist while

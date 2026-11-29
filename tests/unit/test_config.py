@@ -1641,3 +1641,52 @@ class TestTokenRefreshRetryConfig:
             assert config_module.TOKEN_REFRESH_MAX_ATTEMPTS == expected
 
         importlib.reload(config_module)
+
+
+class TestStreamingKeepaliveIntervalConfig:
+    """Tests for STREAMING_KEEPALIVE_INTERVAL parsing."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (None, 15.0),
+            ("", 15.0),
+            ("   ", 15.0),
+            ("0", 0.0),
+            ("5", 5.0),
+            ("2.5", 2.5),
+            ("-1", 15.0),
+            ("abc", 15.0),
+            ("nan", 15.0),
+            ("inf", 15.0),
+            ("-inf", 15.0),
+        ],
+    )
+    def test_parse_keepalive_interval(self, raw, expected):
+        """
+        What it does: Valid values are used, 0 disables, invalid values fall back.
+        Purpose: A typo must not disable keepalives or crash startup.
+        """
+        from kiro.config import _parse_keepalive_interval
+
+        assert _parse_keepalive_interval(raw) == expected
+
+    def test_module_value_reads_environment(self):
+        """
+        What it does: STREAMING_KEEPALIVE_INTERVAL is read from the environment.
+        Purpose: The setting reaches the module constant the routes read.
+        """
+        import importlib
+        import kiro.config as config_module
+
+        original_getenv = os.getenv
+
+        def mock_getenv(key, default=None):
+            if key == "STREAMING_KEEPALIVE_INTERVAL":
+                return "7"
+            return original_getenv(key, default)
+
+        with patch.object(os, "getenv", side_effect=mock_getenv):
+            importlib.reload(config_module)
+
+        assert config_module.STREAMING_KEEPALIVE_INTERVAL == 7.0
