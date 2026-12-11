@@ -52,10 +52,32 @@ from kiro.config import (
     SSL_VERIFY,
     STREAMING_READ_TIMEOUT,
 )
+from kiro.account_errors import AccountAuthError
 from kiro.auth import KiroAuthManager
 from kiro.utils import get_kiro_generation_headers, get_kiro_headers
 from kiro.network_errors import classify_network_error, get_short_error_message, NetworkErrorInfo
 from kiro.reasoning_replay import strip_reasoning
+
+
+def _account_auth_error(exc: Exception) -> AccountAuthError:
+    """
+    Wrap a credential failure in an AccountAuthError with a safe message.
+
+    Args:
+        exc: The error raised while obtaining or refreshing the access token.
+
+    Returns:
+        The AccountAuthError to raise. For a rejected refresh request only the
+        status code is kept: the response body is not included.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        message = (
+            f"Token refresh was rejected (HTTP {exc.response.status_code}). "
+            "Log in to this Kiro account again (e.g. 'kiro-cli login')."
+        )
+    else:
+        message = str(exc) or "Failed to obtain an access token for this Kiro account."
+    return AccountAuthError(message)
 
 
 class KiroHttpClient:
@@ -167,6 +189,39 @@ class KiroHttpClient:
             )
         return self.client
     
+    async def _access_token_or_auth_error(self) -> str:
+        """
+        Get the account's access token, refreshing it when needed.
+
+        Returns:
+            A valid access token.
+
+        Raises:
+            AccountAuthError: The credentials could not produce a token (refresh
+                rejected, or no token obtained). Network failures while
+                refreshing are left as httpx.RequestError for the retry loop.
+        """
+        try:
+            return await self.auth_manager.get_access_token()
+        except AccountAuthError:
+            raise
+        except (ValueError, httpx.HTTPStatusError) as exc:
+            raise _account_auth_error(exc) from exc
+
+    async def _force_refresh_or_auth_error(self) -> None:
+        """
+        Force a token refresh after an upstream 403.
+
+        Raises:
+            AccountAuthError: The refresh was rejected or returned no token.
+        """
+        try:
+            await self.auth_manager.force_refresh()
+        except AccountAuthError:
+            raise
+        except (ValueError, httpx.HTTPStatusError) as exc:
+            raise _account_auth_error(exc) from exc
+
     async def close(self) -> None:
         """
         Closes the HTTP client if this instance owns it.
@@ -312,7 +367,7 @@ class KiroHttpClient:
         while attempt < max_attempts and sends_left > 0:
             sends_left -= 1
             try:
-                token = await self.auth_manager.get_access_token()
+                token = await self._access_token_or_auth_error()
                 if is_generation:
                     # Generation requests follow the configured client profile
                     # (kiro-cli headers by default); other calls keep IDE headers.
@@ -395,7 +450,7 @@ class KiroHttpClient:
                         f"{general_max_attempts})"
                     )
                     await self._close_response_for_retry(response)
-                    await self.auth_manager.force_refresh()
+                    await self._force_refresh_or_auth_error()
                     attempt += 1
                     continue
 

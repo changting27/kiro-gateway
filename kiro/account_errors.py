@@ -48,6 +48,30 @@ class ErrorType(Enum):
     RECOVERABLE = "recoverable"
 
 
+# Reason recorded when an account's credentials cannot produce an access token
+# (e.g. the refresh token was revoked: AWS SSO OIDC ``invalid_grant``).
+ACCOUNT_AUTH_FAILURE_REASON: str = "ACCOUNT_AUTH_FAILED"
+
+# Status recorded for that failure (no upstream response exists): the account's
+# credentials are rejected, like an upstream 401.
+ACCOUNT_AUTH_FAILURE_STATUS: int = 401
+
+# Status returned to the client when no account can authenticate: the gateway
+# cannot serve the request until credentials are renewed.
+ACCOUNT_AUTH_FAILURE_CLIENT_STATUS: int = 503
+
+
+class AccountAuthError(ValueError):
+    """
+    Raised when an account's credentials cannot produce a usable access token.
+
+    The failure belongs to the account, not to the request, so callers with
+    several accounts fail over to the next one. Subclasses ValueError, which
+    the auth layer raised for these failures before, so existing handlers keep
+    working.
+    """
+
+
 def classify_error(
     status_code: int,
     reason: Optional[str],

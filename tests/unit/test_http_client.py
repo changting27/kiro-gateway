@@ -1841,3 +1841,114 @@ class TestRetryBudgetExhaustion:
         assert result is responses[-1]
         assert sends == INVALID_MODEL_MAX_RETRIES + 1
 
+
+
+class TestAccountAuthErrors:
+    """Credential failures surface as AccountAuthError so routes can fail over."""
+
+    @staticmethod
+    def _client_returning(*responses):
+        mock_client = AsyncMock()
+        mock_client.is_closed = False
+        mock_client.request = AsyncMock(side_effect=list(responses))
+        return mock_client
+
+    @pytest.mark.asyncio
+    async def test_token_value_error_becomes_account_auth_error(self, mock_auth_manager_for_http):
+        """
+        What it does: A ValueError from get_access_token is raised as AccountAuthError.
+        Purpose: Routes treat it as an account failure, not an internal error.
+        """
+        from kiro.account_errors import AccountAuthError
+
+        mock_auth_manager_for_http.get_access_token = AsyncMock(
+            side_effect=ValueError("Token expired and refresh failed.")
+        )
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        mock_client = self._client_returning()
+
+        with patch.object(http_client, "_get_client", return_value=mock_client):
+            with pytest.raises(AccountAuthError) as exc_info:
+                await http_client.request_with_retry("POST", "https://api.example.com/x", {})
+
+        assert "refresh failed" in str(exc_info.value)
+        assert isinstance(exc_info.value, ValueError)
+        mock_client.request.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rejected_refresh_hides_response_body(self, mock_auth_manager_for_http):
+        """
+        What it does: An HTTPStatusError from the refresh endpoint keeps only its status.
+        Purpose: The auth server's body may echo credentials and must not leak.
+        """
+        from kiro.account_errors import AccountAuthError
+
+        error = httpx.HTTPStatusError(
+            "rejected",
+            request=httpx.Request("POST", "https://oidc.example.com/token"),
+            response=httpx.Response(400, text='{"refresh_token":"secret-value"}'),
+        )
+        mock_auth_manager_for_http.get_access_token = AsyncMock(side_effect=error)
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+
+        with patch.object(http_client, "_get_client", return_value=self._client_returning()):
+            with pytest.raises(AccountAuthError) as exc_info:
+                await http_client.request_with_retry("POST", "https://api.example.com/x", {})
+
+        assert "HTTP 400" in str(exc_info.value)
+        assert "secret-value" not in str(exc_info.value)
+        assert exc_info.value.__cause__ is error
+
+    @pytest.mark.asyncio
+    async def test_failed_force_refresh_after_403_becomes_account_auth_error(
+        self, mock_auth_manager_for_http
+    ):
+        """
+        What it does: A rejected forced refresh after a 403 raises AccountAuthError.
+        Purpose: The same failover applies when the token dies mid-session.
+        """
+        from kiro.account_errors import AccountAuthError
+
+        mock_auth_manager_for_http.force_refresh = AsyncMock(side_effect=ValueError("no token"))
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        forbidden = AsyncMock()
+        forbidden.status_code = 403
+        forbidden.aclose = AsyncMock()
+
+        with patch.object(http_client, "_get_client", return_value=self._client_returning(forbidden)):
+            with patch("kiro.http_client.get_kiro_headers", return_value={}):
+                with pytest.raises(AccountAuthError):
+                    await http_client.request_with_retry("POST", "https://api.example.com/x", {})
+
+        mock_auth_manager_for_http.force_refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_network_error_during_refresh_is_not_an_auth_error(
+        self, mock_auth_manager_for_http
+    ):
+        """
+        What it does: A connect error while refreshing keeps the network retry path.
+        Purpose: A transient outage of the auth endpoint must not penalize the
+        account as having bad credentials.
+        """
+        from kiro.account_errors import AccountAuthError
+
+        mock_auth_manager_for_http.get_access_token = AsyncMock(
+            side_effect=[httpx.ConnectError("down"), "test_access_token"]
+        )
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        ok = AsyncMock()
+        ok.status_code = 200
+
+        with patch.object(http_client, "_get_client", return_value=self._client_returning(ok)):
+            with patch("kiro.http_client.get_kiro_headers", return_value={}):
+                with patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock):
+                    try:
+                        response = await http_client.request_with_retry(
+                            "POST", "https://api.example.com/x", {}
+                        )
+                    except AccountAuthError:  # pragma: no cover - the regression
+                        pytest.fail("network error was converted to AccountAuthError")
+
+        assert response.status_code == 200
+        assert mock_auth_manager_for_http.get_access_token.await_count == 2

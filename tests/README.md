@@ -120,6 +120,7 @@ tests/
 │   ├── test_upstream_intermediary_error_flow.py # Non-AWS proxy errors → actionable 502 across all surfaces/modes/account paths
 │   ├── test_invalid_model_retry_flow.py # INVALID_MODEL_ID retry consistency across all API surfaces/modes
 │   ├── test_client_disconnect_flow.py # Client disconnect outcome, upstream cancellation and stream keepalives across all surfaces/modes
+│   ├── test_account_auth_failover_flow.py # Revoked/invalid account credentials → failover or actionable 503 across all surfaces/modes
 │   ├── test_content_filter_refusal_flow.py # CONTENT_FILTERED refusal surfaced (not silent empty 200) across all surfaces/modes
 │   ├── test_refusal_fallback_flow.py # REFUSAL_FALLBACK_MODELS: refused request answered by the next model across all surfaces/modes/account paths
 │   ├── test_prompt_token_usage_flow.py # Final usage reports Kiro's real prompt size (not the local estimate) across all surfaces/modes

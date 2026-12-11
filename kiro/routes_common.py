@@ -71,6 +71,12 @@ from kiro.refusal_fallback import (
     parse_fallback_chains,
     replace_model_id,
 )
+from kiro.account_errors import (
+    ACCOUNT_AUTH_FAILURE_CLIENT_STATUS,
+    ACCOUNT_AUTH_FAILURE_REASON,
+    ACCOUNT_AUTH_FAILURE_STATUS,
+    AccountAuthError,
+)
 from kiro.observability import OUTCOME_CLIENT_DISCONNECTED, enrich_current_metrics
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.web_search import WebSearchSession, inject_web_search_tool
@@ -350,6 +356,21 @@ async def _read_error_text(response: httpx.Response) -> str:
 # Status reported when the upstream closes the connection mid-response. The
 # gateway itself did not fail, so this is a Bad Gateway, not an Internal Server Error.
 UPSTREAM_DISCONNECT_STATUS_CODE: int = 502
+
+
+def _account_auth_message(account_id: Optional[str], error: AccountAuthError) -> str:
+    """
+    Build the client-facing message for an account whose credentials failed.
+
+    Args:
+        account_id: The account that failed, or None in single-account mode.
+        error: The authentication failure (its message carries no secrets).
+
+    Returns:
+        A message telling the operator which credentials to renew.
+    """
+    subject = f"Kiro account {account_id}" if account_id else "The Kiro account"
+    return f"{subject} could not authenticate: {error}"
 
 
 def _stream_error_status(error: Optional[Exception]) -> int:
@@ -1036,6 +1057,25 @@ async def _execute_with_account_system(
                 await account_manager.handle_quota_exceeded(account.id)
             continue
 
+        except AccountAuthError as e:
+            # The account's credentials cannot produce a token (e.g. revoked
+            # refresh token). That is an account failure: penalize it in the
+            # Circuit Breaker and try the next account.
+            await http_client.close()
+            await account_manager.report_failure(
+                account.id,
+                model,
+                ErrorType.RECOVERABLE,
+                ACCOUNT_AUTH_FAILURE_STATUS,
+                ACCOUNT_AUTH_FAILURE_REASON,
+            )
+            last_error_message = _account_auth_message(account.id, e)
+            last_error_status = ACCOUNT_AUTH_FAILURE_CLIENT_STATUS
+            logger.error(f"Account {account.id} cannot authenticate: {e}")
+            if len(all_accounts) == 1:
+                break
+            logger.warning(f"Authentication failed on account {account.id}, trying next account")
+            continue
         except HTTPException as e:
             await http_client.close()
             if e.status_code in (502, 504):
@@ -1181,6 +1221,13 @@ async def _execute_legacy(
             web_search=web_search,
         )
 
+    except AccountAuthError as e:
+        await http_client.close()
+        message = _account_auth_message(None, e)
+        logger.error(f"HTTP {ACCOUNT_AUTH_FAILURE_CLIENT_STATUS} - POST {endpoint} - {message}")
+        if debug_logger:
+            debug_logger.flush_on_error(ACCOUNT_AUTH_FAILURE_CLIENT_STATUS, message)
+        return _gateway_error(build_client_error, ACCOUNT_AUTH_FAILURE_CLIENT_STATUS, message)
     except HTTPException as e:
         await http_client.close()
         if e.status_code in (502, 504):

@@ -380,6 +380,13 @@ bindings are ignored and expire on their own.
 
 When one account returns an error (429 rate limit, 402 quota exceeded), the gateway automatically tries the next account from the list. If an account fails several times in a row, the gateway temporarily stops using it and periodically checks if it has recovered.
 
+The same applies when an account's credentials stop working, for example when its
+refresh token was revoked (`invalid_grant`): the gateway logs
+`Account ... cannot authenticate`, tries the next account, and keeps the broken one
+in cooldown. When no account can authenticate, clients get HTTP 503 saying which
+credentials to renew. Log in to that account again (`kiro-cli login`); the gateway
+reloads kiro-cli SQLite credentials on its next refresh attempt, without a restart.
+
 For a single account, failover doesn't work — you get the original error from Kiro API.
 
 For complete configuration examples (including per-account region settings), see [`credentials.json.example`](credentials.json.example).
