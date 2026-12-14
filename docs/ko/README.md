@@ -232,6 +232,7 @@ PROXY_API_KEY="my-super-secret-password-123"
 | CLI 도구 | 데이터베이스 경로 |
 |----------|------------------|
 | kiro-cli | `~/.local/share/kiro-cli/data.sqlite3` |
+| kiro-cli (Windows) | `%LOCALAPPDATA%\kiro-cli\data.sqlite3` → `.env`: `~/AppData/Local/kiro-cli/data.sqlite3` |
 | amazon-q-developer-cli | `~/.local/share/amazon-q/data.sqlite3` |
 
 게이트웨이는 `auth_kv` 테이블에서 자격 증명을 읽습니다:

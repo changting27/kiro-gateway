@@ -233,7 +233,8 @@ PROXY_API_KEY="my-super-secret-password-123"
 
 | CLI Tool | Database Path |
 |----------|---------------|
-| kiro-cli | `~/.local/share/kiro-cli/data.sqlite3` |
+| kiro-cli (Linux/macOS) | `~/.local/share/kiro-cli/data.sqlite3` |
+| kiro-cli (Windows) | `%LOCALAPPDATA%\kiro-cli\data.sqlite3` — write it as `~/AppData/Local/kiro-cli/data.sqlite3` in `.env` (only `~` is expanded) |
 | amazon-q-developer-cli | `~/.local/share/amazon-q/data.sqlite3` |
 
 The gateway reads credentials from the `auth_kv` table which stores:

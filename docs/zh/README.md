@@ -231,7 +231,8 @@ PROXY_API_KEY="my-super-secret-password-123"
 
 | CLI 工具 | 数据库路径 |
 |----------|-----------|
-| kiro-cli | `~/.local/share/kiro-cli/data.sqlite3` |
+| kiro-cli（Linux/macOS） | `~/.local/share/kiro-cli/data.sqlite3` |
+| kiro-cli（Windows） | `%LOCALAPPDATA%\kiro-cli\data.sqlite3`，在 `.env` 中写成 `~/AppData/Local/kiro-cli/data.sqlite3`（只展开 `~`） |
 | amazon-q-developer-cli | `~/.local/share/amazon-q/data.sqlite3` |
 
 网关从 `auth_kv` 表读取凭据，该表存储：
