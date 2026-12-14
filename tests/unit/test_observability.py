@@ -17,6 +17,7 @@ All tests are network-isolated and reset the global registry between cases.
 
 import json
 import glob
+from pathlib import Path
 
 import pytest
 
@@ -367,7 +368,7 @@ class TestJsonlSink:
 
         files = glob.glob(str(tmp_path / "requests-*.jsonl"))
         assert len(files) == 1
-        lines = open(files[0], encoding="utf-8").read().strip().splitlines()
+        lines = Path(files[0]).read_text(encoding="utf-8").strip().splitlines()
         assert len(lines) == 2
         assert json.loads(lines[0]) == {"a": 1}
         assert json.loads(lines[1]) == {"b": 2}
@@ -404,7 +405,7 @@ class TestRecordRequest:
 
         assert obs.registry.snapshot()["requests_total"] == 1
         files = glob.glob(str(tmp_path / "requests-*.jsonl"))
-        assert files and open(files[0]).read().strip()
+        assert files and Path(files[0]).read_text(encoding="utf-8").strip()
 
     def test_disabled_records_nothing(self, tmp_path, monkeypatch):
         """

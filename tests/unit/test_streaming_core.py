@@ -20,6 +20,22 @@ import httpx
 from unittest.mock import AsyncMock, MagicMock, patch
 from dataclasses import asdict
 
+
+def _close_unawaited(awaitable: object) -> None:
+    """
+    Close an awaitable that a mocked asyncio.wait_for discards without awaiting.
+
+    parse_kiro_stream passes ``byte_iterator.__anext__()`` to asyncio.wait_for. A
+    mock that raises instead of awaiting it leaves the coroutine unawaited, and
+    Python 3.13+ reports a RuntimeWarning when it is garbage collected.
+
+    Args:
+        awaitable: The awaitable passed to the mocked asyncio.wait_for.
+    """
+    close = getattr(awaitable, "close", None)
+    if callable(close):
+        close()
+
 from kiro.streaming_core import (
     KiroEvent,
     StreamResult,
@@ -458,7 +474,8 @@ class TestParseKiroStream:
         
         mock_response.aiter_bytes = mock_aiter_bytes
         
-        async def mock_wait_for_timeout(*args, **kwargs):
+        async def mock_wait_for_timeout(awaitable, *args, **kwargs):
+            _close_unawaited(awaitable)
             raise asyncio.TimeoutError()
         
         print("Action: Parsing stream with timeout...")
@@ -487,7 +504,8 @@ class TestParseKiroStream:
         mock_response.aiter_bytes = mock_aiter_bytes
         
         # Mock wait_for to raise StopAsyncIteration (empty response)
-        async def mock_wait_for_empty(*args, **kwargs):
+        async def mock_wait_for_empty(awaitable, *args, **kwargs):
+            _close_unawaited(awaitable)
             raise StopAsyncIteration()
         
         print("Action: Parsing empty stream...")
@@ -1179,7 +1197,8 @@ class TestStreamingCoreErrorHandling:
         
         mock_response.aiter_bytes = mock_aiter_bytes
         
-        async def mock_wait_for_timeout(*args, **kwargs):
+        async def mock_wait_for_timeout(awaitable, *args, **kwargs):
+            _close_unawaited(awaitable)
             raise asyncio.TimeoutError()
         
         print("Action: Parsing stream with timeout...")
@@ -2005,7 +2024,8 @@ class TestParseKiroStreamUpstreamError:
 
         mock_response.aiter_bytes = mock_aiter_bytes
 
-        async def mock_wait_for_timeout(*args, **kwargs):
+        async def mock_wait_for_timeout(awaitable, *args, **kwargs):
+            _close_unawaited(awaitable)
             raise asyncio.TimeoutError()
 
         print("Action: Parsing stream with a timeout...")
