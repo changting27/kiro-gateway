@@ -109,6 +109,7 @@ class TestProtectedPathGuardErrors:
         "relative",
         [
             ".local/share/kiro-cli/data.sqlite3",
+            "AppData/Local/kiro-cli/data.sqlite3",
             ".kiro-accounts/example/kiro-cli/data.sqlite3",
             ".aws/sso/cache/example.json",
             ".kiro/settings.json",

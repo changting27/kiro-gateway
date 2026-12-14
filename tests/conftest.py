@@ -70,12 +70,14 @@ os.environ.update(_TEST_ENV)
 
 _ORIGINAL_CWD = os.getcwd()
 
-# Paths no test may open, connect to, rename, or delete.
+# Paths no test may open, connect to, rename, or delete. The list is the same on
+# every OS; a location that does not exist on the current platform is harmless.
 _PROTECTED_DIRS = tuple(
     os.path.realpath(str(_HOME / part))
     for part in (
         ".local/share/kiro-cli",
         ".local/share/amazon-q",
+        "AppData/Local/kiro-cli",  # kiro-cli on Windows (%LOCALAPPDATA%\kiro-cli)
         ".kiro-accounts",
         ".kiro",
         ".aws/sso",
