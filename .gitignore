@@ -7,6 +7,9 @@ state.json
 # IDE
 .vscode/
 .idea/
+# Kiro workspace state. The shared steering notes and agent config under .kiro/
+# are tracked anyway (ignore rules do not apply to tracked files); this keeps a
+# developer's local notes and specs out. Add a new shared file with git add -f.
 .kiro/
 .shard/
 

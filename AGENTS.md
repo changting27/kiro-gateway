@@ -159,13 +159,15 @@ Every behavior change must include tests. Tests are expected to exercise failure
 - Prefer descriptive names such as `test_<behavior>_<expected_result>`.
 - Use test classes such as `Test*Success`, `Test*Errors`, and `Test*EdgeCases` where they improve organization.
 - Validate changed behavior with targeted tests, then run broader checks in proportion to the change.
+- Keep tests platform-neutral. The suite must pass on Linux with Python 3.10 and on Windows with Python 3.13; `.github/workflows/tests.yml` runs both on every push and pull request.
+- A clean run has no warnings. Close files, database connections, and coroutines a mock does not await; `pytest.ini` filters only two dependency deprecation warnings by exact message.
 - Run `git diff --check` before committing.
 
 `manual_api_test.py` performs real network operations and must only be run deliberately with authorized credentials.
 
 ## Configuration
 
-Configuration is loaded from `.env`; `.env.example` is the public template. A deployment requires `PROXY_API_KEY` and one supported credential source. Important optional settings include:
+Configuration is loaded from `.env`; `.env.example` is the public template. A deployment requires `PROXY_API_KEY` and one supported credential source. The code is the same on every platform: differences between machines, such as credential paths, CA files, and ports, belong in `.env` or `credentials.json`, not in `sys.platform` branches. Important optional settings include:
 
 - `PROFILE_ARN`
 - `KIRO_REGION` and `KIRO_API_REGION`

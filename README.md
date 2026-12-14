@@ -77,7 +77,7 @@ Made with ❤️ by [@Jwadow](https://github.com/jwadow)
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.10+ on Linux, macOS or Windows (CI runs the test suite on Linux and Windows)
 - One of the following:
   - [Kiro IDE](https://kiro.dev/) with logged in account, OR
   - [Kiro CLI](https://kiro.dev/cli/) with AWS SSO (AWS IAM Identity Center, OIDC) - free Builder ID or corporate account
@@ -95,7 +95,7 @@ cd kiro-gateway
 pip install -r requirements.txt
 
 # Configure (see Configuration section)
-cp .env.example .env
+cp .env.example .env    # Windows cmd: copy .env.example .env
 # Copy and edit .env with your credentials
 
 # Start the server
@@ -220,6 +220,7 @@ If you use `kiro-cli` and prefer to use its SQLite database directly:
 
 ```env
 KIRO_CLI_DB_FILE="~/.local/share/kiro-cli/data.sqlite3"
+# Windows: KIRO_CLI_DB_FILE="~/AppData/Local/kiro-cli/data.sqlite3"
 
 # Password to protect YOUR proxy server
 PROXY_API_KEY="my-super-secret-password-123"
@@ -813,6 +814,8 @@ When enabled, requests are logged to the `debug_logs/` folder:
 | `response_stream_modified.txt` | Transformed stream (OpenAI format) |
 | `app_logs.txt` | Application logs for the request |
 | `error_info.json` | Error details (only on errors) |
+
+> **Privacy:** debug files hold your full conversation, and `kiro_request_body.json` holds your `profileArn`, which contains your AWS account ID. Tokens and the gateway API key are not written. `debug_logs/` is gitignored; before sharing these files (for example in a public issue), replace the `profileArn` value and remove anything private.
 
 ---
 

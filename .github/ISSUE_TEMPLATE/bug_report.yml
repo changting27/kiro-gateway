@@ -15,6 +15,14 @@ body:
         4. Attach files from `debug_logs/` folder below
         **Note: For the "Improperly formed request" error logs are required!**
 
+        **Before you attach anything:** issues are public. `request_body.json` and
+        `kiro_request_body.json` contain your full conversation, and
+        `kiro_request_body.json` contains your `profileArn` (it includes your AWS
+        account ID). Replace the `profileArn` value, and remove anything private
+        from the conversation and from `app_logs.txt` (file paths, usernames,
+        hostnames, internal URLs). Never attach `.env`, `credentials.json` or
+        token files.
+
   - type: input
     id: version
     attributes:

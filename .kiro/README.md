@@ -1,7 +1,8 @@
 # `.kiro/` — Kiro CLI workspace config
 
-Project configuration for [Kiro CLI](https://kiro.dev/cli/). Commit this directory;
-it is shared team configuration.
+Project configuration for [Kiro CLI](https://kiro.dev/cli/). The files listed below
+are tracked and shared. `.gitignore` ignores everything else under `.kiro/`, so
+local notes and specs stay on your machine; add a new shared file with `git add -f`.
 
 ## Layout
 

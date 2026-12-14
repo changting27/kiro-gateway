@@ -75,7 +75,7 @@ Dibuat dengan ❤️ oleh [@Jwadow](https://github.com/jwadow)
 
 ### Prasyarat
 
-- Python 3.10+
+- Python 3.10+ (Linux, macOS, Windows)
 - Salah satu dari berikut:
   - [Kiro IDE](https://kiro.dev/) dengan akun yang sudah login, ATAU
   - [Kiro CLI](https://kiro.dev/cli/) dengan AWS SSO (AWS IAM Identity Center, OIDC) - Builder ID gratis atau akun perusahaan
@@ -93,7 +93,7 @@ cd kiro-gateway
 pip install -r requirements.txt
 
 # Konfigurasi (lihat bagian Konfigurasi)
-cp .env.example .env
+cp .env.example .env    # Windows cmd: copy .env.example .env
 # Salin dan edit .env dengan kredensial Anda
 
 # Jalankan server
@@ -218,6 +218,7 @@ Jika Anda menggunakan `kiro-cli` dan lebih suka menggunakan database SQLite-nya 
 
 ```env
 KIRO_CLI_DB_FILE="~/.local/share/kiro-cli/data.sqlite3"
+# Windows: KIRO_CLI_DB_FILE="~/AppData/Local/kiro-cli/data.sqlite3"
 
 # Password untuk melindungi server proxy ANDA
 PROXY_API_KEY="my-super-secret-password-123"

@@ -75,7 +75,7 @@
 
 ### 사전 요구 사항
 
-- Python 3.10+
+- Python 3.10+ (Linux, macOS, Windows)
 - 다음 중 하나:
   - 로그인된 계정이 있는 [Kiro IDE](https://kiro.dev/), 또는
   - AWS SSO (AWS IAM Identity Center, OIDC)가 있는 [Kiro CLI](https://kiro.dev/cli/) - 무료 Builder ID 또는 기업 계정
@@ -93,7 +93,7 @@ cd kiro-gateway
 pip install -r requirements.txt
 
 # 설정 (설정 섹션 참조)
-cp .env.example .env
+cp .env.example .env    # Windows cmd: copy .env.example .env
 # .env를 복사하고 자격 증명으로 편집
 
 # 서버 시작
@@ -218,6 +218,7 @@ AWS SSO 자격 증명 파일 (`~/.aws/sso/cache/`에서)에는 다음이 포함�
 
 ```env
 KIRO_CLI_DB_FILE="~/.local/share/kiro-cli/data.sqlite3"
+# Windows: KIRO_CLI_DB_FILE="~/AppData/Local/kiro-cli/data.sqlite3"
 
 # 프록시 서버를 보호하는 비밀번호
 PROXY_API_KEY="my-super-secret-password-123"

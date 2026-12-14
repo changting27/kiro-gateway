@@ -75,7 +75,7 @@
 
 ### 前提条件
 
-- Python 3.10+
+- Python 3.10+ (Linux, macOS, Windows)
 - 以下のいずれか：
   - ログイン済みアカウントの [Kiro IDE](https://kiro.dev/)、または
   - AWS SSO (AWS IAM Identity Center, OIDC) を使用した [Kiro CLI](https://kiro.dev/cli/) - 無料の Builder ID または企業アカウント
@@ -93,7 +93,7 @@ cd kiro-gateway
 pip install -r requirements.txt
 
 # 設定（設定セクションを参照）
-cp .env.example .env
+cp .env.example .env    # Windows cmd: copy .env.example .env
 # .env をコピーして認証情報を編集
 
 # サーバーを起動
@@ -218,6 +218,7 @@ AWS SSO 認証情報ファイル（`~/.aws/sso/cache/` から）には以下が�
 
 ```env
 KIRO_CLI_DB_FILE="~/.local/share/kiro-cli/data.sqlite3"
+# Windows: KIRO_CLI_DB_FILE="~/AppData/Local/kiro-cli/data.sqlite3"
 
 # プロキシサーバーを保護するパスワード
 PROXY_API_KEY="my-super-secret-password-123"

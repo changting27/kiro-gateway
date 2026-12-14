@@ -75,7 +75,7 @@ Hecho con ❤️ por [@Jwadow](https://github.com/jwadow)
 
 ### Prerrequisitos
 
-- Python 3.10+
+- Python 3.10+ (Linux, macOS, Windows)
 - Uno de los siguientes:
   - [Kiro IDE](https://kiro.dev/) con cuenta iniciada, O
   - [Kiro CLI](https://kiro.dev/cli/) con AWS SSO (AWS IAM Identity Center, OIDC) - Builder ID gratuito o cuenta empresarial
@@ -93,7 +93,7 @@ cd kiro-gateway
 pip install -r requirements.txt
 
 # Configura (ver sección Configuración)
-cp .env.example .env
+cp .env.example .env    # Windows cmd: copy .env.example .env
 # Copia y edita .env con tus credenciales
 
 # Inicia el servidor
@@ -218,6 +218,7 @@ Si usas `kiro-cli` y prefieres usar su base de datos SQLite directamente:
 
 ```env
 KIRO_CLI_DB_FILE="~/.local/share/kiro-cli/data.sqlite3"
+# Windows: KIRO_CLI_DB_FILE="~/AppData/Local/kiro-cli/data.sqlite3"
 
 # Contraseña para proteger TU servidor proxy
 PROXY_API_KEY="my-super-secret-password-123"

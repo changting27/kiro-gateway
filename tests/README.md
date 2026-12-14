@@ -86,6 +86,7 @@ tests/
 │   ├── test_converters_anthropic.py # Anthropic Messages API → Kiro converter tests
 │   ├── test_converters_core.py     # Shared conversion logic tests (UnifiedMessage, merging, truncation recovery system prompt)
 │   ├── test_converters_openai.py   # OpenAI Chat API → Kiro converter tests
+│   ├── test_converters_responses.py # OpenAI Responses API → Kiro converter tests (function calls, developer messages)
 │   ├── test_debug_logger.py        # DebugLogger tests (off/errors/all modes)
 │   ├── test_debug_middleware.py    # DebugLoggerMiddleware tests (endpoint filtering, mode handling)
 │   ├── test_exceptions.py          # Exception handlers tests (validation_exception_handler, sanitize_validation_errors)
@@ -100,19 +101,25 @@ tests/
 │   ├── test_model_resolver.py      # Dynamic Model Resolution System tests
 │   ├── test_models_anthropic.py    # Anthropic Pydantic models tests (all content blocks, tools, streaming, server-side tools)
 │   ├── test_models_openai.py       # OpenAI Pydantic models tests (messages, tools, responses, streaming)
+│   ├── test_models_responses.py    # OpenAI Responses API Pydantic models tests
 │   ├── test_network_errors.py      # Network error handling tests
+│   ├── test_observability.py       # Per-request metrics, Prometheus /metrics, JSONL request records
 │   ├── test_parsers.py             # AwsEventStreamParser tests (JSON truncation diagnostics, truncation recovery integration, meteringEvent, UTF-8 chunk boundaries, reasoningContentEvent)
+│   ├── test_payload_guards.py      # Payload size guard (KIRO_MAX_PAYLOAD_BYTES, AUTO_TRIM_PAYLOAD)
 │   ├── test_reasoning_replay.py    # Reasoning replay helpers (real-signature check, extraction from thinking blocks, strip, oldest-first size cap)
 │   ├── test_refusal_fallback.py    # Refusal fallback (chain parsing, payload model swap, peek-buffer loop, cleanup)
 │   ├── test_routes_anthropic.py    # Anthropic API endpoint tests (/v1/messages, truncation recovery, WebSearch, Account System failover)
 │   ├── test_routes_common.py       # Shared stream lifecycle: keepalives, disconnect outcome, non-streaming cancellation
 │   ├── test_routes_openai.py       # OpenAI API endpoint tests (/v1/chat/completions, truncation recovery, WebSearch, Account System failover)
+│   ├── test_routes_responses.py    # OpenAI Responses API endpoint tests (/v1/responses)
 │   ├── test_streaming_anthropic.py # Anthropic streaming response tests (truncation detection, stop_reason priority, initial_response reuse)
 │   ├── test_streaming_core.py      # Shared streaming logic tests (first-token retry, initial_response parameter)
 │   ├── test_streaming_openai.py    # OpenAI streaming response tests (truncation detection, finish_reason priority, initial_response reuse)
+│   ├── test_streaming_responses.py # OpenAI Responses streaming and non-streaming collection tests
 │   ├── test_test_isolation.py      # Suite isolation: sandboxed env/cwd, protected credential paths, kiro.config restore
 │   ├── test_thinking_parser.py     # ThinkingParser tests (FSM for thinking blocks)
 │   ├── test_tokenizer.py           # Tokenizer tests (tiktoken)
+│   ├── test_tool_names.py          # Tool-name normalization for Kiro's 64-character limit
 │   ├── test_truncation_recovery.py # Truncation Recovery System tests (synthetic message generation)
 │   ├── test_truncation_state.py    # Truncation state cache tests (save/retrieve, one-time retrieval, thread safety)
 │   ├── test_usage_limits.py        # getUsageLimits client tests (response parsing, snapshot serialization, UsageLimitsError on every failure)
@@ -186,8 +193,11 @@ pytest
 
 ### Tests pass locally but fail in CI
 
-- Check dependency versions in requirements.txt
-- Ensure all mocks correctly isolate external calls
+`.github/workflows/tests.yml` installs the newest dependency releases, which can differ from a local virtual environment. Reproduce with a fresh environment (`python -m venv`, `pip install -r requirements.txt`) on the same Python version as the failing job. CI runs Linux with Python 3.10 and Windows with Python 3.13; Python 3.11+ rejects `AsyncMock(spec=<Mock>)` and reports unawaited coroutines that Python 3.10 tolerates.
+
+### Warnings in the test summary
+
+The run is expected to finish with no warnings. `pytest.ini` filters only two deprecation warnings raised inside dependencies (Starlette's TestClient preferring `httpx2`, and `fastapi.telemetry` importing `opentelemetry._logs`). Treat any other warning as a bug: close files and database connections in `finally` blocks or context managers, and close any coroutine a mock receives but does not await. `python -X dev -m pytest -W default` shows `ResourceWarning`s that a normal run can hide.
 
 ### Async tests don't work
 

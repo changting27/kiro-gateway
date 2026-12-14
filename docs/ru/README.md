@@ -75,7 +75,7 @@
 
 ### Предварительные требования
 
-- Python 3.10+
+- Python 3.10+ (Linux, macOS, Windows)
 - Одно из следующего:
   - [Kiro IDE](https://kiro.dev/) с авторизованным аккаунтом, ИЛИ
   - [Kiro CLI](https://kiro.dev/cli/) с AWS SSO (AWS IAM Identity Center, OIDC) - бесплатный Builder ID или корпоративный аккаунт
@@ -93,7 +93,7 @@ cd kiro-gateway
 pip install -r requirements.txt
 
 # Настройте (см. раздел Конфигурация)
-cp .env.example .env
+cp .env.example .env    # Windows cmd: copy .env.example .env
 # Скопируйте и отредактируйте .env с вашими учётными данными
 
 # Запустите сервер
@@ -218,6 +218,7 @@ PROXY_API_KEY="my-super-secret-password-123"
 
 ```env
 KIRO_CLI_DB_FILE="~/.local/share/kiro-cli/data.sqlite3"
+# Windows: KIRO_CLI_DB_FILE="~/AppData/Local/kiro-cli/data.sqlite3"
 
 # Пароль для защиты ВАШЕГО прокси-сервер
 PROXY_API_KEY="my-super-secret-password-123"
