@@ -552,12 +552,15 @@ class AccountManager:
                         try:
                             import sqlite3
                             conn = sqlite3.connect(str(file_path))
-                            cursor = conn.cursor()
-                            # Check if auth_kv table exists
-                            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_kv'")
-                            if cursor.fetchone():
-                                is_valid = True
-                            conn.close()
+                            try:
+                                cursor = conn.cursor()
+                                # Check if auth_kv table exists
+                                cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='auth_kv'")
+                                if cursor.fetchone():
+                                    is_valid = True
+                            finally:
+                                # Close even when the query fails (e.g. a non-database file).
+                                conn.close()
                         except Exception as e:
                             logger.warning(f"Invalid SQLite database file {file_path.name}: {e}")
                     

@@ -2151,6 +2151,161 @@ class TestKiroAuthManagerSaveCredentialsToSqlite:
         assert True
 
 
+class _TrackedConnection:
+    """sqlite3.Connection proxy that records whether close() was called."""
+
+    def __init__(self, conn: "sqlite3.Connection", fail_on_execute: bool = False) -> None:
+        """
+        Wrap a real connection.
+
+        Args:
+            conn: Real sqlite3 connection to delegate to.
+            fail_on_execute: Make every cursor().execute() raise sqlite3.OperationalError.
+        """
+        self._conn = conn
+        self._fail_on_execute = fail_on_execute
+        self.closed = False
+
+    def cursor(self) -> object:
+        """
+        Return the real cursor, or one whose execute() fails.
+
+        Returns:
+            A cursor-like object.
+        """
+        import sqlite3
+
+        if not self._fail_on_execute:
+            return self._conn.cursor()
+
+        class _FailingCursor:
+            def execute(self, *args: object, **kwargs: object) -> None:
+                raise sqlite3.OperationalError("database is locked")
+
+        return _FailingCursor()
+
+    def commit(self) -> None:
+        """Delegate commit to the real connection."""
+        self._conn.commit()
+
+    def close(self) -> None:
+        """Record the close and close the real connection."""
+        self.closed = True
+        self._conn.close()
+
+
+class TestKiroAuthManagerSqliteConnectionCleanupErrors:
+    """SQLite connections are closed on every error path (no leaked handles or file locks)."""
+
+    def _make_db(self, tmp_path, token_value: str) -> str:
+        """
+        Create a kiro-cli style database with one token row.
+
+        Args:
+            tmp_path: pytest temporary directory.
+            token_value: Raw value stored for the odic token key.
+
+        Returns:
+            Path to the database file.
+        """
+        import sqlite3
+
+        db_file = tmp_path / "data.sqlite3"
+        conn = sqlite3.connect(str(db_file))
+        conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO auth_kv (key, value) VALUES (?, ?)", ("kirocli:odic:token", token_value))
+        conn.commit()
+        conn.close()
+        return str(db_file)
+
+    def test_load_closes_connection_when_token_json_is_invalid(self, tmp_path):
+        """
+        What it does: Loads a database whose token row is not valid JSON.
+        Purpose: The JSON error must not skip conn.close(); an open handle keeps
+                 the kiro-cli database locked on Windows.
+        """
+        import sqlite3
+
+        # Arrange
+        db_path = self._make_db(tmp_path, "{not json")
+        opened = []
+        real_connect = sqlite3.connect
+
+        def tracking_connect(*args, **kwargs):
+            conn = _TrackedConnection(real_connect(*args, **kwargs))
+            opened.append(conn)
+            return conn
+
+        # Act
+        with patch("kiro.auth.sqlite3.connect", side_effect=tracking_connect):
+            manager = KiroAuthManager(refresh_token="fallback_token", sqlite_db=db_path)
+
+        # Assert
+        assert manager._refresh_token == "fallback_token"
+        assert opened and all(conn.closed for conn in opened)
+
+    def test_save_closes_connection_when_query_fails(self, tmp_path):
+        """
+        What it does: Saves credentials while every query raises sqlite3.OperationalError.
+        Purpose: A locked or broken database must not leak the write connection.
+                 _try_save_to_key swallows the error, so this covers the
+                 "no matching keys" path.
+        """
+        import sqlite3
+
+        # Arrange
+        db_path = self._make_db(tmp_path, json.dumps({"refresh_token": "rt", "region": "us-east-1"}))
+        manager = KiroAuthManager(sqlite_db=db_path)
+        manager._access_token = "new_access_token"
+        opened = []
+        real_connect = sqlite3.connect
+
+        def failing_connect(*args, **kwargs):
+            conn = _TrackedConnection(real_connect(*args, **kwargs), fail_on_execute=True)
+            opened.append(conn)
+            return conn
+
+        # Act
+        with patch("kiro.auth.sqlite3.connect", side_effect=failing_connect):
+            manager._save_credentials_to_sqlite()
+
+        # Assert
+        assert len(opened) == 1
+        assert opened[0].closed
+
+    def test_save_closes_connection_when_commit_fails(self, tmp_path):
+        """
+        What it does: Saves credentials while commit() raises sqlite3.OperationalError.
+        Purpose: An error raised after a key was updated must still close the connection.
+        """
+        import sqlite3
+
+        # Arrange
+        db_path = self._make_db(tmp_path, json.dumps({"refresh_token": "rt", "region": "us-east-1"}))
+        manager = KiroAuthManager(sqlite_db=db_path)
+        manager._access_token = "new_access_token"
+        opened = []
+        real_connect = sqlite3.connect
+
+        def connect_with_failing_commit(*args, **kwargs):
+            conn = _TrackedConnection(real_connect(*args, **kwargs))
+
+            def failing_commit() -> None:
+                raise sqlite3.OperationalError("disk I/O error")
+
+            conn.commit = failing_commit
+            opened.append(conn)
+            return conn
+
+        # Act
+        with patch("kiro.auth.sqlite3.connect", side_effect=connect_with_failing_commit):
+            manager._save_credentials_to_sqlite()
+
+        # Assert
+        assert len(opened) == 1
+        assert opened[0].closed
+
+
 # =============================================================================
 # Tests for token persistence after refresh (Issue #43 fix)
 # =============================================================================

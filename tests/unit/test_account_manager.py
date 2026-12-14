@@ -2788,6 +2788,50 @@ class TestAccountManagerIdentityDedup:
         assert len(_duplicate_warnings(logs)) == 1
 
     @pytest.mark.asyncio
+    async def test_folder_scan_closes_sqlite_when_validation_query_fails(self, tmp_path):
+        """
+        What it does: Scans a folder whose database fails the auth_kv validation query.
+        Purpose: The validation connection is closed even when the query raises, and the
+                 file is skipped instead of loaded.
+        """
+        import sqlite3
+
+        folder = tmp_path / "accounts"
+        folder.mkdir()
+        _make_kiro_db(folder / "a.sqlite3", refresh_token="rt-1")
+        opened = []
+        real_connect = sqlite3.connect
+
+        class _FailingConnection:
+            """Connection whose cursor queries fail; records close()."""
+
+            def __init__(self, conn: sqlite3.Connection) -> None:
+                self._conn = conn
+                self.closed = False
+
+            def cursor(self) -> object:
+                class _Cursor:
+                    def execute(self, *args: object, **kwargs: object) -> None:
+                        raise sqlite3.DatabaseError("file is not a database")
+
+                return _Cursor()
+
+            def close(self) -> None:
+                self.closed = True
+                self._conn.close()
+
+        def failing_connect(*args, **kwargs):
+            conn = _FailingConnection(real_connect(*args, **kwargs))
+            opened.append(conn)
+            return conn
+
+        with patch("sqlite3.connect", side_effect=failing_connect):
+            manager = await _load(tmp_path, [{"type": "sqlite", "path": str(folder)}])
+
+        assert manager._accounts == {}
+        assert opened and all(conn.closed for conn in opened)
+
+    @pytest.mark.asyncio
     async def test_same_client_id_different_refresh_tokens_both_load(self, tmp_path):
         """
         What it does: Two DBs share a device-registration client_id but hold different refresh tokens.
