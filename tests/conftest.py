@@ -749,13 +749,27 @@ def block_all_network_calls():
     mock_async_client.aclose = AsyncMock()
     mock_async_client.is_closed = False
 
-    # Patch AsyncClient in modules where it's used
-    patchers = [
-        patch('kiro.auth.httpx.AsyncClient', return_value=mock_async_client),
-        patch('kiro.http_client.httpx.AsyncClient', return_value=mock_async_client),
-        patch('kiro.streaming_openai.httpx.AsyncClient', return_value=mock_async_client),
-        patch('kiro.account_manager.httpx.AsyncClient', return_value=mock_async_client),
-    ]
+    # Every kiro module calls httpx.AsyncClient through the shared httpx module, so
+    # this one patch covers all of them. The stand-in is a real subclass rather than
+    # a Mock: tests also build AsyncMock(spec=httpx.AsyncClient) while it is active,
+    # and Python 3.11+ raises InvalidSpecError when a spec is itself a Mock.
+    class _NetworkBlockedAsyncClient(httpx.AsyncClient):
+        """httpx.AsyncClient stand-in whose every construction returns the shared mock."""
+
+        def __new__(cls, *args: Any, **kwargs: Any) -> AsyncMock:
+            """
+            Return the shared mock client instead of a real, network-capable client.
+
+            Args:
+                *args: Positional arguments passed to httpx.AsyncClient (ignored).
+                **kwargs: Keyword arguments passed to httpx.AsyncClient (ignored).
+
+            Returns:
+                The session-wide mock AsyncClient.
+            """
+            return mock_async_client
+
+    patchers = [patch("httpx.AsyncClient", new=_NetworkBlockedAsyncClient)]
     
     # Start patchers
     for patcher in patchers:

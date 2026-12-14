@@ -1109,7 +1109,9 @@ class TestGetSslVerify:
         """
         import ssl
         import kiro.config as config
+        # expanduser reads HOME on POSIX and USERPROFILE on Windows.
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         ca_file = tmp_path / "extra-ca.pem"
         ca_file.write_text(_TEST_CA_PEM)
         with patch.object(config, "EXTRA_CA_CERTS", "~/extra-ca.pem"):

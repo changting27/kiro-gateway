@@ -2994,9 +2994,11 @@ class TestAccountManagerIdentityDedup:
     def test_identity_read_does_not_modify_db(self, tmp_path):
         """
         What it does: Hashes the DB file before and after reading its identity.
-        Purpose: The read-only open never writes to the kiro-cli database.
+        Purpose: The read-only open never writes to the kiro-cli database, even when the
+                 path holds characters a file: URI must escape. "?" is left out because
+                 Windows forbids it in file names; "&" and "=" test the query part instead.
         """
-        folder = tmp_path / "dir with #hash ?query %25"
+        folder = tmp_path / "dir with #hash &query=1 %25"
         folder.mkdir()
         db = _make_kiro_db(folder / "data.sqlite3", refresh_token="rt-1")
         before = hashlib.sha256(db.read_bytes()).hexdigest()
