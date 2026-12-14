@@ -19,6 +19,10 @@ The suite is also isolated from real credentials and configuration. Before any `
 
 ## Running Tests
 
+### Supported platforms
+
+The suite must pass on Linux with Python 3.10 and on Windows with Python 3.13. `.github/workflows/tests.yml` runs both on every push and pull request to `main` and `develop`. Keep tests platform-neutral: build paths with `pathlib`, avoid characters Windows forbids in file names (`<>:"|?*`), and set both `HOME` and `USERPROFILE` when a test depends on `~`.
+
 ### Installing Dependencies
 
 ```bash
