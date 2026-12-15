@@ -86,69 +86,70 @@ def _transient_invalid_model_transport() -> Iterator[
                 yield transport, invalid, success, sleep
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "body"),
-    [
-        (
-            "/v1/chat/completions",
-            {
-                "model": "claude-sonnet-4-5",
-                "messages": [{"role": "user", "content": "Hello"}],
-                "stream": False,
-            },
-        ),
-        (
-            "/v1/chat/completions",
-            {
-                "model": "claude-sonnet-4-5",
-                "messages": [{"role": "user", "content": "Hello"}],
-                "stream": True,
-            },
-        ),
-        (
-            "/v1/responses",
-            {
-                "model": "claude-sonnet-4-5",
-                "input": "Hello",
-                "stream": False,
-            },
-        ),
-        (
-            "/v1/responses",
-            {
-                "model": "claude-sonnet-4-5",
-                "input": "Hello",
-                "stream": True,
-            },
-        ),
-        (
-            "/v1/messages",
-            {
-                "model": "claude-sonnet-4-5",
-                "max_tokens": 16,
-                "messages": [{"role": "user", "content": "Hello"}],
-                "stream": False,
-            },
-        ),
-        (
-            "/v1/messages",
-            {
-                "model": "claude-sonnet-4-5",
-                "max_tokens": 16,
-                "messages": [{"role": "user", "content": "Hello"}],
-                "stream": True,
-            },
-        ),
-    ],
-    ids=[
-        "openai-chat-nonstreaming",
-        "openai-chat-streaming",
-        "openai-responses-nonstreaming",
-        "openai-responses-streaming",
-        "anthropic-messages-nonstreaming",
-        "anthropic-messages-streaming",
-    ],
-)
+# Every API surface in both client modes.
+CASES = [
+    (
+        "/v1/chat/completions",
+        {
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": False,
+        },
+    ),
+    (
+        "/v1/chat/completions",
+        {
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": True,
+        },
+    ),
+    (
+        "/v1/responses",
+        {
+            "model": "claude-sonnet-4-5",
+            "input": "Hello",
+            "stream": False,
+        },
+    ),
+    (
+        "/v1/responses",
+        {
+            "model": "claude-sonnet-4-5",
+            "input": "Hello",
+            "stream": True,
+        },
+    ),
+    (
+        "/v1/messages",
+        {
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": False,
+        },
+    ),
+    (
+        "/v1/messages",
+        {
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": True,
+        },
+    ),
+]
+CASE_IDS = [
+    "openai-chat-nonstreaming",
+    "openai-chat-streaming",
+    "openai-responses-nonstreaming",
+    "openai-responses-streaming",
+    "anthropic-messages-nonstreaming",
+    "anthropic-messages-streaming",
+]
+
+
+@pytest.mark.parametrize(("endpoint", "body"), CASES, ids=CASE_IDS)
 def test_transient_invalid_model_recovers_on_every_api_surface(
     test_client,
     valid_proxy_api_key: str,
@@ -178,3 +179,62 @@ def test_transient_invalid_model_recovers_on_every_api_surface(
     invalid.aread.assert_awaited_once()
     invalid.aclose.assert_awaited_once()
     sleep.assert_awaited_once()
+
+
+_ADMIN_DISABLED_MESSAGE = (
+    "Your current model is made unavailable by the admins in your organization. "
+    "Please restart your client (IDE/CLI) to see the new list of available models."
+)
+
+
+@contextmanager
+def _persistent_admin_disabled_transport() -> Iterator[AsyncMock]:
+    """
+    Answer every Kiro request with INVALID_MODEL_ID carrying the admin message.
+
+    Yields:
+        The mocked transport; retries exhaust and the final 400 reaches the route.
+    """
+
+    def disabled_response() -> AsyncMock:
+        response = AsyncMock(spec=httpx.Response)
+        response.status_code = 400
+        response.headers = httpx.Headers(
+            {"content-type": "application/json", "x-amzn-requestid": "test-request-id"}
+        )
+        response.aread = AsyncMock(
+            return_value=json.dumps(
+                {"message": _ADMIN_DISABLED_MESSAGE, "reason": "INVALID_MODEL_ID"}
+            ).encode("utf-8")
+        )
+        response.aclose = AsyncMock()
+        return response
+
+    transport = AsyncMock(spec=httpx.AsyncClient)
+    transport.is_closed = False
+    transport.build_request = Mock(side_effect=lambda *args, **kwargs: Mock())
+    transport.send = AsyncMock(side_effect=lambda *args, **kwargs: disabled_response())
+
+    with patch.object(KiroHttpClient, "_get_client", new=AsyncMock(return_value=transport)):
+        with patch("kiro.http_client.random.uniform", return_value=0.0):
+            with patch("kiro.http_client.asyncio.sleep", new_callable=AsyncMock):
+                yield transport
+
+
+@pytest.mark.parametrize(("endpoint", "body"), CASES, ids=CASE_IDS)
+def test_admin_disabled_model_message_reaches_every_surface(
+    test_client, valid_proxy_api_key: str, endpoint: str, body: dict
+) -> None:
+    """
+    What it does: Sends a request for a model an organization admin disabled.
+    Purpose: After retries are exhausted, the client sees Kiro's own explanation
+             (contact the admin) instead of only the generic "invalid model" text,
+             on OpenAI Chat, OpenAI Responses and Anthropic Messages, streaming
+             and non-streaming.
+    """
+    with _persistent_admin_disabled_transport():
+        response = test_client.post(endpoint, headers=_headers(valid_proxy_api_key), json=body)
+
+    assert response.status_code == 400
+    assert "Invalid model ID or insufficient subscription level" in response.text
+    assert "made unavailable by the admins in your organization" in response.text

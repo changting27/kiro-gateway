@@ -150,8 +150,11 @@ class TestEnhanceKiroErrorInvalidModelId:
         error_info = enhance_kiro_error(error_json)
         
         print("Verification: User message is enhanced...")
-        print(f"Comparing user_message: Expected 'Invalid model ID or insufficient subscription level to use it.', Got '{error_info.user_message}'")
-        assert error_info.user_message == "Invalid model ID or insufficient subscription level to use it."
+        print(f"Got user_message: '{error_info.user_message}'")
+        assert error_info.user_message == (
+            "Invalid model ID or insufficient subscription level to use it. "
+            "Upstream: Invalid model ID. Please select a different model to continue."
+        )
         assert error_info.reason == "INVALID_MODEL_ID"
         assert error_info.original_message == "Invalid model ID. Please select a different model to continue."
     
@@ -244,9 +247,78 @@ class TestEnhanceKiroErrorInvalidModelId:
         print("Action: Enhancing error...")
         error_info = enhance_kiro_error(error_json)
         
-        print("Verification: Same enhanced message regardless of original...")
-        assert error_info.user_message == "Invalid model ID or insufficient subscription level to use it."
+        print("Verification: Same generic explanation, followed by Kiro's own text...")
+        assert error_info.user_message == (
+            "Invalid model ID or insufficient subscription level to use it. Upstream: Model not found."
+        )
         assert error_info.original_message == "Model not found."
+
+
+class TestEnhanceKiroErrorInvalidModelIdUpstreamText:
+    """INVALID_MODEL_ID keeps Kiro's own explanation in the client message."""
+
+    ADMIN_DISABLED = (
+        "Your current model is made unavailable by the admins in your organization. "
+        "Please restart your client (IDE/CLI) to see the new list of available models."
+    )
+
+    def test_admin_disabled_model_reason_reaches_the_client(self):
+        """
+        What it does: Enhances an INVALID_MODEL_ID whose message says an admin disabled the model.
+        Purpose: Kiro uses the same reason for a mistyped model and for a model an
+                 organization disabled; only its message tells them apart.
+        """
+        # Arrange
+        error_json = {"message": self.ADMIN_DISABLED, "reason": "INVALID_MODEL_ID"}
+
+        # Act
+        error_info = enhance_kiro_error(error_json)
+
+        # Assert
+        assert error_info.user_message.startswith(
+            "Invalid model ID or insufficient subscription level to use it."
+        )
+        assert self.ADMIN_DISABLED in error_info.user_message
+        assert error_info.original_message == self.ADMIN_DISABLED
+
+    def test_missing_message_keeps_the_generic_sentence(self):
+        """
+        What it does: Enhances an INVALID_MODEL_ID without a message.
+        Purpose: No dangling "Upstream:" suffix when Kiro gives no explanation.
+        """
+        # Act
+        error_info = enhance_kiro_error({"reason": "INVALID_MODEL_ID"})
+
+        # Assert
+        assert error_info.user_message == "Invalid model ID or insufficient subscription level to use it."
+
+    @pytest.mark.parametrize("message", ["", "   ", None, 42, ["x"], {"a": 1}])
+    def test_blank_or_non_string_message_keeps_the_generic_sentence(self, message):
+        """
+        What it does: Enhances an INVALID_MODEL_ID whose message is blank or not a string.
+        Purpose: Malformed upstream fields never produce an odd client message.
+        """
+        # Act
+        error_info = enhance_kiro_error({"message": message, "reason": "INVALID_MODEL_ID"})
+
+        # Assert
+        assert error_info.user_message == "Invalid model ID or insufficient subscription level to use it."
+
+    def test_long_multiline_message_is_collapsed_and_capped(self):
+        """
+        What it does: Enhances an INVALID_MODEL_ID with a long multi-line message.
+        Purpose: The client message stays one bounded line.
+        """
+        # Arrange
+        error_json = {"message": "line one\n\nline two " + "x" * 2000, "reason": "INVALID_MODEL_ID"}
+
+        # Act
+        error_info = enhance_kiro_error(error_json)
+
+        # Assert
+        assert "\n" not in error_info.user_message
+        assert "line one line two" in error_info.user_message
+        assert len(error_info.user_message) <= 600
 
 
 class TestEnhanceKiroErrorUnknown:

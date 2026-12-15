@@ -112,6 +112,35 @@ class KiroErrorInfo:
     is_quota_exceeded: bool = False
 
 
+# Generic client message for INVALID_MODEL_ID; Kiro's own explanation is appended.
+INVALID_MODEL_ID_USER_MESSAGE = "Invalid model ID or insufficient subscription level to use it."
+
+# Upper bound on the upstream explanation copied into a client message.
+UPSTREAM_DETAIL_MAX_CHARS = 500
+
+
+def _upstream_detail(message: Any) -> Optional[str]:
+    """
+    Normalize an upstream error message for inclusion in a client message.
+
+    Args:
+        message: The ``message`` field of a Kiro error body (any JSON value).
+
+    Returns:
+        The message on a single line with collapsed whitespace, capped at
+        ``UPSTREAM_DETAIL_MAX_CHARS``, or None when it is missing, blank or not
+        a string.
+    """
+    if not isinstance(message, str):
+        return None
+    text = " ".join(message.split())
+    if not text:
+        return None
+    if len(text) > UPSTREAM_DETAIL_MAX_CHARS:
+        text = text[: UPSTREAM_DETAIL_MAX_CHARS - 3].rstrip() + "..."
+    return text
+
+
 def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
     """
     Enhances Kiro API error with user-friendly message.
@@ -203,8 +232,13 @@ def enhance_kiro_error(error_json: Dict[str, Any]) -> KiroErrorInfo:
         )
     
     elif reason == "INVALID_MODEL_ID":
-        # Invalid model name or subscription tier insufficient
-        user_message = "Invalid model ID or insufficient subscription level to use it."
+        # Kiro uses this reason both for an unknown model name and for a model
+        # disabled by an organization's admins; only its message tells them apart,
+        # so keep that message after the generic explanation.
+        user_message = INVALID_MODEL_ID_USER_MESSAGE
+        upstream_text = _upstream_detail(error_json.get("message"))
+        if upstream_text:
+            user_message = f"{user_message} Upstream: {upstream_text}"
 
     elif original_message == "Improperly formed request." and reason in (None, "UNKNOWN", "null"):
         # Generic 400 error
