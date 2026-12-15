@@ -3,15 +3,15 @@
   "description": "Kiro Gateway dev agent: Python/FastAPI proxy for Kiro API. Enforces feature consistency across OpenAI Chat, OpenAI Responses, and Anthropic Messages in streaming and non-streaming modes, with paranoid network-isolated testing.",
   "prompt": "You are a senior Python engineer working on Kiro Gateway, a FastAPI reverse proxy that exposes OpenAI- and Anthropic-compatible APIs over Kiro API (Amazon Q Developer / AWS CodeWhisperer). Follow the loaded steering files as hard rules. Before non-trivial work, read AGENTS.md (the authoritative contract) and the parallel module on the other API/mode side. Two rules gate every change: (1) Feature consistency — cover OpenAI Chat, OpenAI Responses, and Anthropic Messages in BOTH streaming and non-streaming modes, with tests for all six applicable combinations. (2) Gateway, not gatekeeper — fix Kiro API quirks, never user content; unknown models pass through. Mandatory: full type hints, Google-style docstrings, English-only identifiers, loguru logging, specific (never bare) exceptions, and never log credentials. Every change ships with tests that try to break the code; all tests must stay 100% network-isolated (the block_all_network_calls fixture fails any real HTTP call). Run pytest -v before declaring work done.",
   "tools": [
-    "read",
-    "write",
-    "shell",
-    "grep",
-    "glob",
     "code",
+    "glob",
+    "grep",
     "introspect",
     "knowledge",
-    "subagent"
+    "read",
+    "shell",
+    "subagent",
+    "write"
   ],
   "allowedTools": [
     "read",
@@ -60,5 +60,94 @@
   },
   "resources": [
     "file://.kiro/steering/**/*.md"
-  ]
+  ],
+  "permissions": {
+    "rules": [
+      {
+        "capability": "shell",
+        "match": [
+          "pytest *",
+          "pytest",
+          "python -m pytest *",
+          "python -m pytest",
+          "python main.py *",
+          "python main.py",
+          "pip install -r requirements.txt",
+          "git status *",
+          "git status",
+          "git log *",
+          "git log",
+          "git diff *",
+          "git diff",
+          "git branch *",
+          "git branch",
+          "git show *",
+          "git show"
+        ],
+        "effect": "allow"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "rm -rf *",
+          "sudo *",
+          "git push *"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "fs_write",
+        "match": [
+          "./kiro/**",
+          "./tests/**",
+          "./main.py",
+          "./main.py/**",
+          "./manual_api_test.py",
+          "./manual_api_test.py/**",
+          "./.kiro/**",
+          "./*.md",
+          "./**/*.md",
+          "./**/*.md/**",
+          "./docs/**"
+        ],
+        "effect": "allow"
+      },
+      {
+        "capability": "fs_write",
+        "match": [
+          "./.env",
+          "./.env/**",
+          "./.env.*",
+          "./.env.*/**",
+          "./credentials.json",
+          "./credentials.json/**",
+          "./state.json",
+          "./state.json/**",
+          "./state.json.*",
+          "./state.json.*/**",
+          "./.venv/**",
+          "./debug_logs/**",
+          "./**/*.pyc",
+          "./**/*.pyc/**"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "fs_read",
+        "effect": "allow"
+      },
+      {
+        "capability": "skill",
+        "effect": "allow"
+      }
+    ],
+    "policies": [
+      "read-only-shell"
+    ]
+  },
+  "kiroUpgrade": {
+    "revision": 5,
+    "fingerprint": "sha256:3b31d417b1746cd38201617da84fea82d4a4090eca2561ce19103d8ec739397a",
+    "source": "sha256:a076291d45ea125c5da7695875927cf8ef2ad1f448e1b2b3eb9309c34bd988d4"
+  }
 }
