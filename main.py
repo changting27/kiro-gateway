@@ -92,6 +92,7 @@ from kiro.auth import KiroAuthManager
 from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver
 from kiro.account_manager import AccountManager
+from kiro.platform.routes_admin import router as platform_admin_router
 from kiro.platform.routes_web import router as platform_web_router
 from kiro.platform.runtime import set_active_runtime, start_platform
 from kiro.platform.sessions import (
@@ -695,6 +696,10 @@ app.include_router(anthropic_router)
 # Team account platform: web sign-in and session endpoints (404 while the
 # platform is off).
 app.include_router(platform_web_router)
+
+# Team account platform: admin JSON API (admin session required; 404 while the
+# platform is off).
+app.include_router(platform_admin_router)
 
 # Observability: Prometheus metrics exposition at GET /metrics. Open while the
 # platform is off; with it on, only the admin (session or admin-secret Bearer).
