@@ -811,3 +811,40 @@ def test_native_web_search_skips_paused_first_account(
             "type": "error",
             "error": {"type": "api_error", "message": "No initialized accounts available"},
         }
+
+
+def test_failed_usage_poll_keeps_overage_restricted_account_out(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path,
+) -> None:
+    """What it does: Ruling R19: overage disallowed on A, a fresh "off" snapshot, then a
+    usage poll whose queries fail.
+
+    Purpose: the old "off" snapshot no longer keeps A in: B serves the request.
+    A's snapshot is kept for scheduling, and B (overage allowed) is unaffected.
+    """
+    from kiro.usage_limits import UsageLimitsError
+
+    endpoint, body = _SURFACES[0]
+    _, key = _member_key(platform_runtime, run_sync)
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        a, _ = _attach(test_client, platform_runtime, manager)
+        account_a = manager._accounts[account_ids[0]]
+        with patch("kiro.account_manager.fetch_usage_limits",
+                   AsyncMock(return_value=_usage_snapshot(overage_enabled=False))):
+            _call(test_client, platform_runtime.registry.set_overage_allowed, a.id, False,
+                  actor="admin")
+        assert platform_runtime.registry.is_eligible(account_a) is True
+        failing = AsyncMock(side_effect=UsageLimitsError("HTTP 503"))
+        with patch("kiro.account_manager.fetch_usage_limits", failing), \
+                patch("kiro.account_manager._usage_poll_account_pause", return_value=0.0):
+            test_client.portal.call(manager._poll_usage_once, set())
+        with mock_kiro_transport(kiro_upstream([b'{"content":"Hello"}'])) as transport:
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+        assert response.status_code == 200, response.text
+        assert failing.await_count == 2
+        assert account_a.usage_snapshot is not None and account_a.usage_query_failed is True
+        assert platform_runtime.registry.status(platform_runtime.registry.get(a.id)) == "overage_unknown"
+        assert transport.send.await_count == 1
+        assert _served_by(manager, account_ids) == [0, 1]

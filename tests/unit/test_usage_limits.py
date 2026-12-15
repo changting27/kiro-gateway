@@ -412,6 +412,87 @@ class TestParseUsageLimitsEdgeCases:
         assert parse_usage_limits(data, now=NOW).user_id_hash is None
 
 
+class TestOverageStatusKnown:
+    """overage_status_known: whether the response stated the Kiro-side overage status."""
+
+    @pytest.mark.parametrize(
+        "config",
+        ["absent", None, "ENABLED", [], {}, {"overageStatus": None}, {"overageStatus": True},
+         {"overageStatus": 1}],
+        ids=["missing", "null", "string", "list", "no-status", "status-null", "status-bool",
+             "status-int"],
+    )
+    def test_unknown_status_variants(self, config: Any) -> None:
+        """
+        What it does: overageConfiguration missing, not a dict, or overageStatus not a string.
+        Purpose: Ruling R19: the status counts as unknown.
+        """
+        data = _sample()
+        if config == "absent":
+            del data["overageConfiguration"]
+        else:
+            data["overageConfiguration"] = config
+
+        snap = parse_usage_limits(data, now=NOW)
+
+        assert snap.overage_status_known is False
+        assert snap.overage_enabled is False
+
+    @pytest.mark.parametrize(
+        ("status", "enabled"),
+        [("DISABLED", False), ("ENABLED", True), ("enabled", False)],
+    )
+    def test_known_status(self, status: str, enabled: bool) -> None:
+        """What it does: a string overageStatus is a known status, whatever its value."""
+        data = _sample()
+        data["overageConfiguration"] = {"overageLimit": None, "overageStatus": status}
+
+        snap = parse_usage_limits(data, now=NOW)
+
+        assert snap.overage_status_known is True
+        assert snap.overage_enabled is enabled
+
+    def test_default_is_known(self) -> None:
+        """What it does: a snapshot built without the field counts as known (existing callers)."""
+        assert UsageSnapshot(1.0, 2.0, 0.0, False, None, None, NOW).overage_status_known is True
+
+    @pytest.mark.parametrize("known", [True, False])
+    def test_round_trip_keeps_the_flag(self, known: bool) -> None:
+        """What it does: to_dict writes the flag and from_dict reads it back."""
+        s = UsageSnapshot(1.0, 2.0, 0.0, False, None, None, NOW, overage_status_known=known)
+
+        data = s.to_dict()
+
+        assert data["overage_status_known"] is known
+        assert UsageSnapshot.from_dict(data) == s
+
+    def test_legacy_dict_without_key_is_unknown(self) -> None:
+        """
+        What it does: a snapshot saved to state.json before the field existed.
+        Purpose: it loads (balanced scheduling keeps its numbers) but the overage
+        status counts as unknown until the next poll.
+        """
+        data = parse_usage_limits(_sample(), now=NOW).to_dict()
+        del data["overage_status_known"]
+
+        snap = UsageSnapshot.from_dict(data)
+
+        assert snap is not None
+        assert snap.overage_status_known is False
+        original = parse_usage_limits(_sample(), now=NOW)
+        assert (snap.current_usage, snap.usage_limit) == (original.current_usage, original.usage_limit)
+
+    @pytest.mark.parametrize("value", [None, 1, "true"])
+    def test_non_bool_flag_counts_as_unknown(self, value: Any) -> None:
+        """What it does: a malformed flag loads as unknown instead of dropping the snapshot."""
+        data = parse_usage_limits(_sample(), now=NOW).to_dict()
+        data["overage_status_known"] = value
+
+        snap = UsageSnapshot.from_dict(data)
+
+        assert snap is not None and snap.overage_status_known is False
+
+
 class TestUsageSnapshotSerialization:
     """to_dict/from_dict for state.json."""
 

@@ -329,8 +329,13 @@ def _entry_is_for_account(entry: Dict[str, Any], account_id: str) -> bool:
     path = entry.get("path")
     if not isinstance(path, str) or not path:
         return False
-    expanded = Path(path).expanduser()
-    return not expanded.is_dir() and str(expanded.resolve()) == account_id
+    try:
+        expanded = Path(path).expanduser()
+        return not expanded.is_dir() and str(expanded.resolve()) == account_id
+    except OSError as e:
+        # An unreadable path cannot be confirmed as this account's entry
+        logger.debug(f"Credentials entry {path} could not be checked: {e}")
+        return False
 
 
 def _load_credits(value: object) -> float:
@@ -466,6 +471,8 @@ class Account:
         usage_snapshot: Last known usage limits snapshot
         metered_credits: Credits metered from responses since usage_snapshot was taken
         probe_in_flight: A probe request is running (runtime only, not persisted)
+        usage_query_failed: The last getUsageLimits query failed, so usage_snapshot
+            may be stale (runtime only, not persisted; cleared when a snapshot is applied)
     """
     id: str
     auth_manager: Optional[KiroAuthManager] = None
@@ -481,6 +488,7 @@ class Account:
     usage_snapshot: Optional[UsageSnapshot] = None
     metered_credits: float = 0.0
     probe_in_flight: bool = False
+    usage_query_failed: bool = False
 
 
 @dataclass
@@ -788,13 +796,18 @@ class AccountManager:
             if entry.get(key) is not None and not isinstance(entry[key], str):
                 raise ValueError(f"Account entry field '{key}' must be text")
 
-        db_path = Path(path).expanduser()
-        if not db_path.is_file():
-            raise ValueError(f"Credentials file not found: {path}")
-        if not _has_auth_kv_table(db_path):
-            raise ValueError(f"Not a kiro-cli database (no auth_kv table): {path}")
-        account_id = str(db_path.resolve())
-        identity_key = _identity_key_for_path(db_path, "sqlite")
+        try:
+            db_path = Path(path).expanduser()
+            if not db_path.is_file():
+                raise ValueError(f"Credentials file not found: {path}")
+            if not _has_auth_kv_table(db_path):
+                raise ValueError(f"Not a kiro-cli database (no auth_kv table): {path}")
+            account_id = str(db_path.resolve())
+            identity_key = _identity_key_for_path(db_path, "sqlite")
+        except OSError as e:
+            # e.g. PermissionError from stat() on an unreadable directory
+            reason = e.strerror or type(e).__name__
+            raise ValueError(f"Credentials file cannot be read: {path} ({reason})") from None
 
         async with self._lock:
             if account_id in self._accounts:
@@ -831,6 +844,11 @@ class AccountManager:
         async with self._lock:
             if account_id not in self._accounts:
                 return False
+            # Everything that touches the filesystem runs before any state changes
+            kept_entries = [
+                entry for entry in self._credentials_config
+                if not _entry_is_for_account(entry, account_id)
+            ]
             ids = list(self._accounts.keys())
             current_id = ids[self._current_account_index % len(ids)]
             del self._accounts[account_id]
@@ -841,10 +859,7 @@ class AccountManager:
                 del self._session_accounts[key]
             self._init_locks.pop(account_id, None)
             self._identity_by_account.pop(account_id, None)
-            self._credentials_config = [
-                entry for entry in self._credentials_config
-                if not _entry_is_for_account(entry, account_id)
-            ]
+            self._credentials_config = kept_entries
             remaining = list(self._accounts.keys())
             self._current_account_index = (
                 remaining.index(current_id) if current_id in self._accounts else 0
@@ -878,6 +893,9 @@ class AccountManager:
             snapshot = await fetch_usage_limits(auth_manager)
         except UsageLimitsError as e:
             logger.warning(f"Usage query failed for account {account_id}: {e}")
+            async with self._lock:
+                if self._accounts.get(account_id) is account:
+                    account.usage_query_failed = True
             return None
 
         async with self._lock:
@@ -1182,6 +1200,9 @@ class AccountManager:
                 snapshot = await fetch_usage_limits(auth_manager)
             except UsageLimitsError as e:
                 logger.debug(f"Usage poll failed for account {account_id}: {e}")
+                async with self._lock:
+                    if self._accounts.get(account_id) is account:
+                        account.usage_query_failed = True
                 continue
             
             async with self._lock:
@@ -1220,6 +1241,7 @@ class AccountManager:
             now: Current timestamp
         """
         account.usage_snapshot = snapshot
+        account.usage_query_failed = False
         account.metered_credits = 0.0
         self._dirty = True
         
@@ -1435,8 +1457,13 @@ class AccountManager:
                 # Match by deterministic hash for refresh_token type
                 if account_id == _refresh_token_account_id(entry.get('refresh_token', '')):
                     return entry
-            elif str(expanded_path.resolve()) == account_id or (expanded_path.is_dir() and account_id.startswith(str(expanded_path.resolve()) + os.sep)):
-                return entry
+                continue
+            try:
+                if str(expanded_path.resolve()) == account_id or (expanded_path.is_dir() and account_id.startswith(str(expanded_path.resolve()) + os.sep)):
+                    return entry
+            except OSError as e:
+                # An unreadable entry cannot be this account's; check the others
+                logger.debug(f"Credentials entry {path} could not be checked: {e}")
         return None
 
     async def _refresh_account_models(self, account_id: str) -> None:
@@ -2038,16 +2065,21 @@ class AccountManager:
             view = (account.quota_state, account.last_probe_at)
 
         snapshot: Optional[UsageSnapshot] = None
+        query_failed = False
         if auth_manager is not None:
             try:
                 snapshot = await fetch_usage_limits(auth_manager)
             except UsageLimitsError as e:
                 logger.warning(f"Usage limits query failed for account {account_id}: {e}")
+                query_failed = True
 
         async with self._lock:
             account = self._accounts.get(account_id)
             if account is None:
                 return
+            if query_failed:
+                # Recorded even for a stale result: the snapshot may be outdated
+                account.usage_query_failed = True
             if (account.quota_state, account.last_probe_at) != view:
                 logger.debug(
                     f"Skipping stale usage result for account {account_id}: "
@@ -2093,6 +2125,7 @@ class AccountManager:
         account.probe_in_flight = False
         if snapshot is not None:
             account.usage_snapshot = snapshot
+            account.usage_query_failed = False
             account.metered_credits = 0.0
         self._dirty = True
         

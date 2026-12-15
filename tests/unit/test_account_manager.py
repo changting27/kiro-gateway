@@ -4266,26 +4266,132 @@ class TestRuntimeAccountChanges:
     async def test_refresh_usage_applies_snapshot_and_survives_failure(self, tmp_path):
         """
         What it does: Refreshes one account's usage with a patched fetch.
-        Purpose: A snapshot is stored; a failed query keeps the old one; unknown
-        and uninitialized accounts are skipped without a query.
+        Purpose: A snapshot is stored; a failed query keeps the old one (balanced
+        scheduling uses it) but sets usage_query_failed (Ruling R19); a later
+        success clears it; unknown and uninitialized accounts are skipped without
+        a query and without the flag.
         """
         manager = _make_quota_manager(tmp_path, 2)
         manager._accounts["acc1"].auth_manager = None
+        account = manager._accounts["acc0"]
         snapshot = _future_snapshot(10, 1000)
         fetch = AsyncMock(return_value=snapshot)
 
+        assert account.usage_query_failed is False
         with patch("kiro.account_manager.fetch_usage_limits", fetch):
             assert await manager.refresh_usage("acc0") is snapshot
-        assert manager._accounts["acc0"].usage_snapshot is snapshot
-        fetch.assert_awaited_once_with(manager._accounts["acc0"].auth_manager)
+        assert account.usage_snapshot is snapshot
+        assert account.usage_query_failed is False
+        fetch.assert_awaited_once_with(account.auth_manager)
 
         failing = AsyncMock(side_effect=UsageLimitsError("HTTP 403"))
         with patch("kiro.account_manager.fetch_usage_limits", failing):
             assert await manager.refresh_usage("acc0") is None
             assert await manager.refresh_usage("acc1") is None
             assert await manager.refresh_usage("missing") is None
-        assert manager._accounts["acc0"].usage_snapshot is snapshot
+        assert account.usage_snapshot is snapshot
+        assert account.usage_query_failed is True
+        assert manager._accounts["acc1"].usage_query_failed is False
         assert failing.await_count == 1
+
+        fresh = _future_snapshot(20, 1000)
+        with patch("kiro.account_manager.fetch_usage_limits", AsyncMock(return_value=fresh)):
+            assert await manager.refresh_usage("acc0") is fresh
+        assert account.usage_snapshot is fresh
+        assert account.usage_query_failed is False
+
+    @pytest.mark.asyncio
+    async def test_usage_query_failed_is_set_by_poller_and_quota_paths(self, tmp_path):
+        """
+        What it does: Ruling R19: the poller pass and handle_quota_exceeded fail their queries.
+        Purpose: Both set usage_query_failed and keep the snapshot; a successful
+        query on either path clears it; the flag is never written to state.json.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        old = _future_snapshot(10, 1000)
+        for account in manager._accounts.values():
+            account.usage_snapshot = old
+        failing = AsyncMock(side_effect=UsageLimitsError("HTTP 500"))
+
+        with patch("kiro.account_manager.fetch_usage_limits", failing), \
+                patch("kiro.account_manager.asyncio.sleep", AsyncMock()):
+            await manager._poll_usage_once(set())
+            await manager.report_failure("acc1", "m", ErrorType.RECOVERABLE, 400, None,
+                                         is_quota_exceeded=True)
+            await manager.handle_quota_exceeded("acc1")
+
+        for account in manager._accounts.values():
+            assert account.usage_snapshot is old
+            assert account.usage_query_failed is True
+        assert manager._accounts["acc1"].quota_state == QUOTA_BLOCKED
+
+        fresh = _future_snapshot(20, 1000)
+        ok = AsyncMock(return_value=fresh)
+        with patch("kiro.account_manager.fetch_usage_limits", ok):
+            await manager.report_failure("acc1", "m", ErrorType.RECOVERABLE, 400, None,
+                                         is_quota_exceeded=True)
+            await manager.handle_quota_exceeded("acc1")
+        assert manager._accounts["acc1"].usage_query_failed is False
+        with patch("kiro.account_manager.fetch_usage_limits", ok), \
+                patch("kiro.account_manager.asyncio.sleep", AsyncMock()):
+            await manager._poll_usage_once(set())
+        assert manager._accounts["acc0"].usage_query_failed is False
+
+        manager._accounts["acc0"].usage_query_failed = True
+        await manager._save_state()
+        saved = json.loads((tmp_path / "state.json").read_text())
+        assert "usage_query_failed" not in json.dumps(saved)
+
+    @pytest.mark.asyncio
+    async def test_add_account_maps_os_errors_to_value_error(self, tmp_path):
+        """
+        What it does: Ruling R20: the file check raises PermissionError (unreadable path).
+        Purpose: add_account raises ValueError with a safe message, never OSError.
+        """
+        manager, _, _ = await _sqlite_pool(tmp_path, 1)
+        target = _make_kiro_db(tmp_path / "locked.sqlite3", refresh_token="rt-locked")
+        original = Path.is_file
+
+        def is_file(path):
+            if path.name == "locked.sqlite3":
+                raise PermissionError(13, "Permission denied")
+            return original(path)
+
+        with patch.object(Path, "is_file", is_file):
+            with pytest.raises(ValueError, match="cannot be read") as exc_info:
+                await manager.add_account({"type": "sqlite", "path": str(target)})
+
+        assert not isinstance(exc_info.value, OSError)
+        assert str(target.resolve()) not in manager._accounts
+
+    @pytest.mark.asyncio
+    async def test_remove_account_survives_unresolvable_entry(self, tmp_path):
+        """
+        What it does: Ruling R20: resolving the account's credentials entry raises PermissionError.
+        Purpose: The entry counts as not matching (DEBUG), and the removal still
+        completes: account, model lists, sessions, init lock and identity are gone.
+        """
+        manager, ids, paths = await _sqlite_pool(tmp_path, 2)
+        a, b = ids
+        manager._model_to_accounts["m"] = ModelAccountList(accounts=[a, b])
+        manager._session_accounts = {"s:a": (a, time.time())}
+        original = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            if path.name == paths[0].name:
+                raise PermissionError(13, "Permission denied")
+            return original(path, *args, **kwargs)
+
+        with _capture_logs() as logs, patch.object(Path, "resolve", resolve):
+            assert await manager.remove_account(a) is True
+
+        assert list(manager._accounts) == [b]
+        assert manager._model_to_accounts["m"].accounts == [b]
+        assert manager._session_accounts == {}
+        assert a not in manager._init_locks
+        assert manager.account_with_identity(_expected_key("rt-pool-0")) is None
+        assert any(level == "DEBUG" and "could not be checked" in m for level, m in logs)
+        assert manager.get_credentials_entry(b)["path"] == str(paths[1])
 
     @pytest.mark.asyncio
     async def test_refresh_usage_runs_fetch_outside_lock(self, tmp_path):

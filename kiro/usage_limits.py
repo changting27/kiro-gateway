@@ -149,6 +149,10 @@ class UsageSnapshot:
         next_reset_at: Epoch seconds of the next quota reset, if known.
         user_id_hash: Short sha256 of the upstream userId, if known.
         fetched_at: Epoch seconds when the snapshot was taken.
+        overage_status_known: Whether the response stated the Kiro-side overage
+            status (``overageConfiguration.overageStatus`` was a string). Only the
+            team platform's overage rule reads it: with overage disallowed, an
+            unknown status keeps the account out.
     """
 
     current_usage: float
@@ -158,6 +162,7 @@ class UsageSnapshot:
     next_reset_at: Optional[float]
     user_id_hash: Optional[str]
     fetched_at: float
+    overage_status_known: bool = True
 
     @property
     def total_cap(self) -> float:
@@ -196,6 +201,7 @@ class UsageSnapshot:
             "next_reset_at": self.next_reset_at,
             "user_id_hash": self.user_id_hash,
             "fetched_at": self.fetched_at,
+            "overage_status_known": self.overage_status_known,
         }
 
     @classmethod
@@ -207,7 +213,10 @@ class UsageSnapshot:
             data: Dict loaded from state.json.
 
         Returns:
-            The snapshot, or None when any field is missing or wrongly typed.
+            The snapshot, or None when any required field is missing or wrongly
+            typed. ``overage_status_known`` is optional: a missing or non-bool
+            value (snapshots saved before the field existed) loads as False, so
+            the overage status counts as unknown until the next query.
         """
         if not isinstance(data, dict):
             return None
@@ -247,6 +256,7 @@ class UsageSnapshot:
             next_reset_at=next_reset_at,
             user_id_hash=user_id_hash,
             fetched_at=fetched_at,
+            overage_status_known=data.get("overage_status_known") is True,
         )
 
 
@@ -298,10 +308,8 @@ def parse_usage_limits(data: Dict[str, Any], now: float) -> UsageSnapshot:
         overage_cap = 0.0
 
     overage_config = data.get("overageConfiguration")
-    overage_enabled = (
-        isinstance(overage_config, dict)
-        and overage_config.get("overageStatus") == OVERAGE_ENABLED_STATUS
-    )
+    overage_status = overage_config.get("overageStatus") if isinstance(overage_config, dict) else None
+    overage_enabled = overage_status == OVERAGE_ENABLED_STATUS
 
     next_reset_at = _as_reset_time(data.get("nextDateReset"))
     if next_reset_at is None:
@@ -315,6 +323,7 @@ def parse_usage_limits(data: Dict[str, Any], now: float) -> UsageSnapshot:
         next_reset_at=next_reset_at,
         user_id_hash=_hash_user_id(data.get("userInfo")),
         fetched_at=now,
+        overage_status_known=isinstance(overage_status, str),
     )
 
 

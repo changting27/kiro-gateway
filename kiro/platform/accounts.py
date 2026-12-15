@@ -175,10 +175,12 @@ def account_status(record: AccountRecord, account: Optional[Account], now: float
 
     Returns:
         The first matching STATUS_* constant, in this order: paused,
-        reauth_needed, overage_blocked (overage disallowed and Kiro-side
-        overage on), overage_unknown (overage disallowed and no snapshot),
-        exhausted (parked until its reset), blocked (quota-blocked, or parked
-        past its reset and about to be probed), uninitialized, healthy.
+        reauth_needed, overage_blocked (overage disallowed and the last
+        snapshot says Kiro-side overage is on), overage_unknown (overage
+        disallowed and no snapshot, the last usage query failed, or the
+        snapshot does not state the overage status), exhausted (parked until
+        its reset), blocked (quota-blocked, or parked past its reset and about
+        to be probed), uninitialized, healthy.
     """
     snapshot = account.usage_snapshot if account is not None else None
     if record.paused:
@@ -187,7 +189,7 @@ def account_status(record: AccountRecord, account: Optional[Account], now: float
         return STATUS_REAUTH
     if not record.overage_allowed and snapshot is not None and snapshot.overage_enabled:
         return STATUS_OVERAGE_BLOCKED
-    if not record.overage_allowed and snapshot is None:
+    if not record.overage_allowed and not _overage_confirmed_off(account):
         return STATUS_OVERAGE_UNKNOWN
     if account is not None and account.quota_state == QUOTA_EXHAUSTED:
         return STATUS_EXHAUSTED if now < account.quota_until else STATUS_BLOCKED
@@ -196,6 +198,39 @@ def account_status(record: AccountRecord, account: Optional[Account], now: float
     if account is None or account.auth_manager is None:
         return STATUS_UNINITIALIZED
     return STATUS_HEALTHY
+
+
+def _overage_confirmed_off(account: Optional[Account]) -> bool:
+    """
+    Whether the latest usage query confirmed that Kiro-side overage is off.
+
+    Args:
+        account: Pool account, or None.
+
+    Returns:
+        True only with a snapshot that states the overage status, says it is
+        off, and whose query was not followed by a failed one.
+    """
+    if account is None or account.usage_query_failed:
+        return False
+    snapshot = account.usage_snapshot
+    return (
+        snapshot is not None
+        and snapshot.overage_status_known
+        and not snapshot.overage_enabled
+    )
+
+
+def _unreadable(error: OSError) -> PlatformInputError:
+    """
+    Args:
+        error: Filesystem error while checking a database file.
+
+    Returns:
+        A safe, user-facing input error.
+    """
+    reason = error.strerror or type(error).__name__
+    return PlatformInputError(f"The database file cannot be read ({reason})")
 
 
 def _parse_utc_timestamp(value: object) -> Optional[float]:
@@ -515,8 +550,9 @@ class AccountRegistry:
         Returns:
             False for an account without a live record (fail closed), paused or
             needing re-authorization, at its share cap for a requester who is not
-            its owner, or with overage disallowed unless a snapshot confirms that
-            Kiro-side overage is off; otherwise True.
+            its owner, or with overage disallowed unless the latest usage query
+            confirmed that Kiro-side overage is off (no snapshot, overage on, a
+            failed last query, or an unstated status all keep it out); otherwise True.
         """
         record = self.by_pool_id(account.id)
         if record is None:
@@ -532,10 +568,8 @@ class AccountRegistry:
                 period = ticket.period if ticket is not None else period_of(self._clock())
                 if self._shared.get((record.pool_id, period), 0.0) >= record.share_cap_credits:
                     return False
-        if not record.overage_allowed:
-            snapshot = account.usage_snapshot
-            if snapshot is None or snapshot.overage_enabled:
-                return False
+        if not record.overage_allowed and not _overage_confirmed_off(account):
+            return False
         return True
 
     def _add_usage(
@@ -789,18 +823,21 @@ class AccountRegistry:
         if not isinstance(path, str) or not path.strip() or len(path) > MAX_PATH_LENGTH:
             raise PlatformInputError(f"Enter a database file path (at most {MAX_PATH_LENGTH} characters)")
         label = _validate_name(name)
-        db_path = Path(path.strip()).expanduser()
-        if not db_path.is_file():
-            raise PlatformInputError("Database file not found")
-        if not _has_auth_kv_table(db_path):
-            raise PlatformInputError("This file is not a kiro-cli database (no auth_kv table)")
-        if _identity_key_for_path(db_path, "sqlite") is None:
-            raise PlatformInputError("This database holds no login; log in with kiro-cli first")
-        if _is_inside(db_path, self._accounts_dir):
-            raise PlatformInputError(
-                "This file is in the gateway's own accounts directory and cannot be added by path"
-            )
-        self._check_in_pool(db_path)
+        try:
+            db_path = Path(path.strip()).expanduser()
+            if not db_path.is_file():
+                raise PlatformInputError("Database file not found")
+            if not _has_auth_kv_table(db_path):
+                raise PlatformInputError("This file is not a kiro-cli database (no auth_kv table)")
+            if _identity_key_for_path(db_path, "sqlite") is None:
+                raise PlatformInputError("This database holds no login; log in with kiro-cli first")
+            if _is_inside(db_path, self._accounts_dir):
+                raise PlatformInputError(
+                    "This file is in the gateway's own accounts directory and cannot be added by path"
+                )
+            self._check_in_pool(db_path)
+        except OSError as e:
+            raise _unreadable(e) from None
         return await self._add(
             db_path, source=SOURCE_ADMIN_PATH, owner_member_id=None, name=label,
             reauth_due_at=read_registration_expiry(db_path), actor=actor,
@@ -843,12 +880,17 @@ class AccountRegistry:
         ):
             raise PlatformInputError("Re-authorization time must be a finite number")
         label = _validate_name(name)
-        db_path = Path(db_path)
-        if not _is_inside(db_path, self._accounts_dir) or not db_path.is_file():
-            raise PlatformInputError("Gateway account files must be in the gateway's accounts directory")
-        if not _has_auth_kv_table(db_path) or _identity_key_for_path(db_path, "sqlite") is None:
-            raise PlatformInputError("The written account database holds no login")
-        self._check_in_pool(db_path)
+        try:
+            db_path = Path(db_path)
+            if not _is_inside(db_path, self._accounts_dir) or not db_path.is_file():
+                raise PlatformInputError(
+                    "Gateway account files must be in the gateway's accounts directory"
+                )
+            if not _has_auth_kv_table(db_path) or _identity_key_for_path(db_path, "sqlite") is None:
+                raise PlatformInputError("The written account database holds no login")
+            self._check_in_pool(db_path)
+        except OSError as e:
+            raise _unreadable(e) from None
         return await self._add(
             db_path, source=source, owner_member_id=owner_member_id, name=label,
             reauth_due_at=reauth_due_at, actor=actor,
@@ -886,7 +928,10 @@ class AccountRegistry:
             PlatformInputError: The account or its login joined the pool
                 meanwhile, or the owner does not exist.
         """
-        entry = {"type": "sqlite", "path": str(db_path.resolve())}
+        try:
+            entry = {"type": "sqlite", "path": str(db_path.resolve())}
+        except OSError as e:
+            raise _unreadable(e) from None
         try:
             pool_id = await self.manager.add_account(entry)
         except DuplicateAccountError:

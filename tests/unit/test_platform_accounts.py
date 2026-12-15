@@ -14,6 +14,7 @@ import contextlib
 import datetime
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -1326,3 +1327,140 @@ def test_account_status_priority(expected: str) -> None:
     if expected == STATUS_EXHAUSTED:
         # Past the reset the manager probes it again: shown as blocked
         assert account_status(record, account, DEC_04 + 2 * DAY) == STATUS_BLOCKED
+
+
+class TestOverageGuaranteeFailsClosed:
+    """Ruling R19: with overage disallowed, only a fresh, explicit "off" keeps an account in."""
+
+    @staticmethod
+    def _legacy_snapshot() -> UsageSnapshot:
+        """A snapshot loaded from a state.json written before overage_status_known existed."""
+        data = _snapshot(overage_enabled=False).to_dict()
+        del data["overage_status_known"]
+        snapshot = UsageSnapshot.from_dict(data)
+        assert snapshot is not None
+        return snapshot
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["failed_query", "unknown_status", "legacy_snapshot"])
+    @pytest.mark.parametrize("overage_allowed", [False, True], ids=["disallowed", "allowed"])
+    async def test_uncertain_overage_status(self, env, case: str, overage_allowed: bool) -> None:
+        """
+        What it does: an old "off" snapshot whose last query failed, a snapshot whose
+        status Kiro did not state, and a legacy snapshot without the flag.
+        Purpose: ineligible (overage_unknown) when overage is disallowed; unchanged
+        (eligible, healthy) when it is allowed.
+        """
+        manager, registry, record = await _one_account(env)
+        account = manager.get_account(record.pool_id)
+        with _stub_network(manager) as network:
+            network.snapshot = _snapshot(overage_enabled=False)
+            record = await registry.set_overage_allowed(record.id, overage_allowed, actor="admin")
+        if overage_allowed:
+            # Allowing overage does not query usage; give it the same old "off" snapshot
+            account.usage_snapshot = _snapshot(overage_enabled=False)
+        assert registry.is_eligible(account) is True  # a fresh "off" snapshot
+        if case == "failed_query":
+            with _stub_network(manager) as network:
+                network.snapshot = None  # the next query fails
+                assert await manager.refresh_usage(record.pool_id) is None
+            assert account.usage_snapshot is not None and account.usage_query_failed is True
+        elif case == "unknown_status":
+            account.usage_snapshot = replace(
+                _snapshot(overage_enabled=False), overage_status_known=False
+            )
+        else:
+            account.usage_snapshot = self._legacy_snapshot()
+
+        assert registry.is_eligible(account) is overage_allowed
+        expected = STATUS_HEALTHY if overage_allowed else STATUS_OVERAGE_UNKNOWN
+        assert account_status(record, account, DEC_04) == expected
+        manager.set_selection_policy(registry.is_eligible)
+        assert (await manager.get_next_account("m") is not None) is overage_allowed
+
+    @pytest.mark.asyncio
+    async def test_successful_query_after_failure_restores_eligibility(self, env) -> None:
+        """What it does: a failed query, then a successful "off" query."""
+        manager, registry, record = await _one_account(env)
+        account = manager.get_account(record.pool_id)
+        with _stub_network(manager) as network:
+            network.snapshot = _snapshot(overage_enabled=False)
+            await registry.set_overage_allowed(record.id, False, actor="admin")
+            network.snapshot = None
+            await manager.refresh_usage(record.pool_id)
+            assert registry.is_eligible(account) is False
+            network.snapshot = _snapshot(overage_enabled=False)
+            await manager.refresh_usage(record.pool_id)
+
+        assert account.usage_query_failed is False
+        assert registry.is_eligible(account) is True
+
+    def test_explicit_overage_on_wins_over_failed_query_in_status(self) -> None:
+        """What it does: the last snapshot says overage on and the next query failed: overage_blocked."""
+        record = AccountRecord(
+            id=1, pool_id="p", name=None, source="admin_path", owner_member_id=None, db_path=None,
+            gateway_owned=False, share_cap_credits=None, overage_allowed=False, paused=False,
+            reauth_needed=False, reauth_due_at=None, created_at=DEC_04, removed_at=None,
+        )
+        account = Account(id="p", auth_manager=MagicMock(), usage_snapshot=_snapshot(True))
+        account.usage_query_failed = True
+
+        assert account_status(record, account, DEC_04) == STATUS_OVERAGE_BLOCKED
+
+
+class TestUnreadablePaths:
+    """Ruling R20: an unreadable account file never stops startup or leaks OSError."""
+
+    @staticmethod
+    def _deny(name: str):
+        """Patch Path.is_file to raise PermissionError for files called ``name``."""
+        original = Path.is_file
+
+        def is_file(path: Path) -> bool:
+            if path.name == name:
+                raise PermissionError(13, "Permission denied")
+            return original(path)
+
+        return patch.object(Path, "is_file", is_file)
+
+    @pytest.mark.asyncio
+    async def test_sync_leaves_unreadable_row_uninitialized(self, env) -> None:
+        """What it does: a UI-added account's file is unreadable at the next start."""
+        a = _kiro_db(env.tmp_path / "a.sqlite3", "rt-a")
+        locked = _kiro_db(env.tmp_path / "locked.sqlite3", "rt-locked")
+        env.write_credentials([{"type": "sqlite", "path": str(a)}])
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        with _stub_network(manager):
+            await registry.add_admin_path(str(locked), name=None, actor="admin")
+
+        restarted = await env.manager()
+        with self._deny("locked.sqlite3"), _capture_logs() as logs:
+            registry = await env.registry(restarted)
+
+        assert restarted.account_ids() == [str(a.resolve())]
+        record = registry.by_pool_id(str(locked.resolve()))
+        assert record is not None
+        assert account_status(record, restarted.get_account(record.pool_id), DEC_04) == STATUS_UNINITIALIZED
+        assert any(level == "WARNING" and "cannot be read" in m for level, m in logs)
+
+    @pytest.mark.asyncio
+    async def test_add_paths_raise_platform_input_error(self, env) -> None:
+        """What it does: add_admin_path and add_gateway_account on unreadable files."""
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        locked = _kiro_db(env.tmp_path / "locked.sqlite3", "rt-locked")
+        gateway = env.gateway_db("acct1", "rt-gateway")
+
+        with _stub_network(manager), self._deny("locked.sqlite3"):
+            with pytest.raises(PlatformInputError, match="cannot be read"):
+                await registry.add_admin_path(str(locked), name=None, actor="admin")
+        with _stub_network(manager), self._deny("data.sqlite3"):
+            with pytest.raises(PlatformInputError, match="cannot be read"):
+                await registry.add_gateway_account(
+                    gateway, source="admin_login", owner_member_id=None, name=None,
+                    reauth_due_at=None, actor="admin",
+                )
+
+        assert manager.account_ids() == [] and registry.list_records() == []
+        assert env.rows("SELECT id FROM accounts") == []
