@@ -2152,3 +2152,65 @@ class TestNativeThinkingWithWebSearch:
         thinking = [b for b in body["content"] if b["type"] == "thinking"]
         assert len(thinking) == 1 and thinking[0]["signature"].startswith("sig_")
         assert [b["type"] for b in body["content"]][:3] == ["text", "server_tool_use", "web_search_tool_result"]
+
+
+class TestMessageStartOrderingEdgeCases:
+    """message_start opens the stream exactly once, and only when Kiro answered."""
+
+    @staticmethod
+    def _response(chunks, fail=False):
+        import httpx
+
+        response = AsyncMock(spec=httpx.Response)
+        response.status_code = 200
+        response.aclose = AsyncMock()
+
+        async def iter_bytes():
+            for chunk in chunks:
+                yield chunk
+            if fail:
+                raise httpx.RemoteProtocolError("peer closed connection")
+
+        response.aiter_bytes = iter_bytes
+        return response
+
+    @staticmethod
+    async def _events(response, mock_model_cache, mock_auth_manager):
+        events = []
+        try:
+            async for chunk in stream_kiro_to_anthropic(
+                response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+            ):
+                events.append(chunk.split("\n", 1)[0])
+        except Exception as error:  # the assertions name what was raised
+            events.append(f"raised {type(error).__name__}")
+        return events
+
+    @pytest.mark.asyncio
+    async def test_empty_upstream_still_opens_and_closes_the_message(self, mock_model_cache, mock_auth_manager):
+        """What it does: a Kiro stream with no events still yields message_start ... message_stop."""
+        events = await self._events(self._response([]), mock_model_cache, mock_auth_manager)
+
+        assert events[0] == "event: message_start"
+        assert events.count("event: message_start") == 1
+        assert events[-1] == "event: message_stop"
+
+    @pytest.mark.asyncio
+    async def test_upstream_failure_before_any_event_sends_only_the_error(self, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Kiro drops the connection before its first event.
+        Purpose: message_start waits for Kiro's first event, so a failed attempt
+                 never opens a message the retry would open again.
+        """
+        events = await self._events(self._response([], fail=True), mock_model_cache, mock_auth_manager)
+
+        assert "event: message_start" not in events
+        assert events[0] == "event: error"
+
+    @pytest.mark.asyncio
+    async def test_message_start_comes_before_the_first_content_block(self, mock_model_cache, mock_auth_manager):
+        """What it does: with content, message_start is the first frame."""
+        events = await self._events(self._response([b'{"content":"Hello"}']), mock_model_cache, mock_auth_manager)
+
+        assert events[0] == "event: message_start"
+        assert events.index("event: content_block_start") > 0

@@ -365,3 +365,100 @@ def test_streaming_upstream_cut_ends_response_cleanly(
     assert body_messages and body_messages[-1].get("more_body", False) is False
     assert [r.outcome for r in records] == ["error"]
     upstream.response.aclose.assert_awaited()
+
+
+@contextmanager
+def _short_first_token_timeout(seconds: float) -> Iterator[None]:
+    """
+    Shorten the first-token timeout for one test.
+
+    The retry functions bind FIRST_TOKEN_TIMEOUT as a default argument when they
+    are defined, so patching the config constant has no effect; this swaps the
+    defaults instead and restores them afterwards.
+    """
+    import inspect
+
+    import kiro.streaming_anthropic as streaming_anthropic
+    import kiro.streaming_core as streaming_core
+    import kiro.streaming_openai as streaming_openai
+    import kiro.streaming_responses as streaming_responses
+
+    targets = [streaming_core.stream_with_first_token_retry,
+               streaming_openai.stream_with_first_token_retry,
+               streaming_responses.stream_kiro_to_responses_with_retry,
+               streaming_anthropic.stream_with_first_token_retry_anthropic]
+    saved = [fn.__defaults__ for fn in targets]
+    try:
+        for fn in targets:
+            names = [p.name for p in inspect.signature(fn).parameters.values() if p.default is not inspect.Parameter.empty]
+            defaults = list(fn.__defaults__)
+            defaults[names.index("first_token_timeout")] = seconds
+            fn.__defaults__ = tuple(defaults)
+        yield
+    finally:
+        for fn, value in zip(targets, saved):
+            fn.__defaults__ = value
+
+
+class _SilentThenAnswering:
+    """Kiro transport: the first attempt stays silent past the first-token timeout, the next answers."""
+
+    def __init__(self) -> None:
+        self.attempts = 0
+
+    def response(self, *_args: Any, **_kwargs: Any) -> AsyncMock:
+        self.attempts += 1
+        silent = self.attempts == 1
+        response = AsyncMock(spec=httpx.Response)
+        response.status_code = 200
+        response.aclose = AsyncMock()
+
+        async def iter_bytes() -> AsyncIterator[bytes]:
+            if silent:
+                await asyncio.sleep(TEST_TIMEOUT_SECONDS)
+            yield b'{"content":"Hello"}'
+            yield b'{"usage":1.0}'
+
+        response.aiter_bytes = iter_bytes
+        return response
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "opening_frame"),
+    [
+        (*SURFACES[1], '"type": "response.created"'),
+        (*SURFACES[2], "event: message_start\n"),
+    ],
+    ids=SURFACE_IDS[1:],
+)
+def test_first_token_retry_sends_the_opening_frame_once(
+    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any], opening_frame: str
+) -> None:
+    """What it does: after a first-token timeout and retry, the stream opens exactly once.
+
+    Purpose: Anthropic Messages sent message_start before waiting for Kiro's
+    first event, so the retry sent a second message_start and clients saw two
+    messages in one stream. OpenAI Responses already deferred its opening frames.
+    """
+    upstream = _SilentThenAnswering()
+    transport = AsyncMock(spec=httpx.AsyncClient)
+    transport.is_closed = False
+    transport.build_request = Mock(side_effect=lambda *args, **kwargs: Mock())
+    transport.send = AsyncMock(side_effect=upstream.response)
+    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+
+    async def scenario() -> None:
+        await asyncio.wait_for(
+            test_client.app(call.scope, call.receive, call.send), TEST_TIMEOUT_SECONDS
+        )
+
+    with patch.object(KiroHttpClient, "_get_client", new=AsyncMock(return_value=transport)), \
+         _short_first_token_timeout(0.2), \
+         patch("kiro.routes_common.kiro_config.STREAMING_KEEPALIVE_INTERVAL", 0), \
+         _recorded_metrics():
+        _run(test_client, scenario)
+
+    assert upstream.attempts == 2
+    assert call.status == 200
+    assert call.text.count(opening_frame) == 1, call.text
+    assert "Hello" in call.text

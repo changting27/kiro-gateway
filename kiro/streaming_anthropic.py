@@ -369,9 +369,9 @@ async def stream_kiro_to_anthropic(
     # Gateway web searches executed in this response (reported in usage)
     web_search_requests = 0
     
-    try:
-        # Send message_start event
-        yield format_sse_event("message_start", {
+    def message_start_event() -> str:
+        """Build the message_start event that opens the stream."""
+        return format_sse_event("message_start", {
             "type": "message_start",
             "message": {
                 "id": message_id,
@@ -387,10 +387,20 @@ async def stream_kiro_to_anthropic(
                 }
             }
         })
-        
+
+    # message_start is sent with the first Kiro event, not before waiting for it:
+    # a first-token timeout makes the caller retry the request, and the retried
+    # stream would otherwise open with a second message_start.
+    message_started = False
+
+    try:
         async for event in iter_kiro_events(
             response, web_search, first_token_timeout, parse=parse_kiro_stream
         ):
+            if not message_started:
+                message_started = True
+                yield message_start_event()
+
             if event.type == "web_search" and event.web_search is not None:
                 # Gateway-executed search (Path B): close open blocks, then show the
                 # search as native server_tool_use + web_search_tool_result blocks.
@@ -643,6 +653,12 @@ async def stream_kiro_to_anthropic(
                     "delta": {"type": "text_delta", "text": refusal_text}
                 })
         
+        # A stream that ended without any Kiro event still needs its opening frame
+        # before any block, message_delta or message_stop below.
+        if not message_started:
+            message_started = True
+            yield message_start_event()
+
         # Track completion signals for truncation detection
         stream_completed_normally = context_usage_percentage is not None
         
