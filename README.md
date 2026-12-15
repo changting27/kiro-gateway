@@ -964,6 +964,11 @@ own history exchange, empty content on tool turns, and the client's reasoning ef
 match kiro-cli exactly, also set `FAKE_REASONING=false` and
 `TRUNCATION_RECOVERY=false`, which otherwise add gateway text to the prompt.
 
+Claude Code starts its system prompt with an `x-anthropic-billing-header: ...` line,
+which is client metadata rather than an instruction. The gateway removes that
+leading line before the prompt reaches Kiro; set `STRIP_BILLING_HEADER=false` to
+forward the system prompt unchanged.
+
 ### Web search
 
 With `WEB_SEARCH_ENABLED=true` (the default) the gateway adds a `web_search` tool

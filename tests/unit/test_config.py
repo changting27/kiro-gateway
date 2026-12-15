@@ -1561,6 +1561,22 @@ class TestClientProfileConfig:
         reload(config_module)
         assert config_module.KIRO_CLI_VERSION == "2.32.0"
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [(None, True), ("true", True), ("1", True), ("YES", True), (" true ", True),
+         ("false", False), ("0", False), ("no", False), ("", False)],
+    )
+    def test_strip_billing_header_parsing(self, monkeypatch, raw, expected):
+        """What it does: STRIP_BILLING_HEADER defaults to true and parses common boolean spellings."""
+        from importlib import reload
+        import kiro.config as config_module
+        if raw is None:
+            monkeypatch.delenv("STRIP_BILLING_HEADER", raising=False)
+        else:
+            monkeypatch.setenv("STRIP_BILLING_HEADER", raw)
+        reload(config_module)
+        assert config_module.STRIP_BILLING_HEADER is expected
+
 
 
 class TestRefusalFallbackConfig:

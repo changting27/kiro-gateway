@@ -778,6 +778,14 @@ if KIRO_CLIENT_PROFILE not in ("cli", "ide"):
 # kiro-cli version reported in the cli profile's user agent.
 KIRO_CLI_VERSION: str = os.getenv("KIRO_CLI_VERSION", "2.32.0").strip() or "2.32.0"
 
+# Claude Code prepends a line such as
+#   x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;
+# to the system prompt. It is client metadata for Anthropic's billing, not an
+# instruction, and its values differ between Claude Code versions and between
+# the main agent and subagents. When enabled (default), the gateway removes that
+# leading line before the system prompt is sent to Kiro, on every API surface.
+STRIP_BILLING_HEADER: bool = os.getenv("STRIP_BILLING_HEADER", "true").strip().lower() in ("true", "1", "yes")
+
 # ==================================================================================================
 # WebSearch Settings (MCP Tool Emulation)
 # ==================================================================================================

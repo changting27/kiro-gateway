@@ -183,3 +183,55 @@ def test_ide_profile_keeps_previous_shape(test_client, valid_proxy_api_key, endp
     assert first_user["origin"] == "AI_EDITOR" and first_user["modelId"] == "claude-opus-4.8"
     assert _SYSTEM in first_user["content"] and "Read /a" in first_user["content"]
     assert state["currentMessage"]["userInputMessage"]["content"].endswith("(tool results attached)")
+
+
+_BILLING_HEADER = "x-anthropic-billing-header: cc_version=9.9.9.abc; cc_entrypoint=cli; cc_is_subagent=false;"
+
+
+def _with_billing_header(endpoint: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """Put Claude Code's billing attribution line in front of the system prompt."""
+    if endpoint == "/v1/chat/completions":
+        messages = [dict(m) for m in body["messages"]]
+        messages.insert(0, {"role": "system", "content": _BILLING_HEADER})
+        return {**body, "messages": messages}
+    if endpoint == "/v1/responses":
+        return {**body, "instructions": f"{_BILLING_HEADER}\n{_SYSTEM}"}
+    return {**body, "system": [{"type": "text", "text": _BILLING_HEADER},
+                               {"type": "text", "text": _SYSTEM, "cache_control": {"type": "ephemeral"}}]}
+
+
+@pytest.mark.usefixtures("native_shape")
+@pytest.mark.parametrize(("endpoint", "stream"), _SURFACES, ids=_IDS)
+def test_billing_attribution_header_is_not_sent_to_kiro(test_client, valid_proxy_api_key, endpoint, stream):
+    """What it does: the billing attribution line never reaches Kiro; the real system prompt does.
+
+    Purpose: Claude Code puts "x-anthropic-billing-header: ..." in front of the
+    system prompt. It is client metadata for Anthropic's billing, not an
+    instruction, and its values change between versions and between the main
+    agent and subagents.
+    """
+    body = _with_billing_header(endpoint, _body(endpoint, stream, "claude-opus-4.8", "high"))
+    with _capture() as sent:
+        response = test_client.post(endpoint, headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                                    json=body)
+
+    assert response.status_code == 200, response.text
+    payload_text = json.dumps(sent[0][1])
+    assert "x-anthropic-billing-header" not in payload_text
+    assert _SYSTEM in payload_text
+
+
+@pytest.mark.usefixtures("native_shape")
+@pytest.mark.parametrize(("endpoint", "stream"), _SURFACES, ids=_IDS)
+def test_billing_attribution_header_kept_when_stripping_is_disabled(
+    test_client, valid_proxy_api_key, endpoint, stream, monkeypatch
+):
+    """What it does: STRIP_BILLING_HEADER=false forwards the system prompt unchanged."""
+    monkeypatch.setattr("kiro.converters_core.STRIP_BILLING_HEADER", False)
+    body = _with_billing_header(endpoint, _body(endpoint, stream, "claude-opus-4.8", "high"))
+    with _capture() as sent:
+        response = test_client.post(endpoint, headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+                                    json=body)
+
+    assert response.status_code == 200, response.text
+    assert _BILLING_HEADER in json.dumps(sent[0][1])

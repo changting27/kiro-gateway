@@ -31,6 +31,7 @@ to convert their formats to Kiro API format.
 """
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -39,6 +40,7 @@ from loguru import logger
 from kiro.config import (
     TOOL_DESCRIPTION_MAX_LENGTH,
     FAKE_REASONING_ENABLED,
+    STRIP_BILLING_HEADER,
     FAKE_REASONING_MAX_TOKENS,
     FAKE_REASONING_BUDGET_CAP,
     KIRO_MAX_PAYLOAD_BYTES,
@@ -413,6 +415,45 @@ def extract_images_from_content(content: Any) -> List[Dict[str, Any]]:
 # ==================================================================================================
 # Thinking Mode Support (Fake Reasoning)
 # ==================================================================================================
+
+# Claude Code's billing attribution line: the header name, then only
+# "key=value;" pairs. Matched exactly so prompt text is never touched by accident.
+_BILLING_ATTRIBUTION_LINE = re.compile(
+    r"x-anthropic-billing-header:(?:\s*[a-z_]+=[^;\r\n]*;)+[ \t]*"
+)
+
+
+def strip_billing_attribution(system_prompt: Optional[str]) -> Optional[str]:
+    """
+    Remove Claude Code's leading billing attribution line from a system prompt.
+
+    Claude Code sends ``x-anthropic-billing-header: cc_version=...; ...;`` as the
+    first system block. Only lines at the very start of the prompt that match
+    that exact shape are removed, so instructions that merely mention or quote
+    the header are kept.
+
+    Args:
+        system_prompt: Extracted system prompt, or None.
+
+    Returns:
+        The prompt without leading attribution lines (and the blank lines that
+        followed them); the input unchanged when it does not start with one or
+        is not a string.
+    """
+    if not isinstance(system_prompt, str):
+        return system_prompt
+    lines = system_prompt.split("\n")
+    removed = 0
+    while removed < len(lines) and _BILLING_ATTRIBUTION_LINE.fullmatch(lines[removed].rstrip("\r")):
+        removed += 1
+    if removed == 0:
+        return system_prompt
+    rest = lines[removed:]
+    while rest and not rest[0].strip():
+        rest = rest[1:]
+    logger.debug(f"Removed {removed} billing attribution line(s) from the system prompt")
+    return "\n".join(rest)
+
 
 def get_thinking_system_prompt_addition() -> str:
     """
@@ -1612,6 +1653,11 @@ def build_kiro_payload(
     # extract_tool_uses_from_message both call normalize_tool_name). Response names
     # are restored per-request via kiro.tool_names. We no longer reject such requests.
     
+    # Drop Claude Code's billing attribution line (client metadata, not an
+    # instruction) before anything is added to the system prompt.
+    if STRIP_BILLING_HEADER:
+        system_prompt = strip_billing_attribution(system_prompt)
+
     # Add tool documentation to system prompt if present
     full_system_prompt = system_prompt
     if tool_documentation:

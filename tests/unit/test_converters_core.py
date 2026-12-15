@@ -6620,3 +6620,63 @@ class TestToolResultTurnContent:
         content = state["currentMessage"]["userInputMessage"]["content"]
         assert "alpha" in content
         assert "toolResults" not in json.dumps(state)
+
+
+class TestStripBillingAttribution:
+    """Claude Code's billing attribution line is removed from the system prompt."""
+
+    HEADER = "x-anthropic-billing-header: cc_version=9.9.9.abc; cc_entrypoint=cli; cc_is_subagent=false;"
+
+    def test_leading_header_line_is_removed(self):
+        """What it does: the header block Claude Code sends first is dropped."""
+        from kiro.converters_core import strip_billing_attribution
+
+        assert strip_billing_attribution(f"{self.HEADER}\nYou are helpful.") == "You are helpful."
+
+    def test_header_only_prompt_becomes_empty(self):
+        """What it does: a system prompt holding only the header becomes empty."""
+        from kiro.converters_core import strip_billing_attribution
+
+        assert strip_billing_attribution(self.HEADER) == ""
+        assert strip_billing_attribution(f"{self.HEADER}\n\n") == ""
+
+    def test_header_with_random_cch_value_is_removed(self):
+        """What it does: the variant with a per-request cch value is removed too."""
+        from kiro.converters_core import strip_billing_attribution
+
+        text = "x-anthropic-billing-header: cc_version=2.1.0.d02; cc_entrypoint=sdk-cli; cch=1a2b3;\nRules."
+        assert strip_billing_attribution(text) == "Rules."
+
+    def test_header_inside_the_prompt_is_kept(self):
+        """What it does: the same text after real instructions is left alone.
+
+        Purpose: only the leading client metadata is removed; prompt content that
+        quotes the header (for example documentation) is never edited.
+        """
+        from kiro.converters_core import strip_billing_attribution
+
+        text = f"Explain this line:\n{self.HEADER}"
+        assert strip_billing_attribution(text) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "x-anthropic-billing-header is a header Claude Code sends.",
+            "x-anthropic-billing-header: not key value pairs",
+            "X-Anthropic-Billing-Header: cc_version=1;",
+            "  x-anthropic-billing-header: cc_version=1;",
+            "",
+            "You are helpful.",
+        ],
+    )
+    def test_text_that_is_not_the_header_line_is_unchanged(self, text):
+        """What it does: lines that do not match the exact header shape are kept."""
+        from kiro.converters_core import strip_billing_attribution
+
+        assert strip_billing_attribution(text) == text
+
+    def test_non_string_input_is_returned_unchanged(self):
+        """What it does: None passes through (callers may hand in a missing prompt)."""
+        from kiro.converters_core import strip_billing_attribution
+
+        assert strip_billing_attribution(None) is None
