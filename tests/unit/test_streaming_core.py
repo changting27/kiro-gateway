@@ -16,6 +16,7 @@ Tests for:
 import json
 import pytest
 import asyncio
+import time
 import httpx
 from unittest.mock import AsyncMock, MagicMock, patch
 from dataclasses import asdict
@@ -50,6 +51,8 @@ from kiro.streaming_core import (
     stream_with_first_token_retry,
     _process_chunk,
 )
+from kiro.network_errors import classify_network_error
+from kiro.upstream_diagnostics import record_request_sent
 
 
 # ==================================================================================================
@@ -2033,6 +2036,201 @@ class TestParseKiroStreamUpstreamError:
             with pytest.raises(FirstTokenTimeoutError):
                 async for _ in parse_kiro_stream(mock_response, first_token_timeout=30):
                     pass
+
+
+# Kiro events for a Write call cut off after its file_path (the production case).
+_WRITE_START_CHUNK = b'{"name":"Write","toolUseId":"tooluse_1","input":""}'
+_WRITE_PATH_CHUNK = b'{"input":"{\\"file_path\\": \\"/workspace/project/plan.md\\""}'
+_WRITE_PATH_ARGUMENTS = '{"file_path": "/workspace/project/plan.md"'
+
+
+async def _parse_until_error(response: AsyncMock) -> UpstreamStreamError:
+    """Run parse_kiro_stream (real parser) until it raises UpstreamStreamError."""
+    with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+        with pytest.raises(UpstreamStreamError) as exc_info:
+            async for _ in parse_kiro_stream(response, first_token_timeout=30):
+                pass
+    return exc_info.value
+
+
+class TestParseKiroStreamInterruptionDiagnostics:
+    """
+    Tests that a broken upstream stream reports how long it was silent and which
+    tool call was open, measured from the moment the request was sent.
+    """
+
+    @pytest.mark.asyncio
+    async def test_cut_after_long_silence_names_silence_and_open_tool(self, mock_response):
+        """
+        What it does: A break 125 s after the request was sent, with a Write call
+                      still open, yields a message naming the silence and the tool,
+                      plus populated interruption diagnostics.
+        Purpose: Production case - a buffering proxy released the start of a Write
+                 call after about two minutes without data and closed the connection.
+        """
+        print("Setup: request sent 125 s ago, Write start + file_path, then a cut...")
+        record_request_sent(mock_response, time.monotonic() - 125.0)
+
+        async def mock_aiter_bytes():
+            yield _WRITE_START_CHUNK
+            yield _WRITE_PATH_CHUNK
+            raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        print("Action: Parsing stream...")
+        err = await _parse_until_error(mock_response)
+
+        print(f"Raised: {err}")
+        assert err.is_retryable is True
+        assert isinstance(err.__cause__, httpx.RemoteProtocolError)
+        assert err.interruption is not None
+        assert err.interruption.measured_from_request is True
+        assert err.interruption.long_silence is True
+        assert err.interruption.closing_silence_seconds >= 125.0
+        assert err.interruption.bytes_received == len(_WRITE_START_CHUNK) + len(_WRITE_PATH_CHUNK)
+        assert err.interruption.open_tool is not None
+        assert err.interruption.open_tool.name == "Write"
+        assert err.interruption.open_tool.argument_bytes == len(_WRITE_PATH_ARGUMENTS)
+        assert "tool 'Write'" in str(err)
+        assert "no data arrived for" in str(err)
+        assert "smaller tool calls" in str(err)
+
+    @pytest.mark.asyncio
+    async def test_quick_cut_keeps_classifier_message_with_details(self, mock_response):
+        """
+        What it does: A break right after the first chunk keeps the classifier's
+                      message and appends the connection details.
+        Purpose: An ordinary disconnect is not misreported as a silent tool call.
+        """
+        print("Setup: no recorded send time, one content chunk, then a cut...")
+
+        content_chunk = b'{"content":"Hello"}'
+
+        async def mock_aiter_bytes():
+            yield content_chunk
+            raise httpx.ReadError("")
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        print("Action: Parsing stream...")
+        err = await _parse_until_error(mock_response)
+
+        print(f"Raised: {err}")
+        assert str(err).startswith(classify_network_error(httpx.ReadError("")).user_message)
+        assert "Connection details:" in str(err)
+        assert "after the response started" in str(err)
+        assert f"{len(content_chunk)} bytes received." in str(err)
+        assert err.interruption is not None
+        assert err.interruption.long_silence is False
+        assert err.interruption.open_tool is None
+
+    @pytest.mark.asyncio
+    async def test_read_timeout_after_long_silence_is_diagnosed(self, mock_response):
+        """
+        What it does: The gateway's own read timeout after a long silence gets the
+                      silent-connection diagnosis too, with the classifier's retry flag.
+        Purpose: A long tool call can hit STREAMING_READ_TIMEOUT instead of a proxy cut.
+        """
+        print("Setup: request sent 301 s ago, Write start, then ReadTimeout...")
+        record_request_sent(mock_response, time.monotonic() - 301.0)
+
+        async def mock_aiter_bytes():
+            yield _WRITE_START_CHUNK
+            raise httpx.ReadTimeout("")
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        print("Action: Parsing stream...")
+        err = await _parse_until_error(mock_response)
+
+        print(f"Raised: {err}")
+        assert err.is_retryable is classify_network_error(httpx.ReadTimeout("")).is_retryable
+        assert err.interruption.long_silence is True
+        assert "tool 'Write' (0 bytes received)" in str(err)
+        assert isinstance(err.__cause__, httpx.ReadTimeout)
+
+    @pytest.mark.asyncio
+    async def test_cut_on_first_read_measures_wait_since_send(self, mock_response):
+        """
+        What it does: A break on the very first read reports the whole wait since
+                      the request was sent, with no bytes and no tool.
+        Purpose: The connection can die before any data reaches the gateway.
+        """
+        print("Setup: request sent 90 s ago, cut on first read...")
+        record_request_sent(mock_response, time.monotonic() - 90.0)
+
+        async def mock_aiter_bytes():
+            raise httpx.RemoteProtocolError("peer closed connection")
+            yield  # pragma: no cover - makes this an async generator
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        print("Action: Parsing stream...")
+        err = await _parse_until_error(mock_response)
+
+        assert err.interruption.bytes_received == 0
+        assert err.interruption.open_tool is None
+        assert err.interruption.closing_silence_seconds >= 90.0
+        assert "while the model was writing" not in str(err)
+
+    @pytest.mark.asyncio
+    async def test_cut_inside_split_surrogate_pair_still_raises_upstream_error(self, mock_response):
+        """
+        What it does: A cut right after half of an escaped surrogate pair still
+                      raises UpstreamStreamError with the diagnosis.
+        Purpose: Regression - measuring the open tool call's arguments raised
+                 UnicodeEncodeError inside the error handler, which replaced the
+                 disconnect with an unrelated encoding error.
+        """
+        print("Setup: Write start, half an emoji escape, then a cut...")
+        record_request_sent(mock_response, time.monotonic() - 125.0)
+
+        async def mock_aiter_bytes():
+            yield _WRITE_START_CHUNK
+            yield b'{"input":"\\ud83d"}'
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+
+        print("Action: Parsing stream...")
+        err = await _parse_until_error(mock_response)
+
+        print(f"Raised: {err}")
+        assert isinstance(err.__cause__, httpx.RemoteProtocolError)
+        assert err.interruption.open_tool.argument_bytes == 3
+        assert "tool 'Write' (3 bytes received)" in str(err)
+
+    @pytest.mark.asyncio
+    async def test_interruption_log_line_carries_diagnosis(self, mock_response):
+        """
+        What it does: The "Upstream stream interrupted" log line carries the same
+                      diagnosis as the client message.
+        Purpose: Every surface logs the diagnosis, including streaming surfaces
+                 whose protocol has no mid-stream error frame.
+        """
+        print("Setup: capture logs; request sent 125 s ago; Write start then cut...")
+        from loguru import logger
+
+        record_request_sent(mock_response, time.monotonic() - 125.0)
+
+        async def mock_aiter_bytes():
+            yield _WRITE_START_CHUNK
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+        log_lines = []
+        sink_id = logger.add(log_lines.append, format="{message}", level="ERROR")
+        try:
+            err = await _parse_until_error(mock_response)
+        finally:
+            logger.remove(sink_id)
+
+        interrupted = [line for line in log_lines if "Upstream stream interrupted" in line]
+        print(f"Captured: {interrupted}")
+        assert len(interrupted) == 1
+        assert "[RemoteProtocolError]" in interrupted[0]
+        assert str(err) in interrupted[0]
 
 
 # ==================================================================================================

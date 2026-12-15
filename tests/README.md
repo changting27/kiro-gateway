@@ -113,7 +113,7 @@ tests/
 │   ├── test_routes_openai.py       # OpenAI API endpoint tests (/v1/chat/completions, truncation recovery, WebSearch, Account System failover)
 │   ├── test_routes_responses.py    # OpenAI Responses API endpoint tests (/v1/responses)
 │   ├── test_streaming_anthropic.py # Anthropic streaming response tests (truncation detection, stop_reason priority, initial_response reuse)
-│   ├── test_streaming_core.py      # Shared streaming logic tests (first-token retry, initial_response parameter)
+│   ├── test_streaming_core.py      # Shared streaming logic tests (first-token retry, initial_response parameter, broken-stream diagnosis)
 │   ├── test_streaming_openai.py    # OpenAI streaming response tests (truncation detection, finish_reason priority, initial_response reuse)
 │   ├── test_streaming_responses.py # OpenAI Responses streaming and non-streaming collection tests
 │   ├── test_test_isolation.py      # Suite isolation: sandboxed env/cwd, protected credential paths, kiro.config restore
@@ -122,6 +122,7 @@ tests/
 │   ├── test_tool_names.py          # Tool-name normalization for Kiro's 64-character limit
 │   ├── test_truncation_recovery.py # Truncation Recovery System tests (synthetic message generation)
 │   ├── test_truncation_state.py    # Truncation state cache tests (save/retrieve, one-time retrieval, thread safety)
+│   ├── test_upstream_diagnostics.py # Broken-stream diagnosis (send-time registry, silence tracking, open tool call, client message)
 │   ├── test_usage_limits.py        # getUsageLimits client tests (response parsing, snapshot serialization, UsageLimitsError on every failure)
 │   └── test_vpn_proxy.py           # VPN/Proxy configuration tests (environment variables, URL normalization, NO_PROXY)
 ├── integration/                     # Integration tests for full flow
@@ -130,7 +131,7 @@ tests/
 │   ├── test_generate_assistant_response_url_flow.py # Canonical POST / generation URL across all surfaces/modes/account paths
 │   ├── test_upstream_intermediary_error_flow.py # Non-AWS proxy errors → actionable 502 across all surfaces/modes/account paths
 │   ├── test_invalid_model_retry_flow.py # INVALID_MODEL_ID retry consistency across all API surfaces/modes
-│   ├── test_client_disconnect_flow.py # Client disconnect outcome, upstream cancellation and stream keepalives across all surfaces/modes
+│   ├── test_client_disconnect_flow.py # Client disconnect outcome, upstream cancellation, stream keepalives and silent tool-call cut diagnosis across all surfaces/modes
 │   ├── test_account_auth_failover_flow.py # Revoked/invalid account credentials → failover or actionable 503 across all surfaces/modes
 │   ├── test_content_filter_refusal_flow.py # CONTENT_FILTERED refusal surfaced (not silent empty 200) across all surfaces/modes
 │   ├── test_refusal_fallback_flow.py # REFUSAL_FALLBACK_MODELS: refused request answered by the next model across all surfaces/modes/account paths

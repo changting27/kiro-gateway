@@ -17,7 +17,12 @@ Covered on OpenAI Chat, OpenAI Responses and Anthropic Messages:
 - streaming: when Kiro closes the connection mid-response, the client gets the
   surface's terminal error frame, the response ends cleanly (no exception
   escapes the ASGI app, so the server does not cut the chunked body), and the
-  request is still recorded as an error.
+  request is still recorded as an error;
+- streaming and non-streaming: when Kiro's connection is cut after a long
+  silence while a tool call is open, the gateway logs and returns a diagnosis
+  that names the silence and the tool (Anthropic streams carry it in their
+  error frame; the gateway ends OpenAI streams with ``[DONE]`` and no error
+  text, so there it is logged only).
 """
 
 import asyncio
@@ -462,3 +467,143 @@ def test_first_token_retry_sends_the_opening_frame_once(
     assert call.status == 200
     assert call.text.count(opening_frame) == 1, call.text
     assert "Hello" in call.text
+
+
+# Diagnosis fragments every surface must report for a silent tool-call cut.
+SILENT_CUT_DIAGNOSIS = ("tool 'Write'", "no data arrived for", "smaller tool calls")
+SILENT_CUT_SECONDS = 125.0
+
+
+class _SilentToolCutUpstream(_Upstream):
+    """Mock Kiro response: the start of a Write call, then a dropped connection.
+
+    Mirrors the production failure: a proxy held the response for about two
+    minutes, released the start of the tool call and closed the connection.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(stall=0)
+
+    async def _iter_bytes(self) -> AsyncIterator[bytes]:
+        """Yield the Write start and its file_path, then fail like a cut connection."""
+        yield b'{"name":"Write","toolUseId":"tooluse_1","input":""}'
+        yield b'{"input":"{\\"file_path\\": \\"/workspace/project/plan.md\\""}'
+        self.first_chunk_sent.set()
+        raise httpx.RemoteProtocolError(
+            "peer closed connection without sending complete message body (incomplete chunked read)"
+        )
+
+
+@contextmanager
+def _requests_sent_seconds_ago(seconds: float) -> Iterator[None]:
+    """Make every upstream request look as if it had been sent ``seconds`` earlier.
+
+    Only the recorded send time is shifted; the real send path, parser and
+    diagnosis run unchanged.
+    """
+    import kiro.http_client as http_client_module
+    from kiro.upstream_diagnostics import record_request_sent
+
+    def shifted(response: Any, sent_at: float) -> None:
+        record_request_sent(response, sent_at - seconds)
+
+    with patch.object(http_client_module, "record_request_sent", side_effect=shifted):
+        yield
+
+
+@contextmanager
+def _captured_error_logs() -> Iterator[List[str]]:
+    """Capture ERROR log messages written while the block runs."""
+    from loguru import logger
+
+    lines: List[str] = []
+    sink_id = logger.add(lines.append, format="{message}", level="ERROR")
+    try:
+        yield lines
+    finally:
+        logger.remove(sink_id)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "terminal_frame", "frame_carries_diagnosis"),
+    [
+        (*SURFACES[0], "data: [DONE]\n\n", False),
+        (*SURFACES[1], "data: [DONE]\n\n", False),
+        (*SURFACES[2], "event: error\n", True),
+    ],
+    ids=SURFACE_IDS,
+)
+def test_streaming_silent_tool_cut_is_diagnosed(
+    test_client,
+    valid_proxy_api_key: str,
+    path: str,
+    body: Dict[str, Any],
+    terminal_frame: str,
+    frame_carries_diagnosis: bool,
+) -> None:
+    """What it does: a stream cut after a long silence during a tool call is
+    logged with the diagnosis on every surface, and Anthropic's error frame
+    carries it to the client.
+
+    Purpose: the generic "temporary upstream issue - please retry" message hid
+    the real cause (one large tool call kept the connection silent until a
+    proxy closed it). On an upstream cut the gateway currently ends OpenAI Chat
+    and Responses streams with ``[DONE]`` and sends no error text there, so for
+    them the diagnosis is in the gateway log only.
+    """
+    upstream = _SilentToolCutUpstream()
+    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+
+    async def scenario() -> None:
+        await asyncio.wait_for(
+            test_client.app(call.scope, call.receive, call.send), TEST_TIMEOUT_SECONDS
+        )
+
+    with _mock_kiro(upstream), _requests_sent_seconds_ago(SILENT_CUT_SECONDS), \
+         _recorded_metrics() as records, _captured_error_logs() as logs:
+        _run(test_client, scenario)
+
+    interrupted = [line for line in logs if "Upstream stream interrupted" in line]
+    assert len(interrupted) == 1, logs
+    for fragment in SILENT_CUT_DIAGNOSIS:
+        assert fragment in interrupted[0]
+    assert call.status == 200
+    assert terminal_frame in call.text
+    if frame_carries_diagnosis:
+        for fragment in SILENT_CUT_DIAGNOSIS:
+            assert fragment in call.text, call.text
+        assert "temporary upstream issue" not in call.text
+    assert [r.outcome for r in records] == ["error"]
+    upstream.response.aclose.assert_awaited()
+
+
+@pytest.mark.parametrize(("path", "body"), SURFACES, ids=SURFACE_IDS)
+def test_nonstreaming_silent_tool_cut_returns_diagnosis(
+    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any]
+) -> None:
+    """What it does: a non-streaming request whose upstream is cut after a long
+    silence during a tool call (on the retry too) returns a 502 that explains
+    the silence, names the tool and advises smaller tool calls.
+
+    Purpose: every non-streaming surface must give the actionable diagnosis
+    instead of only suggesting a retry.
+    """
+    upstream = _SilentToolCutUpstream()
+    call = _AsgiCall(path, {**body, "stream": False}, valid_proxy_api_key)
+
+    async def scenario() -> None:
+        await asyncio.wait_for(
+            test_client.app(call.scope, call.receive, call.send), TEST_TIMEOUT_SECONDS
+        )
+
+    with _mock_kiro(upstream), _requests_sent_seconds_ago(SILENT_CUT_SECONDS), \
+         _recorded_metrics() as records, _captured_error_logs() as logs:
+        _run(test_client, scenario)
+
+    assert call.status == 502, call.text
+    for fragment in SILENT_CUT_DIAGNOSIS:
+        assert fragment in call.text, call.text
+    assert "temporary upstream issue" not in call.text
+    # The collector re-issues once; both attempts are diagnosed in the log.
+    assert len([line for line in logs if "Upstream stream interrupted" in line]) == 2
+    assert [r.status_code for r in records] == [502]

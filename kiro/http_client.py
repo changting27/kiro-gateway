@@ -35,6 +35,7 @@ import asyncio
 import copy
 import json
 import random
+import time
 from typing import Optional
 
 import httpx
@@ -57,6 +58,7 @@ from kiro.auth import KiroAuthManager
 from kiro.utils import get_kiro_generation_headers, get_kiro_headers
 from kiro.network_errors import classify_network_error, get_short_error_message, NetworkErrorInfo
 from kiro.reasoning_replay import strip_reasoning
+from kiro.upstream_diagnostics import record_request_sent
 
 
 def _account_auth_error(exc: Exception) -> AccountAuthError:
@@ -383,6 +385,8 @@ class KiroHttpClient:
                 if params is not None:
                     request_kwargs["params"] = params
 
+                # Send time, so a broken stream can report how long it waited for data.
+                sent_at = time.monotonic()
                 if stream:
                     # Per-request streaming clients plus Connection: close prevent
                     # CLOSE_WAIT leaks while still allowing a fresh retry request.
@@ -393,6 +397,7 @@ class KiroHttpClient:
                 else:
                     logger.debug("Sending request to Kiro API...")
                     response = await client.request(method, url, **request_kwargs)
+                record_request_sent(response, sent_at)
 
                 if response.status_code == 200:
                     return response

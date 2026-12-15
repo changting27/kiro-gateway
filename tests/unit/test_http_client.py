@@ -7,6 +7,7 @@ Tests retry logic, error handling, and HTTP client management.
 
 import asyncio
 import json
+import time
 import pytest
 from unittest.mock import AsyncMock, Mock, patch, MagicMock
 from datetime import datetime, timezone, timedelta
@@ -15,6 +16,7 @@ import httpx
 from fastapi import HTTPException
 
 from kiro.http_client import KiroHttpClient
+from kiro.upstream_diagnostics import request_sent_at
 from kiro.auth import KiroAuthManager
 from kiro.config import (
     BASE_RETRY_DELAY,
@@ -478,6 +480,82 @@ class TestKiroHttpClientRequestWithRetry:
         mock_client.build_request.assert_called_once()
         mock_client.send.assert_called_once_with(mock_request, stream=True)
         assert response.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_streaming_response_records_send_time(self, mock_auth_manager_for_http):
+        """
+        What it does: The returned streaming response carries the time its request
+                      was sent, taken just before send().
+        Purpose: A broken stream measures its silence from the send time, which
+                 covers a proxy that holds the response headers back.
+        """
+        print("Setup: send() records when it was called...")
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        mock_response = AsyncMock()
+        mock_response.status_code = 200
+        send_called_at = []
+
+        async def send(request, stream):
+            send_called_at.append(time.monotonic())
+            return mock_response
+
+        mock_client = AsyncMock()
+        mock_client.is_closed = False
+        mock_client.build_request = Mock(return_value=Mock())
+        mock_client.send = AsyncMock(side_effect=send)
+
+        print("Action: Executing streaming request...")
+        before = time.monotonic()
+        with patch.object(http_client, '_get_client', return_value=mock_client):
+            with patch('kiro.http_client.get_kiro_headers', return_value={}):
+                response = await http_client.request_with_retry(
+                    "POST", "https://api.example.com/test", {"data": "value"}, stream=True
+                )
+
+        sent_at = request_sent_at(response)
+        print(f"Verification: before={before} sent_at={sent_at} send_called_at={send_called_at}")
+        assert sent_at is not None
+        assert before <= sent_at <= send_called_at[0]
+
+    @pytest.mark.asyncio
+    async def test_retried_request_records_final_send_time(self, mock_auth_manager_for_http):
+        """
+        What it does: After a 429 retry, each response carries its own send time,
+                      and the returned one is the later send.
+        Purpose: The diagnosis must measure the response actually being read, not
+                 the first attempt.
+        """
+        print("Setup: first send returns 429, second returns 200...")
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        response_429 = AsyncMock()
+        response_429.status_code = 429
+        response_200 = AsyncMock()
+        response_200.status_code = 200
+
+        mock_client = AsyncMock()
+        mock_client.is_closed = False
+        mock_client.build_request = Mock(return_value=Mock())
+        mock_client.send = AsyncMock(side_effect=[response_429, response_200])
+
+        # The module's clock is a counter, so each send gets a distinct time.
+        # Only kiro.http_client's reference to the time module is replaced.
+        fake_time = Mock()
+        fake_time.monotonic = Mock(side_effect=[100.0, 200.0])
+
+        print("Action: Executing streaming request with one retry...")
+        with patch.object(http_client, '_get_client', return_value=mock_client):
+            with patch('kiro.http_client.get_kiro_headers', return_value={}):
+                with patch('kiro.http_client.asyncio.sleep', new_callable=AsyncMock):
+                    with patch('kiro.http_client.time', fake_time):
+                        response = await http_client.request_with_retry(
+                            "POST", "https://api.example.com/test", {"data": "value"}, stream=True
+                        )
+
+        assert response is response_200
+        print(f"Verification: first={request_sent_at(response_429)} final={request_sent_at(response_200)}")
+        assert request_sent_at(response_429) == 100.0
+        assert request_sent_at(response_200) == 200.0
+        assert fake_time.monotonic.call_count == 2
 
 
 class TestKiroHttpClientInvalidModelRetry:

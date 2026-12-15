@@ -49,6 +49,12 @@ from kiro.config import (
     FAKE_REASONING_HANDLING,
 )
 from kiro.thinking_parser import ThinkingParser
+from kiro.upstream_diagnostics import (
+    StreamActivity,
+    StreamInterruption,
+    describe_interruption,
+    open_tool_call,
+)
 
 if TYPE_CHECKING:
     from kiro.cache import ModelInfoCache
@@ -154,18 +160,28 @@ class UpstreamStreamError(Exception):
     Attributes:
         is_retryable: Whether the underlying failure is safe to retry. Non-streaming
             routes consult this flag to decide whether the request can be re-issued.
+        interruption: What the gateway saw on the connection before it broke
+            (silence, bytes, open tool call), or None when not measured.
     """
 
-    def __init__(self, message: str, *, is_retryable: bool = True) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        is_retryable: bool = True,
+        interruption: Optional[StreamInterruption] = None,
+    ) -> None:
         """
         Initialize the error.
 
         Args:
             message: Readable, client-safe description of the failure.
             is_retryable: Whether re-issuing the upstream request may succeed.
+            interruption: Connection diagnostics behind ``message``, if measured.
         """
         super().__init__(message)
         self.is_retryable = is_retryable
+        self.interruption = interruption
 
 
 # ==================================================================================================
@@ -287,9 +303,13 @@ async def parse_kiro_stream(
     
     Raises:
         FirstTokenTimeoutError: If first token not received within timeout
+        UpstreamStreamError: If the connection breaks before the response is
+            complete; the message carries the connection diagnostics.
     """
     parser = AwsEventStreamParser()
     first_token_received = False
+    # Arrival times of upstream data, for the diagnosis if the connection breaks.
+    activity = StreamActivity.for_response(response)
     
     # Initialize thinking parser if fake reasoning is enabled
     thinking_parser: Optional[ThinkingParser] = None
@@ -308,6 +328,7 @@ async def parse_kiro_stream(
                 byte_iterator.__anext__(),
                 timeout=first_token_timeout
             )
+            activity.record_chunk(len(first_byte_chunk))
             logger.debug("First token received")
             # Observability: record time-to-first-token (idempotent, no-op if disabled).
             mark_first_token()
@@ -330,6 +351,7 @@ async def parse_kiro_stream(
         
         # Continue reading remaining chunks
         async for chunk in byte_iterator:
+            activity.record_chunk(len(chunk))
             if debug_logger:
                 debug_logger.log_raw_chunk(chunk)
             
@@ -379,14 +401,18 @@ async def parse_kiro_stream(
         # mid-response, whose str() is empty and previously surfaced to clients and
         # logs as "(empty message)". Convert it into a typed UpstreamStreamError that
         # carries a readable, client-safe message; the original exception is kept as
-        # __cause__ so the full chain remains visible via exc_info.
+        # __cause__ so the full chain remains visible via exc_info. The message also
+        # says how long the connection was silent and which tool call was open, since
+        # a long silent tool call is a common cause that a retry does not fix.
         error_info = classify_network_error(e)
+        interruption = activity.interruption(open_tool_call(parser))
+        message = describe_interruption(error_info.user_message, interruption)
         logger.error(
-            f"Upstream stream interrupted: [{type(e).__name__}] {error_info.user_message}",
+            f"Upstream stream interrupted: [{type(e).__name__}] {message}",
             exc_info=True
         )
         raise UpstreamStreamError(
-            error_info.user_message, is_retryable=error_info.is_retryable
+            message, is_retryable=error_info.is_retryable, interruption=interruption
         ) from e
     except Exception as e:
         error_type = type(e).__name__

@@ -928,6 +928,37 @@ If a client still times out, raise its own limits; for Claude Code these are
 `CLAUDE_STREAM_IDLE_TIMEOUT_MS` (silence within a stream). Asking the model to
 write large files in several smaller edits avoids the long silent stretches.
 
+The same silence can also break the connection between the gateway and Kiro.
+Keepalives only reach the client; a proxy in front of Kiro, or
+`STREAMING_READ_TIMEOUT`, can still close an upstream connection that carries no
+data for a long time (in one deployment a proxy closed it after about 120
+seconds). A proxy that buffers the response may also hold everything back and
+release it in one flush just before it closes. When the upstream connection
+breaks after the response has started, the gateway works out how long the
+connection had been silent when it broke, measured from the moment the request
+was sent (after such a flush, the silence before the flush counts), and checks
+which tool call was still open. After at least 60 seconds of silence, the error
+names the silence and the tool and recommends smaller tool calls, because
+retrying the same request usually fails the same way, for example:
+
+```text
+The upstream connection was closed 125s after the request was sent. Before that,
+no data arrived for 125s, while the model was writing the arguments of tool
+'Write' (42 bytes received). ...
+```
+
+Shorter breaks keep the generic message with the connection details appended.
+Non-streaming requests are still re-issued once before the error is returned.
+A connection that breaks before the response headers arrive keeps the generic
+network error.
+
+Every surface logs the diagnosis on the `Upstream stream interrupted` line.
+Anthropic streams and all non-streaming responses also return it to the client.
+On an upstream cut the gateway currently ends OpenAI Chat and Responses streams
+with `data: [DONE]` and sends no error text there. If the gateway runs behind
+such a proxy, ask its operator to raise the upstream read timeout for
+`runtime.*.kiro.dev`.
+
 ### "Model may not exist" with an HTML 404 from upstream
 
 If clients such as Claude Code report that a model does not exist while
