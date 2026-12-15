@@ -1102,7 +1102,7 @@ class AccountManager:
                     await self._save_state()
                     self._dirty = False
     
-    async def poll_usage_periodically(self) -> None:
+    async def poll_usage_periodically(self, *, min_accounts: int = 2) -> None:
         """
         Background task that polls usage limits for every account.
 
@@ -1110,12 +1110,21 @@ class AccountManager:
         accounts after the reset. The first pass runs after a random delay of
         1-5 minutes, then one pass every ACCOUNT_USAGE_POLL_INTERVAL seconds plus
         or minus a random spread, so polls never run on a fixed schedule.
-        Returns immediately when there is at most one account or the interval is 0.
-        
+        Each pass reads the current account list, so accounts added or removed
+        at runtime are picked up.
+        Returns immediately when there are fewer than min_accounts accounts at
+        start or the interval is 0.
+
+        Args:
+            min_accounts: Fewest accounts at start for the poller to run. The
+                default 2 skips single-account pools; the team platform passes 1
+                because its pool can grow at runtime and the overage rule needs
+                fresh snapshots.
+
         Raises:
             asyncio.CancelledError: When the task is cancelled (propagated)
         """
-        if len(self._accounts) <= 1 or ACCOUNT_USAGE_POLL_INTERVAL <= 0:
+        if len(self._accounts) < min_accounts or ACCOUNT_USAGE_POLL_INTERVAL <= 0:
             logger.info(
                 f"Usage poller disabled ({len(self._accounts)} account(s), "
                 f"interval {ACCOUNT_USAGE_POLL_INTERVAL}s)"

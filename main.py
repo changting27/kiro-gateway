@@ -569,12 +569,16 @@ async def lifespan(app: FastAPI):
             app.state.account_manager.save_state_periodically()
         )
     
-        # Start background usage poller (account system only)
+        # Start background usage poller (account system only). With the platform
+        # on, the pool can grow at runtime, so one account is enough (Ruling R16).
         poll_task = None
         if ACCOUNT_SYSTEM:
-            poll_task = asyncio.create_task(
-                app.state.account_manager.poll_usage_periodically()
+            poll_coro = (
+                app.state.account_manager.poll_usage_periodically(min_accounts=1)
+                if platform_runtime is not None
+                else app.state.account_manager.poll_usage_periodically()
             )
+            poll_task = asyncio.create_task(poll_coro)
 
         logger.info("Account system initialized successfully")
         started = True

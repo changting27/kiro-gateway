@@ -3521,6 +3521,98 @@ class TestAccountManagerUsagePoller:
         sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_poller_runs_for_one_account_with_min_accounts_1(self, tmp_path):
+        """
+        What it does: Ruling R16: one account and min_accounts=1 (the platform on).
+        Purpose: The poller runs a pass, so an account added at runtime to a small
+        pool still gets periodic snapshots.
+        """
+        manager = _make_quota_manager(tmp_path, count=1)
+        snapshot = _snapshot(10.0, 1000.0, QUOTA_NOW + 86400)
+        fetch = AsyncMock(return_value=snapshot)
+        calls = []
+
+        with _at(QUOTA_NOW), patch("kiro.account_manager.fetch_usage_limits", fetch), patch(
+            "kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", POLL_INTERVAL
+        ), patch(
+            "kiro.account_manager._usage_poll_first_delay", return_value=FIRST_POLL_DELAY
+        ), patch(
+            "kiro.account_manager._usage_poll_interval_delay", return_value=POLL_INTERVAL
+        ), patch("kiro.account_manager.asyncio.sleep", side_effect=_poll_sleep(calls)):
+            with pytest.raises(asyncio.CancelledError):
+                await manager.poll_usage_periodically(min_accounts=1)
+
+        fetch.assert_awaited_once()
+        assert manager._accounts["acc0"].usage_snapshot is snapshot
+        assert calls == [FIRST_POLL_DELAY, POLL_INTERVAL]
+
+    @pytest.mark.asyncio
+    async def test_poller_default_min_accounts_keeps_single_account_off(self, tmp_path):
+        """
+        What it does: One account with the default min_accounts, and min_accounts=1
+        with the interval set to 0.
+        Purpose: The platform-off behaviour is unchanged, and interval 0 always disables it.
+        """
+        fetch = AsyncMock()
+        sleep = AsyncMock()
+        single = _make_quota_manager(tmp_path, count=1)
+
+        with _capture_logs() as logs, patch("kiro.account_manager.fetch_usage_limits", fetch), \
+                patch("kiro.account_manager.asyncio.sleep", sleep):
+            with patch("kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", POLL_INTERVAL):
+                await single.poll_usage_periodically()
+            with patch("kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", 0):
+                await single.poll_usage_periodically(min_accounts=1)
+
+        fetch.assert_not_awaited()
+        sleep.assert_not_awaited()
+        assert [m for level, m in logs if level == "INFO"] == [
+            f"Usage poller disabled (1 account(s), interval {POLL_INTERVAL}s)",
+            "Usage poller disabled (1 account(s), interval 0s)",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_poll_pass_over_empty_pool_is_noop(self, tmp_path):
+        """
+        What it does: One poller pass after every account was removed.
+        Purpose: No query, no sleep, no error.
+        """
+        manager = _make_quota_manager(tmp_path, count=1)
+        await manager.remove_account("acc0")
+        fetch = AsyncMock()
+        sleep = AsyncMock()
+        warned: set = set()
+
+        with patch("kiro.account_manager.fetch_usage_limits", fetch), \
+                patch("kiro.account_manager.asyncio.sleep", sleep):
+            await manager._poll_usage_once(warned)
+
+        fetch.assert_not_awaited()
+        sleep.assert_not_awaited()
+        assert warned == set()
+        assert manager._accounts == {}
+
+    @pytest.mark.asyncio
+    async def test_poll_pass_skips_account_removed_during_pass(self, tmp_path):
+        """
+        What it does: The second account is removed while the first one's query runs.
+        Purpose: The pass skips it without KeyError.
+        """
+        manager = _make_quota_manager(tmp_path, count=2)
+        snapshot = _snapshot(10.0, 1000.0, QUOTA_NOW + 86400)
+
+        async def fetch(auth_manager):
+            await manager.remove_account("acc1")
+            return snapshot
+
+        with _at(QUOTA_NOW), patch("kiro.account_manager.fetch_usage_limits", side_effect=fetch), \
+                patch("kiro.account_manager.asyncio.sleep", AsyncMock()):
+            await manager._poll_usage_once(set())
+
+        assert manager._accounts["acc0"].usage_snapshot is snapshot
+        assert list(manager._accounts) == ["acc0"]
+
+    @pytest.mark.asyncio
     async def test_poller_warns_on_shared_user_id(self, tmp_path):
         """
         What it does: Two accounts report the same user_id_hash over two passes.

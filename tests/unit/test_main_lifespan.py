@@ -1185,7 +1185,7 @@ class _PlatformMockAccountManager:
     async def save_state_periodically(self):
         await asyncio.sleep(1000)
 
-    async def poll_usage_periodically(self):
+    async def poll_usage_periodically(self, *, min_accounts=2):
         return
 
 
@@ -1466,3 +1466,29 @@ class TestLifespanPlatform:
                     async with lifespan(app):
                         pass
         http_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("platform", [True, False], ids=["platform-on", "platform-off"])
+    async def test_usage_poller_min_accounts(self, tmp_path, monkeypatch, platform):
+        """
+        What it does: Ruling R16: records how lifespan starts the usage poller.
+        Purpose: With the platform on, a one-account pool is polled too
+        (min_accounts=1); with it off, the call is unchanged (no arguments).
+        """
+        self._patch(monkeypatch, tmp_path, platform=platform, account_system=True)
+        calls = []
+
+        class Recording(_PlatformMockAccountManager):
+            def poll_usage_periodically(self, **kwargs):
+                calls.append(kwargs)
+                return asyncio.sleep(0)
+
+        with patch("main.AccountManager", Recording):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    pass
+
+        assert calls == ([{"min_accounts": 1}] if platform else [{}])
