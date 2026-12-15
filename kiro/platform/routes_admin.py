@@ -30,15 +30,14 @@ pool_unavailable; DeviceAuthError while starting a login -> 502
 login_unavailable.
 """
 
-import contextlib
 import math
 import re
 from dataclasses import asdict
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query, Response
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from kiro import config
 from kiro.account_manager import QUOTA_EXHAUSTED
@@ -62,6 +61,12 @@ from kiro.platform.errors import PlatformInputError
 from kiro.platform.invites import INVITE_TTL_SECONDS
 from kiro.platform.members import MAX_CONCURRENCY, MAX_NAME_LENGTH, UNSET, Member
 from kiro.platform.periods import next_reset_at, period_of
+from kiro.platform.route_helpers import (
+    StrictBody,
+    device_flows_of,
+    input_errors,
+    registry_of,
+)
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
     PlatformApiError,
@@ -96,13 +101,7 @@ router = APIRouter(prefix="/api/admin", dependencies=[Depends(require_platform)]
 # --- Request bodies ---
 
 
-class _Body(BaseModel):
-    """Base of every admin request body: unknown fields are rejected."""
-
-    model_config = ConfigDict(extra="forbid")
-
-
-class CreateMemberBody(_Body):
+class CreateMemberBody(StrictBody):
     """Body of POST /members. allowance null means unlimited."""
 
     name: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
@@ -110,7 +109,7 @@ class CreateMemberBody(_Body):
     concurrency: Optional[int] = Field(default=None, ge=1, le=MAX_CONCURRENCY, strict=True)
 
 
-class UpdateMemberBody(_Body):
+class UpdateMemberBody(StrictBody):
     """Body of PATCH /members/{id}: only the fields sent change."""
 
     name: Optional[str] = Field(default=None, min_length=1, max_length=MAX_NAME_LENGTH)
@@ -118,32 +117,32 @@ class UpdateMemberBody(_Body):
     concurrency: Optional[int] = Field(default=None, ge=1, le=MAX_CONCURRENCY, strict=True)
 
 
-class ExtraCreditsBody(_Body):
+class ExtraCreditsBody(StrictBody):
     """Body of POST /members/{id}/extra."""
 
     credits: float = Field(gt=0, allow_inf_nan=False, strict=True)
 
 
-class AddPathBody(_Body):
+class AddPathBody(StrictBody):
     """Body of POST /accounts/path."""
 
     path: str = Field(min_length=1, max_length=MAX_PATH_LENGTH)
     name: Optional[str] = Field(default=None, min_length=1, max_length=MAX_ACCOUNT_NAME_LENGTH)
 
 
-class LoginBody(_Body):
+class LoginBody(StrictBody):
     """Body of POST /accounts/login."""
 
     name: Optional[str] = Field(default=None, min_length=1, max_length=MAX_ACCOUNT_NAME_LENGTH)
 
 
-class OwnerInviteBody(_Body):
+class OwnerInviteBody(StrictBody):
     """Body of POST /accounts/owner-invite."""
 
     member_id: int = Field(ge=1, strict=True)
 
 
-class UpdateAccountBody(_Body):
+class UpdateAccountBody(StrictBody):
     """Body of PATCH /accounts/{id}: name and share_cap accept null (clear)."""
 
     name: Optional[str] = Field(default=None, min_length=1, max_length=MAX_ACCOUNT_NAME_LENGTH)
@@ -152,30 +151,13 @@ class UpdateAccountBody(_Body):
     paused: Optional[bool] = Field(default=None, strict=True)
 
 
-class SettingsBody(_Body):
+class SettingsBody(StrictBody):
     """Body of PATCH /settings."""
 
     debug_logging: bool = Field(strict=True)
 
 
 # --- Errors and lookups ---
-
-
-@contextlib.contextmanager
-def _input_errors() -> Iterator[None]:
-    """
-    Turn a service's PlatformInputError into 400 invalid_input.
-
-    Yields:
-        Nothing; wraps the service call.
-
-    Raises:
-        PlatformApiError: 400 invalid_input with the service's safe message.
-    """
-    try:
-        yield
-    except PlatformInputError as e:
-        raise PlatformApiError(400, "invalid_input", str(e)) from None
 
 
 def _reject_nulls(body: BaseModel, fields: Tuple[str, ...]) -> None:
@@ -230,38 +212,6 @@ def _enabled_member_or_error(runtime: PlatformRuntime, member_id: int) -> Member
             400, "invalid_input", "This member is disabled. Enable the member first."
         )
     return member
-
-
-def _registry(runtime: PlatformRuntime) -> AccountRegistry:
-    """
-    Args:
-        runtime: The platform runtime.
-
-    Returns:
-        The account registry.
-
-    Raises:
-        PlatformApiError: 503 pool_unavailable before the pool is attached.
-    """
-    if runtime.registry is None:
-        raise PlatformApiError(503, "pool_unavailable", "The account pool is not available.")
-    return runtime.registry
-
-
-def _device_flows(runtime: PlatformRuntime) -> DeviceFlowManager:
-    """
-    Args:
-        runtime: The platform runtime.
-
-    Returns:
-        The device-flow manager.
-
-    Raises:
-        PlatformApiError: 503 pool_unavailable before the pool is attached.
-    """
-    if runtime.device_flows is None:
-        raise PlatformApiError(503, "pool_unavailable", "The account pool is not available.")
-    return runtime.device_flows
 
 
 def _record_or_404(registry: AccountRegistry, account_id: int) -> AccountRecord:
@@ -630,13 +580,13 @@ async def create_member(
     concurrency = (
         body.concurrency if body.concurrency is not None else runtime.settings.default_concurrency
     )
-    with _input_errors():
+    with input_errors():
         member = await runtime.members.create_member(
             body.name, allowance_credits=body.allowance, concurrency=concurrency,
             actor=ADMIN_ACTOR,
         )
     expires_at = runtime.clock() + INVITE_TTL_SECONDS
-    with _input_errors():
+    with input_errors():
         token = await runtime.invites.create("member", member.id, actor=ADMIN_ACTOR)
     return {
         "member": await _one_member_row(runtime, member),
@@ -665,7 +615,7 @@ async def update_member(
     _member_or_404(runtime, member_id)
     _reject_nulls(body, ("name", "concurrency"))
     sent = body.model_fields_set
-    with _input_errors():
+    with input_errors():
         member = await runtime.members.update_member(
             member_id,
             actor=ADMIN_ACTOR,
@@ -695,7 +645,7 @@ async def add_extra_credits(
         PlatformApiError: 404 not_found, or 400 invalid_input.
     """
     _member_or_404(runtime, member_id)
-    with _input_errors():
+    with input_errors():
         balance = await runtime.ledger.add_extra(member_id, body.credits, actor=ADMIN_ACTOR)
     return {"extra": balance.extra, "remaining": balance.remaining}
 
@@ -718,7 +668,7 @@ async def disable_member(
         PlatformApiError: 404 not_found.
     """
     _member_or_404(runtime, member_id)
-    with _input_errors():
+    with input_errors():
         member = await runtime.members.set_disabled(member_id, True, actor=ADMIN_ACTOR)
     await runtime.sessions.revoke_member(member_id)
     return await _one_member_row(runtime, member)
@@ -742,7 +692,7 @@ async def enable_member(
         PlatformApiError: 404 not_found.
     """
     _member_or_404(runtime, member_id)
-    with _input_errors():
+    with input_errors():
         member = await runtime.members.set_disabled(member_id, False, actor=ADMIN_ACTOR)
     return await _one_member_row(runtime, member)
 
@@ -792,7 +742,7 @@ async def reinvite_member(
     """
     _enabled_member_or_error(runtime, member_id)
     expires_at = runtime.clock() + INVITE_TTL_SECONDS
-    with _input_errors():
+    with input_errors():
         token = await runtime.invites.create("member", member_id, actor=ADMIN_ACTOR)
     return _invite_view(MEMBER_INVITE_PATH, token, expires_at)
 
@@ -812,7 +762,7 @@ async def list_accounts(runtime: PlatformRuntime = Depends(require_platform)) ->
     Raises:
         PlatformApiError: 503 pool_unavailable.
     """
-    registry = _registry(runtime)
+    registry = registry_of(runtime)
     now = runtime.clock()
     return {
         "items": [
@@ -838,8 +788,8 @@ async def add_path_account(
     Raises:
         PlatformApiError: 503 pool_unavailable, or 400 invalid_input.
     """
-    registry = _registry(runtime)
-    with _input_errors():
+    registry = registry_of(runtime)
+    with input_errors():
         record = await registry.add_admin_path(body.path, name=body.name, actor=ADMIN_ACTOR)
     return _one_account_row(runtime, registry, record)
 
@@ -861,7 +811,7 @@ async def start_login(
     Raises:
         PlatformApiError: 503 pool_unavailable, 400 invalid_input or 502 login_unavailable.
     """
-    flows = _device_flows(runtime)
+    flows = device_flows_of(runtime)
     flow = await _start_flow(
         flows, purpose=PURPOSE_ADMIN_ADD, name=body.name if body is not None else None
     )
@@ -885,7 +835,7 @@ async def get_flow(
     Raises:
         PlatformApiError: 503 pool_unavailable, or 404 not_found.
     """
-    return _admin_flow_or_404(_device_flows(runtime), flow_id).public_dict()
+    return _admin_flow_or_404(device_flows_of(runtime), flow_id).public_dict()
 
 
 @router.post(
@@ -907,7 +857,7 @@ async def cancel_flow(
     Raises:
         PlatformApiError: 503 pool_unavailable, or 404 not_found.
     """
-    flows = _device_flows(runtime)
+    flows = device_flows_of(runtime)
     flow = _admin_flow_or_404(flows, flow_id)
     await flows.cancel(flow.id)
     return Response(status_code=204)
@@ -932,10 +882,10 @@ async def create_owner_invite(
         PlatformApiError: 503 pool_unavailable, 404 not_found, or 400
             invalid_input for a disabled member.
     """
-    _registry(runtime)
+    registry_of(runtime)
     _enabled_member_or_error(runtime, body.member_id)
     expires_at = runtime.clock() + INVITE_TTL_SECONDS
-    with _input_errors():
+    with input_errors():
         token = await runtime.invites.create("account", body.member_id, actor=ADMIN_ACTOR)
     return _invite_view(OWNER_INVITE_PATH, token, expires_at)
 
@@ -960,11 +910,11 @@ async def update_account(
     Raises:
         PlatformApiError: 503 pool_unavailable, 404 not_found, or 400 invalid_input.
     """
-    registry = _registry(runtime)
+    registry = registry_of(runtime)
     record = _record_or_404(registry, account_id)
     _reject_nulls(body, ("overage_allowed", "paused"))
     sent = body.model_fields_set
-    with _input_errors():
+    with input_errors():
         if "name" in sent:
             record = await registry.rename(account_id, body.name, actor=ADMIN_ACTOR)
         if "share_cap" in sent:
@@ -1000,8 +950,8 @@ async def start_reauth(
         PlatformApiError: 503 pool_unavailable, 404 not_found, 400
             not_gateway_owned, 400 invalid_input or 502 login_unavailable.
     """
-    registry = _registry(runtime)
-    flows = _device_flows(runtime)
+    registry = registry_of(runtime)
+    flows = device_flows_of(runtime)
     record = _record_or_404(registry, account_id)
     if not record.gateway_owned:
         raise PlatformApiError(
@@ -1030,9 +980,9 @@ async def recheck_account(
     Raises:
         PlatformApiError: 503 pool_unavailable, or 404 not_found.
     """
-    registry = _registry(runtime)
+    registry = registry_of(runtime)
     _record_or_404(registry, account_id)
-    with _input_errors():
+    with input_errors():
         record = await registry.recheck(account_id, actor=ADMIN_ACTOR)
     return _one_account_row(runtime, registry, record)
 
@@ -1057,9 +1007,9 @@ async def remove_account(
     Raises:
         PlatformApiError: 503 pool_unavailable, or 404 not_found.
     """
-    registry = _registry(runtime)
+    registry = registry_of(runtime)
     _record_or_404(registry, account_id)
-    with _input_errors():
+    with input_errors():
         await registry.remove(account_id, actor=ADMIN_ACTOR)
     return Response(status_code=204)
 

@@ -24,13 +24,13 @@ Every route depends on require_platform, so with the platform off each one
 is a plain 404.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Request, Response
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
-from kiro.platform.members import Member
+from kiro.platform.route_helpers import check_throttle, member_view, start_session
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
     THROTTLE_ADMIN,
@@ -45,8 +45,6 @@ from kiro.platform.sessions import (
     require_same_origin,
     require_session,
     require_session_write,
-    set_session_cookie,
-    too_many_attempts,
     verify_admin_secret,
 )
 
@@ -71,24 +69,6 @@ class MemberLoginBody(BaseModel):
     key: str = Field(max_length=MAX_LOGIN_FIELD_LENGTH)
 
 
-def _check_throttle(runtime: PlatformRuntime, ip: str, kind: str) -> None:
-    """
-    Refuse a login from an IP with too many recent failures of that kind.
-
-    Args:
-        runtime: The platform runtime.
-        ip: Client IP.
-        kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
-
-    Raises:
-        PlatformApiError: 429 too_many_attempts with Retry-After.
-    """
-    retry = runtime.throttle.retry_after(ip, kind)
-    if retry is not None:
-        logger.warning(f"Refused a login from {ip}: too many failed attempts (retry in {retry} s)")
-        raise too_many_attempts(retry)
-
-
 def _login_failed(runtime: PlatformRuntime, ip: str, kind: str) -> PlatformApiError:
     """
     Count and log a failed login. The presented value is never logged.
@@ -105,47 +85,6 @@ def _login_failed(runtime: PlatformRuntime, ip: str, kind: str) -> PlatformApiEr
     logger.warning(f"Failed {kind} login from {ip}")
     message = "Wrong admin secret." if kind == THROTTLE_ADMIN else "Unknown or revoked key."
     return PlatformApiError(401, "invalid_credentials", message)
-
-
-async def _start_session(
-    request: Request,
-    response: Response,
-    runtime: PlatformRuntime,
-    *,
-    member_id: Optional[int],
-    is_admin: bool,
-) -> WebSession:
-    """
-    End the browser's previous session, create a new one and set its cookie.
-
-    Args:
-        request: The login request.
-        response: The response that receives the cookie.
-        runtime: The platform runtime.
-        member_id: The member, or None for the admin.
-        is_admin: True for an admin login.
-
-    Returns:
-        The new session.
-    """
-    secure = is_secure_request(request, runtime.settings)
-    previous = request.cookies.get(cookie_name(secure))
-    if previous:
-        await runtime.sessions.revoke(previous)
-    raw_id, session = await runtime.sessions.create(member_id=member_id, is_admin=is_admin)
-    set_session_cookie(response, raw_id, secure=secure)
-    return session
-
-
-def _member_view(member: Member) -> Dict[str, Any]:
-    """
-    Args:
-        member: The member.
-
-    Returns:
-        The member's id and name.
-    """
-    return {"id": member.id, "name": member.name}
 
 
 @router.post("/api/login/admin", dependencies=[Depends(require_same_origin)])
@@ -171,11 +110,11 @@ async def login_admin(
         PlatformApiError: 429 too_many_attempts or 401 invalid_credentials.
     """
     ip = client_ip(request, runtime.settings)
-    _check_throttle(runtime, ip, THROTTLE_ADMIN)
+    check_throttle(runtime, ip, THROTTLE_ADMIN)
     if not verify_admin_secret(body.secret, runtime.settings):
         raise _login_failed(runtime, ip, THROTTLE_ADMIN)
     runtime.throttle.record_success(ip, THROTTLE_ADMIN)
-    session = await _start_session(request, response, runtime, member_id=None, is_admin=True)
+    session = await start_session(request, response, runtime, member_id=None, is_admin=True)
     logger.info(f"Admin signed in from {ip}")
     return {"role": "admin", "csrf_token": session.csrf_token}
 
@@ -203,17 +142,17 @@ async def login_member(
         PlatformApiError: 429 too_many_attempts or 401 invalid_credentials.
     """
     ip = client_ip(request, runtime.settings)
-    _check_throttle(runtime, ip, THROTTLE_MEMBER)
+    check_throttle(runtime, ip, THROTTLE_MEMBER)
     resolved = runtime.members.resolve(body.key)
     if resolved is None:
         raise _login_failed(runtime, ip, THROTTLE_MEMBER)
     runtime.throttle.record_success(ip, THROTTLE_MEMBER)
     member = resolved.member
-    session = await _start_session(
+    session = await start_session(
         request, response, runtime, member_id=member.id, is_admin=False
     )
     logger.info(f"Member '{member.name}' signed in from {ip}")
-    return {"role": "member", "member": _member_view(member), "csrf_token": session.csrf_token}
+    return {"role": "member", "member": member_view(member), "csrf_token": session.csrf_token}
 
 
 @router.post("/api/logout", status_code=204)
@@ -268,6 +207,6 @@ async def get_session(
     if member is None:
         raise PlatformApiError(401, "login_required", "Sign in first.")
     registry = runtime.registry
-    view = _member_view(member)
+    view = member_view(member)
     view["is_owner"] = bool(registry.owned_by(member.id)) if registry is not None else False
     return {"role": "member", "member": view, "csrf_token": session.csrf_token}
