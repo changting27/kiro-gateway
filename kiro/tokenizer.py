@@ -33,11 +33,25 @@ more than GPT-4 (cl100k_base). This is due to differences in BPE vocabularies.
 """
 
 import json
+import threading
+import time
 from typing import List, Dict, Any, Optional
 from loguru import logger
 
 # Lazy loading of tiktoken to speed up import
+# Lazily loaded tiktoken encoding: None until loaded, False if tiktoken is not
+# installed (permanent fallback), otherwise the Encoding.
 _encoding = None
+
+# Monotonic time of the last failed load, and the background retry in flight.
+_last_failure_at: Optional[float] = None
+_retry_thread: Optional[threading.Thread] = None
+_state_lock = threading.Lock()
+
+# Seconds to wait after a failed load before trying again. Loading can download
+# the cl100k_base table, so a failure (e.g. a dropped connection) is retried
+# instead of disabling tiktoken for the rest of the process.
+TOKENIZER_RETRY_INTERVAL_SECONDS = 60.0
 
 # Correction coefficient for Claude models
 # Claude tokenizes text approximately 15% more than GPT-4 (cl100k_base)
@@ -45,33 +59,92 @@ _encoding = None
 CLAUDE_CORRECTION_FACTOR = 1.15
 
 
+def _now() -> float:
+    """
+    Return the monotonic clock used for the retry interval.
+
+    Returns:
+        Seconds from an arbitrary fixed point.
+    """
+    return time.monotonic()
+
+
+def _load_encoding() -> None:
+    """
+    Load the cl100k_base encoding and record the result in the module state.
+
+    A missing tiktoken package is permanent; any other failure is recorded with
+    its time so a later call can retry.
+    """
+    global _encoding, _last_failure_at
+    try:
+        import tiktoken
+    except ImportError:
+        logger.warning(
+            "[Tokenizer] tiktoken not installed. "
+            "Token counting will use fallback estimation. "
+            "Install with: pip install tiktoken"
+        )
+        with _state_lock:
+            _encoding = False
+        return
+    try:
+        encoding = tiktoken.get_encoding("cl100k_base")
+    except Exception as e:  # tiktoken may raise network, file or parsing errors
+        with _state_lock:
+            _last_failure_at = _now()
+        logger.error(
+            f"[Tokenizer] Failed to initialize tiktoken: {e}. Using fallback estimation; "
+            f"retrying in {TOKENIZER_RETRY_INTERVAL_SECONDS:g}s."
+        )
+        return
+    with _state_lock:
+        _encoding = encoding
+        _last_failure_at = None
+    logger.debug("[Tokenizer] Initialized tiktoken with cl100k_base encoding")
+
+
+def _retry_in_background() -> None:
+    """Start one background load attempt unless one is already running."""
+    global _retry_thread
+    with _state_lock:
+        if _retry_thread is not None and _retry_thread.is_alive():
+            return
+        _retry_thread = threading.Thread(
+            target=_load_encoding, name="tokenizer-retry", daemon=True
+        )
+        _retry_thread.start()
+    logger.info("[Tokenizer] Retrying tiktoken initialization in the background")
+
+
 def _get_encoding():
     """
     Lazy initialization of tokenizer.
-    
+
     Uses cl100k_base - encoding for GPT-4/ChatGPT,
     which is close enough to Claude tokenization.
-    
+
+    The first call loads the encoding synchronously. After a failed load, calls
+    return None (fallback estimation) and, once TOKENIZER_RETRY_INTERVAL_SECONDS
+    have passed, start a single background retry so no request waits on a
+    download. A missing tiktoken package is never retried.
+
     Returns:
         tiktoken.Encoding or None if tiktoken is unavailable
     """
-    global _encoding
-    if _encoding is None:
-        try:
-            import tiktoken
-            _encoding = tiktoken.get_encoding("cl100k_base")
-            logger.debug("[Tokenizer] Initialized tiktoken with cl100k_base encoding")
-        except ImportError:
-            logger.warning(
-                "[Tokenizer] tiktoken not installed. "
-                "Token counting will use fallback estimation. "
-                "Install with: pip install tiktoken"
-            )
-            _encoding = False  # Marker that import failed
-        except Exception as e:
-            logger.error(f"[Tokenizer] Failed to initialize tiktoken: {e}")
-            _encoding = False
-    return _encoding if _encoding else None
+    with _state_lock:
+        encoding = _encoding
+        last_failure_at = _last_failure_at
+    if encoding is False:
+        return None
+    if encoding is not None:
+        return encoding
+    if last_failure_at is None:
+        _load_encoding()
+    elif _now() - last_failure_at >= TOKENIZER_RETRY_INTERVAL_SECONDS:
+        _retry_in_background()
+    with _state_lock:
+        return _encoding if _encoding else None
 
 
 def count_tokens(text: str, apply_claude_correction: bool = True) -> int:

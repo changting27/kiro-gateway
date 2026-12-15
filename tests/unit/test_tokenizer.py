@@ -12,6 +12,8 @@ Tests:
 - Fallback when tiktoken is unavailable
 """
 
+import time
+
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -1139,3 +1141,116 @@ class TestSerializeToolCallsForTokens:
         base = count_tokens("hello")
         with_tools = count_tokens("hello" + serialize_tool_calls_for_tokens(tool_calls))
         assert with_tools > base
+
+
+class _FakeEncoding:
+    """Stand-in for a tiktoken Encoding."""
+
+    def encode(self, text: str) -> list:
+        return list(range(len(text.split())))
+
+
+@pytest.fixture
+def fresh_tokenizer_state():
+    """Reset the lazily loaded tokenizer state around a test."""
+    import kiro.tokenizer as tokenizer_module
+
+    saved = dict(tokenizer_module.__dict__)
+    names = [n for n in ("_encoding", "_last_failure_at", "_retry_thread") if n in saved]
+    for name in names:
+        setattr(tokenizer_module, name, None)
+    yield tokenizer_module
+    thread = getattr(tokenizer_module, "_retry_thread", None)
+    if thread is not None:
+        thread.join(timeout=5)
+    for name in names:
+        setattr(tokenizer_module, name, saved[name])
+
+
+class TestGetEncodingRecoveryErrors:
+    """A failed tokenizer download does not disable token counting for good."""
+
+    def test_transient_failure_is_retried_after_the_interval(self, fresh_tokenizer_state):
+        """
+        What it does: The first load fails with a network error; a later call recovers.
+        Purpose: one dropped connection while downloading the cl100k_base table used
+                 to switch the gateway to rough estimates until it was restarted.
+        """
+        tokenizer = fresh_tokenizer_state
+        encoding = _FakeEncoding()
+        clock = [1000.0]
+        with patch("tiktoken.get_encoding", side_effect=[OSError("connection reset"), encoding]), \
+             patch("kiro.tokenizer._now", side_effect=lambda: clock[0]):
+            assert tokenizer._get_encoding() is None
+            clock[0] += tokenizer.TOKENIZER_RETRY_INTERVAL_SECONDS + 1
+            tokenizer._get_encoding()
+            if tokenizer._retry_thread is not None:
+                tokenizer._retry_thread.join(timeout=5)
+            assert tokenizer._get_encoding() is encoding
+
+    def test_no_retry_before_the_interval(self, fresh_tokenizer_state):
+        """
+        What it does: Calls right after a failure do not try to load again.
+        Purpose: with the network down, every request must not wait on a new download.
+        """
+        tokenizer = fresh_tokenizer_state
+        with patch("tiktoken.get_encoding", side_effect=OSError("offline")) as get_encoding, \
+             patch("kiro.tokenizer._now", return_value=1000.0):
+            for _ in range(5):
+                assert tokenizer._get_encoding() is None
+
+        assert get_encoding.call_count == 1
+
+    def test_retry_runs_off_the_calling_thread(self, fresh_tokenizer_state):
+        """
+        What it does: A retry that blocks (slow download) does not block the caller.
+        Purpose: token counting runs inside request handling on the event loop, and
+                 tiktoken downloads without a timeout.
+        """
+        import threading
+
+        tokenizer = fresh_tokenizer_state
+        release = threading.Event()
+        calls = []
+
+        def slow_get_encoding(name):
+            calls.append(name)
+            if len(calls) == 1:
+                raise OSError("offline")
+            release.wait(timeout=5)
+            return _FakeEncoding()
+
+        clock = [1000.0]
+        with patch("tiktoken.get_encoding", side_effect=slow_get_encoding), \
+             patch("kiro.tokenizer._now", side_effect=lambda: clock[0]):
+            assert tokenizer._get_encoding() is None
+            clock[0] += tokenizer.TOKENIZER_RETRY_INTERVAL_SECONDS + 1
+            started = time.monotonic()
+            assert tokenizer._get_encoding() is None
+            assert time.monotonic() - started < 1.0
+            release.set()
+            tokenizer._retry_thread.join(timeout=5)
+
+        assert isinstance(tokenizer._get_encoding(), _FakeEncoding)
+
+    def test_missing_tiktoken_is_not_retried(self, fresh_tokenizer_state):
+        """
+        What it does: Without the tiktoken package the fallback is permanent.
+        Purpose: a missing package cannot appear later; importing it again on every
+                 call would be wasted work.
+        """
+        tokenizer = fresh_tokenizer_state
+        clock = [1000.0]
+        with patch.dict("sys.modules", {"tiktoken": None}), \
+             patch("kiro.tokenizer._now", side_effect=lambda: clock[0]):
+            assert tokenizer._get_encoding() is None
+            clock[0] += 10_000
+            assert tokenizer._get_encoding() is None
+        assert getattr(tokenizer, "_retry_thread", None) is None
+
+    def test_count_tokens_falls_back_while_unavailable(self, fresh_tokenizer_state):
+        """What it does: count_tokens still returns an estimate after a load failure."""
+        tokenizer = fresh_tokenizer_state
+        with patch("tiktoken.get_encoding", side_effect=OSError("offline")), \
+             patch("kiro.tokenizer._now", return_value=1000.0):
+            assert tokenizer.count_tokens("hello world, this is a test") > 0
