@@ -102,6 +102,39 @@ class TestConfigReloadEdgeCases:
         assert config_module.TRUNCATION_RECOVERY is True
 
 
+class TestPlatformIsolation:
+    """The team platform data directory never points at real state."""
+
+    def test_platform_data_dir_points_to_sandbox(self) -> None:
+        """
+        What it does: Reads PLATFORM_DATA_DIR from the loaded kiro.config.
+        Purpose: Platform tests write only inside the per-session sandbox.
+        """
+        # Arrange
+        import kiro.config as config_module
+
+        # Assert
+        assert config_module.PLATFORM_DATA_DIR.startswith(os.environ["KIRO_TEST_SANDBOX"])
+
+    @pytest.mark.parametrize(
+        "relative",
+        [
+            ".local/state/kiro-gateway/platform/platform.db",
+            "AppData/Local/kiro-gateway/platform/platform.db",
+        ],
+    )
+    def test_real_platform_dir_is_protected(self, isolation_guard, relative: str) -> None:
+        """
+        What it does: Classifies the real platform data locations.
+        Purpose: No test can open the owner's real platform database.
+        """
+        # Arrange
+        path = str(Path.home() / relative)
+
+        # Act & Assert
+        assert isolation_guard["is_protected_path"](path)
+
+
 class TestProtectedPathGuardErrors:
     """The audit-hook guard blocks every access to real credentials and configuration."""
 

@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+
+"""
+Unit tests for kiro.platform.settings.
+
+Covers the config-backed PlatformSettings object and the startup validation
+that rejects an unsafe or incomplete platform configuration.
+"""
+
+import dataclasses
+from pathlib import Path
+
+import pytest
+
+from kiro.config import DEFAULT_PROXY_API_KEY
+from kiro.platform.settings import PlatformSettings, validate_platform_settings
+
+
+def _errors(tmp_path: Path, *, account_system: bool = True, **overrides) -> list:
+    """Validate test settings with overrides and return the error list."""
+    settings = PlatformSettings.for_tests(tmp_path, **overrides)
+    return validate_platform_settings(settings, account_system=account_system)
+
+
+class TestPlatformSettingsSuccess:
+    """PlatformSettings construction."""
+
+    def test_for_tests_configures_device_login(self, tmp_path) -> None:
+        """
+        What it does: Builds settings with for_tests.
+        Purpose: Fixtures use fictional values and device login is configured.
+        """
+        settings = PlatformSettings.for_tests(tmp_path)
+
+        assert settings.data_dir == tmp_path
+        assert settings.device_login_configured is True
+        assert settings.proxy_api_key == "test_proxy_key_12345"
+
+    def test_for_tests_applies_overrides(self, tmp_path) -> None:
+        """
+        What it does: Passes overrides to for_tests.
+        Purpose: Tests can vary a single field.
+        """
+        settings = PlatformSettings.for_tests(tmp_path, default_concurrency=9)
+
+        assert settings.default_concurrency == 9
+
+    def test_settings_are_frozen(self, tmp_path) -> None:
+        """
+        What it does: Tries to assign to a field.
+        Purpose: Settings cannot change after startup validation.
+        """
+        settings = PlatformSettings.for_tests(tmp_path)
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            settings.team_mode = True  # type: ignore[misc]
+
+    def test_from_config_reads_config_at_call_time(self, monkeypatch, tmp_path) -> None:
+        """
+        What it does: Patches kiro.config attributes, then calls from_config.
+        Purpose: Tests that patch kiro.config see their values.
+        """
+        import kiro.config as config
+
+        monkeypatch.setattr(config, "PLATFORM_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setattr(config, "PLATFORM_ADMIN_SECRET", "x" * 20)
+        monkeypatch.setattr(config, "PLATFORM_DEFAULT_CONCURRENCY", 5)
+        monkeypatch.setattr(config, "PLATFORM_TEAM_MODE", True)
+
+        settings = PlatformSettings.from_config()
+
+        assert settings.data_dir == tmp_path / "data"
+        assert settings.admin_secret == "x" * 20
+        assert settings.default_concurrency == 5
+        assert settings.team_mode is True
+
+    def test_from_config_expands_home(self, monkeypatch) -> None:
+        """
+        What it does: Sets a data dir starting with ~.
+        Purpose: The user home is expanded.
+        """
+        import kiro.config as config
+
+        monkeypatch.setattr(config, "PLATFORM_DATA_DIR", "~/kg-platform")
+
+        assert "~" not in str(PlatformSettings.from_config().data_dir)
+
+    @pytest.mark.parametrize(
+        "values, expected",
+        [
+            (("", "", ""), False),
+            (("https://example-org.awsapps.com/start", "us-east-1", ""), False),
+            (("https://example-org.awsapps.com/start", "us-east-1", "arn"), True),
+        ],
+    )
+    def test_device_login_configured(self, tmp_path, values, expected) -> None:
+        """
+        What it does: Varies the three SSO values.
+        Purpose: Device login needs all three.
+        """
+        start, region, arn = values
+        settings = PlatformSettings.for_tests(
+            tmp_path, sso_start_url=start, sso_region=region, profile_arn=arn
+        )
+
+        assert settings.device_login_configured is expected
+
+
+class TestValidatePlatformSettings:
+    """Startup validation messages."""
+
+    def test_valid_settings_have_no_errors(self, tmp_path) -> None:
+        """
+        What it does: Validates the fictional test settings.
+        Purpose: A complete configuration passes.
+        """
+        assert _errors(tmp_path) == []
+
+    def test_account_system_off(self, tmp_path) -> None:
+        """
+        What it does: Validates with the account system off.
+        Purpose: The platform requires ACCOUNT_SYSTEM=true.
+        """
+        errors = _errors(tmp_path, account_system=False)
+
+        assert any("requires ACCOUNT_SYSTEM=true" in e for e in errors)
+
+    def test_short_admin_secret(self, tmp_path) -> None:
+        """
+        What it does: Uses a 15 character admin secret.
+        Purpose: Weak admin secrets are rejected.
+        """
+        errors = _errors(tmp_path, admin_secret="a" * 15)
+
+        assert any("at least 16 characters" in e for e in errors)
+
+    def test_sixteen_character_admin_secret_is_accepted(self, tmp_path) -> None:
+        """
+        What it does: Uses a 16 character admin secret.
+        Purpose: The minimum length is inclusive.
+        """
+        assert _errors(tmp_path, admin_secret="a" * 16) == []
+
+    def test_empty_admin_secret(self, tmp_path) -> None:
+        """
+        What it does: Uses an empty admin secret.
+        Purpose: The admin secret is always required.
+        """
+        errors = _errors(tmp_path, admin_secret="")
+
+        assert any("at least 16 characters" in e for e in errors)
+
+    def test_admin_secret_equal_to_proxy_key(self, tmp_path) -> None:
+        """
+        What it does: Reuses the proxy key as the admin secret.
+        Purpose: The two credentials must be independent.
+        """
+        key = "k" * 20
+        errors = _errors(tmp_path, admin_secret=key, proxy_api_key=key)
+
+        assert any("must differ from PROXY_API_KEY" in e for e in errors)
+
+    def test_default_proxy_key(self, tmp_path) -> None:
+        """
+        What it does: Uses the built-in fallback proxy key.
+        Purpose: A team platform must not run on the published default.
+        """
+        errors = _errors(tmp_path, proxy_api_key=DEFAULT_PROXY_API_KEY)
+
+        assert any("Set PROXY_API_KEY" in e for e in errors)
+
+    def test_builder_id_start_url(self, tmp_path) -> None:
+        """
+        What it does: Uses the Builder ID start URL.
+        Purpose: Builder ID is not an IAM Identity Center directory.
+        """
+        errors = _errors(tmp_path, sso_start_url="https://view.awsapps.com/start")
+
+        assert any("Builder ID is not supported" in e for e in errors)
+
+    @pytest.mark.parametrize(
+        "url",
+        ["http://example-org.awsapps.com/start", "https://example.com/start"],
+    )
+    def test_bad_start_url(self, tmp_path, url: str) -> None:
+        """
+        What it does: Uses a non-https or non-awsapps start URL.
+        Purpose: Only IAM Identity Center start URLs are accepted.
+        """
+        errors = _errors(tmp_path, sso_start_url=url)
+
+        assert any("IAM Identity Center start URL" in e for e in errors)
+
+    def test_only_start_url_set(self, tmp_path) -> None:
+        """
+        What it does: Sets the start URL but not region or ARN.
+        Purpose: The SSO trio must be set together.
+        """
+        errors = _errors(tmp_path, sso_region="", profile_arn="")
+
+        assert len([e for e in errors if "together" in e]) == 1
+
+    def test_all_sso_values_empty_is_valid(self, tmp_path) -> None:
+        """
+        What it does: Clears the whole SSO trio.
+        Purpose: Device login is optional.
+        """
+        assert _errors(tmp_path, sso_start_url="", sso_region="", profile_arn="") == []
+
+    def test_bad_region(self, tmp_path) -> None:
+        """
+        What it does: Uses the malformed region useast1.
+        Purpose: Typos in the region are caught at startup.
+        """
+        errors = _errors(tmp_path, sso_region="useast1")
+
+        assert any("PLATFORM_SSO_REGION" in e for e in errors)
+
+    def test_bad_profile_arn(self, tmp_path) -> None:
+        """
+        What it does: Uses an IAM role ARN as the profile ARN.
+        Purpose: Only CodeWhisperer profile ARNs are accepted.
+        """
+        errors = _errors(tmp_path, profile_arn="arn:aws:iam::111122223333:role/x")
+
+        assert any("PLATFORM_PROFILE_ARN" in e for e in errors)

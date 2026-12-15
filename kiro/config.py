@@ -96,7 +96,8 @@ SERVER_PORT: int = int(os.getenv("SERVER_PORT", str(DEFAULT_SERVER_PORT)))
 # ==================================================================================================
 
 # API key for proxy access (clients must pass it in Authorization header)
-PROXY_API_KEY: str = os.getenv("PROXY_API_KEY", "my-super-secret-password-123")
+DEFAULT_PROXY_API_KEY: str = "my-super-secret-password-123"
+PROXY_API_KEY: str = os.getenv("PROXY_API_KEY", DEFAULT_PROXY_API_KEY)
 
 # ==================================================================================================
 # VPN/Proxy Settings for Kiro API Access
@@ -948,6 +949,71 @@ ACCOUNT_SESSION_TTL: int = max(
 ACCOUNT_FAILOVER_MAX_SECONDS: int = max(
     10, int(os.getenv("ACCOUNT_FAILOVER_MAX_SECONDS", "120"))
 )
+
+# ==================================================================================================
+# Team Platform Settings
+# ==================================================================================================
+
+# Master switch for the team account platform (members, keys, allowances, web UI).
+# Requires ACCOUNT_SYSTEM=true.
+PLATFORM_ENABLED: bool = os.getenv("PLATFORM_ENABLED", "false").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+
+# Secret that unlocks the admin pages (at least 16 characters, differs from PROXY_API_KEY)
+PLATFORM_ADMIN_SECRET: str = os.getenv("PLATFORM_ADMIN_SECRET", "")
+
+
+def _default_platform_data_dir() -> str:
+    """
+    Build the default platform data directory.
+
+    Returns:
+        $LOCALAPPDATA/kiro-gateway/platform when LOCALAPPDATA is set,
+        otherwise ~/.local/state/kiro-gateway/platform.
+    """
+    local_app_data = os.getenv("LOCALAPPDATA", "")
+    if local_app_data:
+        return str(Path(local_app_data) / "kiro-gateway" / "platform")
+    return str(Path.home() / ".local" / "state" / "kiro-gateway" / "platform")
+
+
+# Directory holding platform.db and its daily snapshots
+PLATFORM_DATA_DIR: str = os.getenv("PLATFORM_DATA_DIR", "") or _default_platform_data_dir()
+
+# IAM Identity Center settings for the "add an account" device login (all three or none)
+PLATFORM_SSO_START_URL: str = os.getenv("PLATFORM_SSO_START_URL", "")
+PLATFORM_SSO_REGION: str = os.getenv("PLATFORM_SSO_REGION", "")
+PLATFORM_PROFILE_ARN: str = os.getenv("PLATFORM_PROFILE_ARN", "")
+
+# Allow the web UI on a non-loopback address without TLS
+PLATFORM_TEAM_MODE: bool = os.getenv("PLATFORM_TEAM_MODE", "false").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+PLATFORM_ALLOW_PLAIN_HTTP: bool = os.getenv(
+    "PLATFORM_ALLOW_PLAIN_HTTP", "false"
+).lower() in ("true", "1", "yes")
+
+# Concurrent requests allowed per member unless the member overrides it
+PLATFORM_DEFAULT_CONCURRENCY: int = max(
+    1, int(os.getenv("PLATFORM_DEFAULT_CONCURRENCY", "3"))
+)
+
+# Days of per-request usage rows to keep
+PLATFORM_USAGE_RETENTION_DAYS: int = max(
+    1, int(os.getenv("PLATFORM_USAGE_RETENTION_DAYS", "90"))
+)
+
+# Daily database snapshots to keep (0 = no snapshots)
+PLATFORM_SNAPSHOT_KEEP: int = max(0, int(os.getenv("PLATFORM_SNAPSHOT_KEEP", "7")))
+
+# TLS certificate and key for serving HTTPS directly
+SSL_CERTFILE: str = os.getenv("SSL_CERTFILE", "")
+SSL_KEYFILE: str = os.getenv("SSL_KEYFILE", "")
 
 # ==================================================================================================
 # State Persistence Settings

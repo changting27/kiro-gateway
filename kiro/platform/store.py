@@ -1,0 +1,267 @@
+# -*- coding: utf-8 -*-
+
+# Kiro Gateway
+# https://github.com/jwadow/kiro-gateway
+# Copyright (C) 2025 Jwadow
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+
+"""
+SQLite store for the team account platform.
+
+One worker thread owns the connection, so every database access is serialized
+and the event loop never blocks on disk. Callers pass a function to
+PlatformStore.run(); it executes inside a transaction on that thread.
+"""
+
+import asyncio
+import datetime
+import os
+import re
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Callable, List, Optional, TypeVar
+
+from loguru import logger
+
+T = TypeVar("T")
+
+SCHEMA_VERSION = 1
+
+_SNAPSHOT_RE = re.compile(r"^platform-\d{8}\.db$")
+
+_SCHEMA_V1 = """
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin','member')), allowance_credits REAL,
+  concurrency INTEGER NOT NULL, created_at REAL NOT NULL, disabled_at REAL);
+CREATE TABLE member_keys (id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id),
+  key_hash TEXT NOT NULL UNIQUE, last4 TEXT NOT NULL, created_at REAL NOT NULL,
+  last_used_at REAL, revoked_at REAL);
+CREATE TABLE invites (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('member','account')),
+  token_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL,
+  target_member_id INTEGER NOT NULL REFERENCES members(id), expires_at REAL NOT NULL, used_at REAL);
+CREATE TABLE accounts (id INTEGER PRIMARY KEY, pool_id TEXT NOT NULL UNIQUE, name TEXT,
+  source TEXT NOT NULL CHECK (source IN ('admin_path','admin_login','owner_login')),
+  owner_member_id INTEGER REFERENCES members(id), entry_json TEXT NOT NULL, db_path TEXT,
+  gateway_owned INTEGER NOT NULL DEFAULT 0, share_cap_credits REAL,
+  overage_allowed INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0,
+  reauth_needed INTEGER NOT NULL DEFAULT 0, reauth_due_at REAL,
+  created_at REAL NOT NULL, removed_at REAL);
+CREATE TABLE usage (id INTEGER PRIMARY KEY, ts REAL NOT NULL, period TEXT NOT NULL,
+  member_id INTEGER NOT NULL, account_id INTEGER, api TEXT, model TEXT, stream INTEGER,
+  status INTEGER, outcome TEXT, credits REAL NOT NULL DEFAULT 0, request_id TEXT);
+CREATE INDEX usage_member_ts ON usage(member_id, ts);
+CREATE INDEX usage_ts ON usage(ts);
+CREATE TABLE ledger (member_id INTEGER NOT NULL, period TEXT NOT NULL,
+  used_credits REAL NOT NULL DEFAULT 0, extra_credits REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (member_id, period));
+CREATE TABLE account_usage (account_id INTEGER NOT NULL, period TEXT NOT NULL,
+  member_id INTEGER NOT NULL, credits REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_id, period, member_id));
+CREATE TABLE audit (id INTEGER PRIMARY KEY, ts REAL NOT NULL, actor TEXT NOT NULL,
+  action TEXT NOT NULL, target TEXT, detail_json TEXT);
+CREATE TABLE web_sessions (id_hash TEXT PRIMARY KEY, member_id INTEGER, is_admin INTEGER NOT NULL,
+  csrf_token TEXT NOT NULL, created_at REAL NOT NULL, last_seen_at REAL NOT NULL);
+"""
+
+
+class PlatformStoreError(RuntimeError):
+    """Raised when the platform database cannot be opened or used."""
+
+
+class PlatformStore:
+    """
+    SQLite database owned by one worker thread.
+
+    Attributes:
+        db_path: Location of platform.db.
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        """
+        Create a closed store.
+
+        Args:
+            db_path: Location of the database file; its directory is created on open.
+        """
+        self.db_path = Path(db_path)
+        self._executor: Optional[ThreadPoolExecutor] = None
+        self._conn: Optional[sqlite3.Connection] = None
+
+    async def open(self) -> None:
+        """
+        Create the data directory, connect and migrate the schema.
+
+        Raises:
+            PlatformStoreError: If the database was written by a newer gateway version.
+            OSError: If the directory or file cannot be created.
+            sqlite3.Error: If SQLite cannot open the database.
+        """
+        if self._executor is not None:
+            return
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.db_path.parent, 0o700)
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="platform-db")
+        try:
+            await self._call(self._connect_and_migrate)
+        except (PlatformStoreError, OSError, sqlite3.Error):
+            await self.close()
+            raise
+        logger.info(f"Platform store open (schema v{SCHEMA_VERSION})")
+
+    def _connect_and_migrate(self) -> None:
+        """
+        Connect and apply migrations on the worker thread.
+
+        Raises:
+            PlatformStoreError: If the database schema is newer than this gateway.
+        """
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = conn
+        os.chmod(self.db_path, 0o600)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise PlatformStoreError(
+                f"Platform database schema v{version} was written by a newer gateway "
+                f"version (this one supports v{SCHEMA_VERSION}). Upgrade the gateway."
+            )
+        if version == 0:
+            with conn:
+                for statement in _SCHEMA_V1.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    async def _call(self, fn: Callable[[], T]) -> T:
+        """
+        Run a function on the worker thread.
+
+        Args:
+            fn: Zero-argument callable.
+
+        Returns:
+            The callable's result.
+
+        Raises:
+            PlatformStoreError: If the store is not open.
+        """
+        if self._executor is None:
+            raise PlatformStoreError("Platform store is not open")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, fn)
+
+    async def run(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        """
+        Run a function inside one transaction on the worker thread.
+
+        The transaction commits when the function returns and rolls back when
+        it raises; the exception propagates to the caller.
+
+        Args:
+            fn: Callable receiving the connection.
+
+        Returns:
+            The callable's result.
+
+        Raises:
+            PlatformStoreError: If the store is not open.
+        """
+
+        def job() -> T:
+            conn = self._conn
+            if conn is None:
+                raise PlatformStoreError("Platform store is not open")
+            with conn:
+                return fn(conn)
+
+        return await self._call(job)
+
+    async def snapshot(
+        self, snapshot_dir: Path, keep: int, day: datetime.date
+    ) -> Optional[Path]:
+        """
+        Write a consistent copy of the database and prune old copies.
+
+        Args:
+            snapshot_dir: Directory for platform-YYYYMMDD.db files.
+            keep: Number of newest snapshots to keep; 0 disables snapshots.
+            day: Date used in the file name.
+
+        Returns:
+            The new snapshot path, or None if snapshots are off or one for
+            this day already exists.
+
+        Raises:
+            PlatformStoreError: If the store is not open.
+            OSError: If the directory or file cannot be written.
+        """
+        if keep <= 0:
+            return None
+        target = Path(snapshot_dir) / f"platform-{day:%Y%m%d}.db"
+
+        def job() -> Optional[Path]:
+            conn = self._conn
+            if conn is None:
+                raise PlatformStoreError("Platform store is not open")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(target.parent, 0o700)
+            if target.exists():
+                return None
+            copy = sqlite3.connect(str(target))
+            try:
+                conn.backup(copy)
+            finally:
+                copy.close()
+            os.chmod(target, 0o600)
+            self._prune(target.parent, keep)
+            return target
+
+        return await self._call(job)
+
+    @staticmethod
+    def _prune(snapshot_dir: Path, keep: int) -> None:
+        """
+        Delete all but the newest snapshots; other files are left alone.
+
+        Args:
+            snapshot_dir: Directory holding snapshots.
+            keep: Number of newest snapshots to keep.
+        """
+        snapshots: List[Path] = sorted(
+            p for p in snapshot_dir.iterdir() if _SNAPSHOT_RE.match(p.name)
+        )
+        for old in snapshots[: max(0, len(snapshots) - keep)]:
+            old.unlink()
+            logger.debug(f"Removed old platform snapshot {old.name}")
+
+    async def close(self) -> None:
+        """
+        Close the connection and stop the worker thread. Safe to call twice.
+        """
+        executor, self._executor = self._executor, None
+        if executor is None:
+            return
+
+        def shutdown() -> None:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                conn.close()
+
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(executor, shutdown)
+        executor.shutdown(wait=True)

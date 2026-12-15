@@ -53,6 +53,19 @@ _REMOVED_ENV_VARS = (
     "VPN_PROXY_URL",
     "DEBUG_MODE",
     "DEBUG_DIR",
+    "PLATFORM_ENABLED",
+    "PLATFORM_ADMIN_SECRET",
+    "PLATFORM_DATA_DIR",
+    "PLATFORM_SSO_START_URL",
+    "PLATFORM_SSO_REGION",
+    "PLATFORM_PROFILE_ARN",
+    "PLATFORM_TEAM_MODE",
+    "PLATFORM_ALLOW_PLAIN_HTTP",
+    "PLATFORM_DEFAULT_CONCURRENCY",
+    "PLATFORM_USAGE_RETENTION_DAYS",
+    "PLATFORM_SNAPSHOT_KEEP",
+    "SSL_CERTFILE",
+    "SSL_KEYFILE",
 )
 _TEST_ENV = {
     # python-dotenv >= 1.1 honours this; the file guard below catches older versions.
@@ -63,6 +76,7 @@ _TEST_ENV = {
     "PROXY_API_KEY": "test_proxy_key_12345",
     "HYPOTHESIS_STORAGE_DIRECTORY": str(TEST_SANDBOX / "hypothesis"),
     "KIRO_TEST_SANDBOX": str(TEST_SANDBOX),
+    "PLATFORM_DATA_DIR": str(TEST_SANDBOX / "platform"),
 }
 for _name in _REMOVED_ENV_VARS:
     os.environ.pop(_name, None)
@@ -81,6 +95,8 @@ _PROTECTED_DIRS = tuple(
         ".kiro-accounts",
         ".kiro",
         ".aws/sso",
+        ".local/state/kiro-gateway/platform",
+        "AppData/Local/kiro-gateway/platform",
     )
 )
 _PROTECTED_REPO_PREFIXES = (".env", "credentials.json", "state.json")

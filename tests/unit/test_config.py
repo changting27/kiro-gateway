@@ -7,6 +7,7 @@ Verifies loading settings from environment variables.
 
 import pytest
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 
@@ -1708,3 +1709,72 @@ class TestStreamingKeepaliveIntervalConfig:
             importlib.reload(config_module)
 
         assert config_module.STREAMING_KEEPALIVE_INTERVAL == 7.0
+
+
+class TestPlatformConfig:
+    """Tests for the team platform settings in kiro.config."""
+
+    @staticmethod
+    def _reload(monkeypatch, tmp_path, **env):
+        """Reload kiro.config with a clean platform environment plus overrides."""
+        import importlib
+        import kiro.config as config_module
+
+        for name in (
+            "PLATFORM_ENABLED",
+            "PLATFORM_DATA_DIR",
+            "PLATFORM_DEFAULT_CONCURRENCY",
+            "SSL_CERTFILE",
+            "LOCALAPPDATA",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        with patch("dotenv.load_dotenv"):
+            importlib.reload(config_module)
+        return config_module
+
+    def test_platform_defaults(self, monkeypatch, tmp_path):
+        """
+        What it does: Reloads kiro.config with no platform variables set.
+        Purpose: The platform is off by default with the documented limits.
+        """
+        cfg = self._reload(monkeypatch, tmp_path)
+
+        assert cfg.PLATFORM_ENABLED is False
+        assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 3
+        assert cfg.PLATFORM_USAGE_RETENTION_DAYS == 90
+        assert cfg.PLATFORM_SNAPSHOT_KEEP == 7
+        assert cfg.SSL_CERTFILE == ""
+
+    def test_platform_data_dir_uses_localappdata_when_set(self, monkeypatch, tmp_path):
+        """
+        What it does: Sets LOCALAPPDATA and leaves PLATFORM_DATA_DIR unset.
+        Purpose: Windows hosts keep platform data under %LOCALAPPDATA%.
+        """
+        local = tmp_path / "AppData/Local"
+        cfg = self._reload(monkeypatch, tmp_path, LOCALAPPDATA=str(local))
+
+        assert cfg.PLATFORM_DATA_DIR == str(
+            Path(tmp_path) / "AppData/Local/kiro-gateway/platform"
+        )
+
+    def test_platform_data_dir_defaults_under_local_state(self, monkeypatch, tmp_path):
+        """
+        What it does: Leaves LOCALAPPDATA and PLATFORM_DATA_DIR unset.
+        Purpose: Linux hosts default to ~/.local/state/kiro-gateway/platform.
+        """
+        cfg = self._reload(monkeypatch, tmp_path)
+
+        assert cfg.PLATFORM_DATA_DIR.endswith(
+            str(Path(".local/state/kiro-gateway/platform"))
+        )
+
+    def test_platform_concurrency_floor_is_one(self, monkeypatch, tmp_path):
+        """
+        What it does: Sets PLATFORM_DEFAULT_CONCURRENCY=0.
+        Purpose: A member can never be configured with zero request slots.
+        """
+        cfg = self._reload(monkeypatch, tmp_path, PLATFORM_DEFAULT_CONCURRENCY="0")
+
+        assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 1
