@@ -7,8 +7,7 @@ error shape.
 """
 
 import contextlib
-import dataclasses
-from typing import Any, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +18,8 @@ from kiro.platform.sessions import (
     LOGIN_FAILURE_LIMIT,
     PLAIN_COOKIE_NAME,
     SECURE_COOKIE_NAME,
+    THROTTLE_ADMIN,
+    THROTTLE_MEMBER,
 )
 
 _SECURITY_HEADER_NAMES = (
@@ -75,6 +76,47 @@ def _member_with_key(run_sync: Any, runtime: Any, name: str = "Alice") -> Tuple[
     return run_sync(go())
 
 
+@contextlib.contextmanager
+def _proxied_client(app: Any) -> Iterator[TestClient]:
+    """
+    A client behind a trusted loopback proxy: uvicorn's ProxyHeadersMiddleware
+    wraps the app the way uvicorn.run(proxy_headers=True) does, and every
+    request comes from 127.0.0.1.
+
+    Args:
+        app: The ASGI app.
+
+    Yields:
+        The TestClient.
+    """
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    wrapped = ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1")
+    with TestClient(wrapped, client=("127.0.0.1", 50000)) as client:
+        yield client
+
+
+def _wrong_admin_attempt(client: TestClient, endpoint: str, headers: Dict[str, str]) -> Any:
+    """
+    One wrong admin secret, through the login page or the /metrics bearer.
+
+    Args:
+        client: The client.
+        endpoint: "login" or "metrics".
+        headers: Extra request headers.
+
+    Returns:
+        The response.
+    """
+    if endpoint == "login":
+        return client.post(
+            "/api/login/admin", json={"secret": "wrong-secret-0001"}, headers=headers
+        )
+    return client.get(
+        "/metrics", headers={**headers, "Authorization": "Bearer wrong-secret-0001"}
+    )
+
+
 def _assert_error(response: Any, status: int, code: str) -> None:
     """The response is the platform error shape with this status and code."""
     assert response.status_code == status, response.text
@@ -123,27 +165,41 @@ class TestLoginSuccess:
         assert "Domain" not in cookie
         assert session.json()["role"] == "admin"
 
-    def test_proxy_forwarded_https_uses_host_cookie(
-        self, test_client, platform_runtime, monkeypatch
-    ) -> None:
+    def test_proxy_forwarded_https_uses_host_cookie(self, clean_app, platform_runtime) -> None:
         """
-        What it does: Signs in over http behind a TLS proxy (allow_plain_http, X-Forwarded-Proto).
+        What it does: Signs in over http from a trusted loopback proxy that sends
+                      X-Forwarded-Proto: https, with uvicorn's ProxyHeadersMiddleware in front
+                      (the proxy_headers=True deployment).
         Purpose: Secure cookie; the https Origin the browser sends is accepted.
         """
-        monkeypatch.setattr(
-            platform_runtime,
-            "settings",
-            dataclasses.replace(platform_runtime.settings, allow_plain_http=True),
-        )
-        response = _admin_login(
-            test_client,
-            platform_runtime,
-            headers={"X-Forwarded-Proto": "https", "Origin": "https://testserver"},
-        )
+        with _proxied_client(clean_app) as client:
+            response = _admin_login(
+                client,
+                platform_runtime,
+                headers={"X-Forwarded-Proto": "https", "Origin": "https://testserver"},
+            )
 
         assert response.status_code == 200
         cookie = response.headers["set-cookie"]
         assert cookie.startswith(f"{SECURE_COOKIE_NAME}=") and "Secure" in cookie
+
+    def test_forged_forwarded_proto_is_ignored(self, clean_app, platform_runtime) -> None:
+        """
+        What it does: Sends X-Forwarded-Proto: https from loopback without the proxy
+                      middleware (the proxy_headers=False deployment).
+        Purpose: The request stays plain http: kg_session cookie, and an https Origin
+                 is cross-origin.
+        """
+        forged = {"X-Forwarded-Proto": "https"}
+        with TestClient(clean_app, client=("127.0.0.1", 50000)) as client:
+            response = _admin_login(client, platform_runtime, headers=forged)
+            origin = _admin_login(
+                client, platform_runtime, headers={**forged, "Origin": "https://testserver"}
+            )
+
+        assert response.status_code == 200
+        assert response.headers["set-cookie"].startswith(f"{PLAIN_COOKIE_NAME}=")
+        _assert_error(origin, 403, "bad_origin")
 
     def test_member_login_and_revoked_key(self, test_client, platform_runtime, run_sync) -> None:
         """
@@ -293,7 +349,7 @@ class TestLoginErrors:
 
         _assert_error(response, 403, "bad_origin")
         assert "set-cookie" not in response.headers
-        assert platform_runtime.throttle.retry_after("testclient") is None
+        assert platform_runtime.throttle.retry_after("testclient", THROTTLE_ADMIN) is None
 
     @pytest.mark.parametrize("origin", [None, "http://testserver", "HTTP://TestServer"])
     def test_same_or_missing_origin_accepted(self, test_client, platform_runtime, origin) -> None:
@@ -605,7 +661,7 @@ class TestInvalidInput:
         for value in (_SUBMITTED, "987654321"):
             assert value not in response.text
             assert value not in text
-        assert platform_runtime.throttle.retry_after("testclient") is None
+        assert platform_runtime.throttle.retry_after("testclient", THROTTLE_ADMIN) is None
 
     def test_oversized_secret_boundary(self, test_client, platform_runtime) -> None:
         """
@@ -768,3 +824,118 @@ class TestRoleDependencies:
                 for role in ("admin", "member"):
                     response = getattr(client, method)(f"/api/probe/{role}")
                     _assert_error(response, 401, "login_required")
+
+
+class TestThrottleKey:
+    """Forged forwarding headers cannot pick the throttle key."""
+
+    @pytest.mark.parametrize("endpoint", ["login", "metrics"])
+    def test_trusted_proxy_right_most_address_is_throttled(
+        self, clean_app, platform_runtime, endpoint
+    ) -> None:
+        """
+        What it does: Behind uvicorn's ProxyHeadersMiddleware (proxy_headers=True), sends six
+                      wrong admin secrets from 127.0.0.1 with six different X-Forwarded-For
+                      values whose right-most entry (added by the proxy) is the same client.
+        Purpose: The forged left-hand entries are ignored; the 6th attempt gets 429.
+        """
+        with _proxied_client(clean_app) as client:
+            responses = [
+                _wrong_admin_attempt(
+                    client, endpoint, {"X-Forwarded-For": f"198.51.100.{n}, 203.0.113.7"}
+                )
+                for n in range(LOGIN_FAILURE_LIMIT + 1)
+            ]
+
+        for response in responses[:LOGIN_FAILURE_LIMIT]:
+            assert response.status_code == 401
+        _assert_error(responses[-1], 429, "too_many_attempts")
+        assert platform_runtime.throttle.retry_after("203.0.113.7", THROTTLE_ADMIN) is not None
+        assert platform_runtime.throttle.retry_after("127.0.0.1", THROTTLE_ADMIN) is None
+
+    @pytest.mark.parametrize("endpoint", ["login", "metrics"])
+    def test_forged_forwarded_for_is_ignored_without_proxy(
+        self, clean_app, platform_runtime, endpoint
+    ) -> None:
+        """
+        What it does: Without the proxy middleware (proxy_headers=False), sends six wrong
+                      admin secrets from 127.0.0.1, each with a different forged X-Forwarded-For.
+        Purpose: Every attempt counts against 127.0.0.1; the 6th gets 429.
+        """
+        with TestClient(clean_app, client=("127.0.0.1", 50000)) as client:
+            responses = [
+                _wrong_admin_attempt(client, endpoint, {"X-Forwarded-For": f"198.51.100.{n}"})
+                for n in range(LOGIN_FAILURE_LIMIT + 1)
+            ]
+
+        for response in responses[:LOGIN_FAILURE_LIMIT]:
+            assert response.status_code == 401
+        _assert_error(responses[-1], 429, "too_many_attempts")
+        assert platform_runtime.throttle.retry_after("127.0.0.1", THROTTLE_ADMIN) is not None
+
+
+class TestThrottleKinds:
+    """Admin and member failures are counted and cleared separately."""
+
+    def test_member_login_does_not_reset_admin_failures(
+        self, test_client, platform_runtime, run_sync
+    ) -> None:
+        """
+        What it does: Five wrong admin secrets, a valid member login, a 6th wrong admin secret.
+        Purpose: The member success leaves the admin count intact: the 6th gets 429.
+        """
+        _, key = _member_with_key(run_sync, platform_runtime)
+        for _ in range(LOGIN_FAILURE_LIMIT):
+            _assert_error(
+                _wrong_admin_attempt(test_client, "login", {}), 401, "invalid_credentials"
+            )
+
+        assert test_client.post("/api/login/member", json={"key": key}).status_code == 200
+
+        _assert_error(_wrong_admin_attempt(test_client, "login", {}), 429, "too_many_attempts")
+        _assert_error(_admin_login(test_client, platform_runtime), 429, "too_many_attempts")
+
+    def test_interleaved_member_logins_cannot_extend_admin_guessing(
+        self, test_client, platform_runtime, run_sync
+    ) -> None:
+        """
+        What it does: Rounds of four wrong admin secrets, each followed by a valid member login.
+        Purpose: The admin limit still applies after five guesses in total.
+        """
+        _, key = _member_with_key(run_sync, platform_runtime)
+        statuses: List[int] = []
+        for _ in range(3):
+            for _ in range(4):
+                statuses.append(_wrong_admin_attempt(test_client, "login", {}).status_code)
+            assert test_client.post("/api/login/member", json={"key": key}).status_code == 200
+
+        assert statuses[:LOGIN_FAILURE_LIMIT] == [401] * LOGIN_FAILURE_LIMIT
+        assert set(statuses[LOGIN_FAILURE_LIMIT:]) == {429}
+
+    def test_member_failures_do_not_count_toward_admin(
+        self, test_client, platform_runtime
+    ) -> None:
+        """
+        What it does: Five wrong member keys, then the admin secret.
+        Purpose: The admin login is not throttled by member failures.
+        """
+        for attempt in range(LOGIN_FAILURE_LIMIT):
+            response = test_client.post("/api/login/member", json={"key": f"sk-kg-wrong-{attempt}"})
+            _assert_error(response, 401, "invalid_credentials")
+
+        assert _admin_login(test_client, platform_runtime).status_code == 200
+        assert platform_runtime.throttle.retry_after("testclient", THROTTLE_MEMBER) is not None
+
+    def test_admin_limit_does_not_block_member_login(
+        self, test_client, platform_runtime, run_sync
+    ) -> None:
+        """
+        What it does: Six wrong admin secrets (the 6th refused), then a valid member key.
+        Purpose: Members on a shared address can still sign in while the admin kind is limited.
+        """
+        _, key = _member_with_key(run_sync, platform_runtime)
+        for _ in range(LOGIN_FAILURE_LIMIT + 1):
+            _wrong_admin_attempt(test_client, "metrics", {})
+
+        assert platform_runtime.throttle.retry_after("testclient", THROTTLE_ADMIN) is not None
+        assert test_client.post("/api/login/member", json={"key": key}).status_code == 200

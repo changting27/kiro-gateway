@@ -62,11 +62,14 @@ CSRF_HEADER = "X-CSRF-Token"
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_WINDOW_SECONDS = 60
 THROTTLE_MAX_IPS = 10000
+THROTTLE_ADMIN = "admin"
+THROTTLE_MEMBER = "member"
 UI_PATH_PREFIXES = ("/admin", "/me", "/login", "/invite", "/join", "/api/", "/static/")
 
 # token_urlsafe(32) is 43 characters; anything far longer is not a session id.
 _MAX_SESSION_ID_LENGTH = 128
 _STATE_ATTR = "kg_web_session"
+_THROTTLE_KINDS = frozenset({THROTTLE_ADMIN, THROTTLE_MEMBER})
 
 _SECURITY_HEADERS: List[Tuple[bytes, bytes]] = [
     (
@@ -347,9 +350,13 @@ class LoginThrottle:
     """
     Per-IP limit on failed logins: LOGIN_FAILURE_LIMIT per LOGIN_WINDOW_SECONDS.
 
-    Only the newest LOGIN_FAILURE_LIMIT failures of an IP are kept, and at most
-    THROTTLE_MAX_IPS IPs are tracked; the IP whose last failure is oldest is
-    dropped first. Runs on the event loop only (no locking).
+    Failures are counted per (kind, IP). THROTTLE_ADMIN covers admin login and
+    the /metrics bearer; THROTTLE_MEMBER covers member login and token lookups.
+    A success clears only its own kind, so a valid member key cannot reset the
+    admin-secret count. Only the newest LOGIN_FAILURE_LIMIT failures of an
+    entry are kept, and at most THROTTLE_MAX_IPS entries are tracked; the entry
+    whose last failure is oldest is dropped first. Runs on the event loop only
+    (no locking).
     """
 
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
@@ -358,78 +365,109 @@ class LoginThrottle:
             clock: Time source.
         """
         self._clock = clock
-        self._failures: "OrderedDict[str, Deque[float]]" = OrderedDict()
+        self._failures: "OrderedDict[Tuple[str, str], Deque[float]]" = OrderedDict()
 
     def __len__(self) -> int:
         """
         Returns:
-            Number of IPs tracked.
+            Number of (kind, IP) entries tracked.
         """
         return len(self._failures)
 
-    def _live(self, ip: str, now: float) -> Optional[Deque[float]]:
+    @staticmethod
+    def _key(ip: str, kind: str) -> Tuple[str, str]:
         """
-        Drop an IP's failures that left the window.
-
         Args:
             ip: Client IP.
+            kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
+
+        Returns:
+            The (kind, IP) entry key.
+
+        Raises:
+            ValueError: If kind is not one of the throttle kinds.
+        """
+        if kind not in _THROTTLE_KINDS:
+            raise ValueError(f"Unknown login throttle kind {kind!r}")
+        return kind, ip
+
+    def _live(self, key: Tuple[str, str], now: float) -> Optional[Deque[float]]:
+        """
+        Drop an entry's failures that left the window.
+
+        Args:
+            key: (kind, IP) entry key.
             now: Current time.
 
         Returns:
-            The IP's remaining failure times, or None when none remain.
+            The entry's remaining failure times, or None when none remain.
         """
-        failures = self._failures.get(ip)
+        failures = self._failures.get(key)
         if failures is None:
             return None
         while failures and now - failures[0] >= LOGIN_WINDOW_SECONDS:
             failures.popleft()
         if not failures:
-            del self._failures[ip]
+            del self._failures[key]
             return None
         return failures
 
-    def retry_after(self, ip: str) -> Optional[int]:
+    def retry_after(self, ip: str, kind: str) -> Optional[int]:
         """
-        Check whether an IP may try to log in.
+        Check whether an IP may try one kind of login.
 
         Args:
             ip: Client IP.
+            kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
 
         Returns:
             None when allowed; otherwise whole seconds (at least 1) until the
             oldest counted failure leaves the window.
+
+        Raises:
+            ValueError: If kind is not one of the throttle kinds.
         """
+        key = self._key(ip, kind)
         now = self._clock()
-        failures = self._live(ip, now)
+        failures = self._live(key, now)
         if failures is None or len(failures) < LOGIN_FAILURE_LIMIT:
             return None
         return max(1, math.ceil(failures[0] + LOGIN_WINDOW_SECONDS - now))
 
-    def record_failure(self, ip: str) -> None:
+    def record_failure(self, ip: str, kind: str) -> None:
         """
         Count a failed login.
 
         Args:
             ip: Client IP.
+            kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
+
+        Raises:
+            ValueError: If kind is not one of the throttle kinds.
         """
+        key = self._key(ip, kind)
         now = self._clock()
-        failures = self._live(ip, now)
+        failures = self._live(key, now)
         if failures is None:
             failures = deque(maxlen=LOGIN_FAILURE_LIMIT)
-            self._failures[ip] = failures
+            self._failures[key] = failures
         failures.append(now)
-        self._failures.move_to_end(ip)
+        self._failures.move_to_end(key)
         while len(self._failures) > THROTTLE_MAX_IPS:
             self._failures.popitem(last=False)
 
-    def record_success(self, ip: str) -> None:
+    def record_success(self, ip: str, kind: str) -> None:
         """
-        Forget an IP's failures after a successful login.
+        Forget an IP's failures of one kind after a successful login of that kind.
 
         Args:
             ip: Client IP.
+            kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
+
+        Raises:
+            ValueError: If kind is not one of the throttle kinds.
         """
-        self._failures.pop(ip, None)
+        self._failures.pop(self._key(ip, kind), None)
 
 
 def verify_admin_secret(presented: Optional[str], settings: PlatformSettings) -> bool:
@@ -452,39 +490,22 @@ def verify_admin_secret(presented: Optional[str], settings: PlatformSettings) ->
         return False
 
 
-def _last_entry(values: List[str]) -> Optional[str]:
-    """
-    Return the right-most non-empty entry of comma-separated header values.
-
-    Args:
-        values: Every value of one header, in order.
-
-    Returns:
-        The stripped entry, or None when there is none.
-    """
-    entries = [part.strip() for value in values for part in value.split(",")]
-    entries = [entry for entry in entries if entry]
-    return entries[-1] if entries else None
-
-
 def client_ip(request: Request, settings: PlatformSettings) -> str:
     """
     The address a request came from, for throttling and log lines.
 
-    X-Forwarded-For is trusted only with allow_plain_http (a TLS proxy in
-    front); its right-most entry is the address the proxy saw.
+    This is the ASGI client address as uvicorn left it. With the platform on,
+    uvicorn rewrites it from X-Forwarded-For only when allow_plain_http
+    declares a TLS proxy in front (main.uvicorn_options), so a client cannot
+    pick its own throttle key. This function never reads forwarding headers.
 
     Args:
         request: The request.
-        settings: Platform settings.
+        settings: Platform settings (the proxy decision is uvicorn's).
 
     Returns:
         The client IP, or "unknown".
     """
-    if settings.allow_plain_http:
-        forwarded = _last_entry(request.headers.getlist("x-forwarded-for"))
-        if forwarded is not None:
-            return forwarded
     return request.client.host if request.client is not None else "unknown"
 
 
@@ -492,20 +513,19 @@ def is_secure_request(request: Request, settings: PlatformSettings) -> bool:
     """
     Whether the browser reached the gateway over https.
 
+    This is the ASGI scheme as uvicorn left it. With the platform on, uvicorn
+    rewrites it from X-Forwarded-Proto only when allow_plain_http declares a
+    TLS proxy in front (main.uvicorn_options). This function never reads
+    forwarding headers.
+
     Args:
         request: The request.
-        settings: Platform settings.
+        settings: Platform settings (the proxy decision is uvicorn's).
 
     Returns:
-        True for an https request, or behind a TLS proxy (allow_plain_http)
-        whose X-Forwarded-Proto is https.
+        True when the request scheme is https.
     """
-    if request.url.scheme == "https":
-        return True
-    if not settings.allow_plain_http:
-        return False
-    proto = _last_entry(request.headers.getlist("x-forwarded-proto"))
-    return proto is not None and proto.lower() == "https"
+    return request.url.scheme == "https"
 
 
 def cookie_name(secure: bool) -> str:
@@ -700,17 +720,16 @@ def route_label(request: Request) -> str:
     return f"{request.method} {getattr(route, 'path', 'a platform route')}"
 
 
-def check_origin(request: Request, settings: PlatformSettings) -> None:
+def check_origin(request: Request) -> None:
     """
     Reject a cross-origin request: a present Origin must be the request's own.
 
-    The expected origin is "<scheme>://<Host header>", with https as the
-    scheme for secure requests. A missing Origin (non-browser client) passes;
-    "Origin: null" does not.
+    The expected origin is "<scheme>://<Host header>", with the request
+    scheme as uvicorn left it (the same one is_secure_request uses). A missing
+    Origin (non-browser client) passes; "Origin: null" does not.
 
     Args:
         request: The request.
-        settings: Platform settings.
 
     Raises:
         PlatformApiError: 403 bad_origin on a mismatch.
@@ -718,7 +737,7 @@ def check_origin(request: Request, settings: PlatformSettings) -> None:
     origin = request.headers.get("origin")
     if origin is None:
         return
-    scheme = "https" if is_secure_request(request, settings) else request.url.scheme
+    scheme = request.url.scheme
     host = request.headers.get("host", "")
     if not host or origin.lower() != f"{scheme}://{host}".lower():
         logger.warning(f"Rejected a cross-origin {route_label(request)}")
@@ -735,7 +754,8 @@ def require_same_origin(request: Request) -> None:
     Raises:
         PlatformApiError: 404 not_found when the platform is off, 403 bad_origin.
     """
-    check_origin(request, require_platform().settings)
+    require_platform()
+    check_origin(request)
 
 
 def _check_csrf(request: Request, session: WebSession) -> None:
@@ -774,7 +794,8 @@ async def _write_session(request: Request) -> WebSession:
     Raises:
         PlatformApiError: 403 bad_origin, 401 login_required or 403 bad_csrf.
     """
-    check_origin(request, require_platform().settings)
+    require_platform()
+    check_origin(request)
     session = await require_session(request)
     _check_csrf(request, session)
     return session
@@ -838,9 +859,9 @@ async def require_metrics_access(request: Request) -> None:
 
     With the platform off it allows every request, as before the platform.
     With it on it allows an admin session or "Authorization: Bearer <admin
-    secret>". A wrong bearer value counts as a failed login for the client
-    IP, so /metrics cannot be used to guess the admin secret faster than the
-    login page allows.
+    secret>". A wrong bearer value counts as a failed admin login for the
+    client IP, so /metrics cannot be used to guess the admin secret faster
+    than the login page allows.
 
     Args:
         request: The request.
@@ -859,13 +880,13 @@ async def require_metrics_access(request: Request) -> None:
     presented = bearer_token(request.headers.get("authorization"))
     if presented is not None:
         ip = client_ip(request, runtime.settings)
-        retry = runtime.throttle.retry_after(ip)
+        retry = runtime.throttle.retry_after(ip, THROTTLE_ADMIN)
         if retry is not None:
             raise too_many_attempts(retry)
         if verify_admin_secret(presented, runtime.settings):
-            runtime.throttle.record_success(ip)
+            runtime.throttle.record_success(ip, THROTTLE_ADMIN)
             return
-        runtime.throttle.record_failure(ip)
+        runtime.throttle.record_failure(ip, THROTTLE_ADMIN)
         logger.warning(f"Rejected a /metrics request with a wrong bearer token from {ip}")
     session = await current_session(request)
     if session is not None and session.is_admin:

@@ -33,6 +33,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from kiro.platform.members import Member
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
+    THROTTLE_ADMIN,
+    THROTTLE_MEMBER,
     PlatformApiError,
     WebSession,
     clear_session_cookie,
@@ -69,18 +71,19 @@ class MemberLoginBody(BaseModel):
     key: str = Field(max_length=MAX_LOGIN_FIELD_LENGTH)
 
 
-def _check_throttle(runtime: PlatformRuntime, ip: str) -> None:
+def _check_throttle(runtime: PlatformRuntime, ip: str, kind: str) -> None:
     """
-    Refuse a login from an IP with too many recent failures.
+    Refuse a login from an IP with too many recent failures of that kind.
 
     Args:
         runtime: The platform runtime.
         ip: Client IP.
+        kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
 
     Raises:
         PlatformApiError: 429 too_many_attempts with Retry-After.
     """
-    retry = runtime.throttle.retry_after(ip)
+    retry = runtime.throttle.retry_after(ip, kind)
     if retry is not None:
         logger.warning(f"Refused a login from {ip}: too many failed attempts (retry in {retry} s)")
         raise too_many_attempts(retry)
@@ -93,14 +96,14 @@ def _login_failed(runtime: PlatformRuntime, ip: str, kind: str) -> PlatformApiEr
     Args:
         runtime: The platform runtime.
         ip: Client IP.
-        kind: "admin" or "member", for the log line.
+        kind: THROTTLE_ADMIN or THROTTLE_MEMBER (also used in the log line).
 
     Returns:
         The 401 invalid_credentials error to raise.
     """
-    runtime.throttle.record_failure(ip)
+    runtime.throttle.record_failure(ip, kind)
     logger.warning(f"Failed {kind} login from {ip}")
-    message = "Wrong admin secret." if kind == "admin" else "Unknown or revoked key."
+    message = "Wrong admin secret." if kind == THROTTLE_ADMIN else "Unknown or revoked key."
     return PlatformApiError(401, "invalid_credentials", message)
 
 
@@ -168,10 +171,10 @@ async def login_admin(
         PlatformApiError: 429 too_many_attempts or 401 invalid_credentials.
     """
     ip = client_ip(request, runtime.settings)
-    _check_throttle(runtime, ip)
+    _check_throttle(runtime, ip, THROTTLE_ADMIN)
     if not verify_admin_secret(body.secret, runtime.settings):
-        raise _login_failed(runtime, ip, "admin")
-    runtime.throttle.record_success(ip)
+        raise _login_failed(runtime, ip, THROTTLE_ADMIN)
+    runtime.throttle.record_success(ip, THROTTLE_ADMIN)
     session = await _start_session(request, response, runtime, member_id=None, is_admin=True)
     logger.info(f"Admin signed in from {ip}")
     return {"role": "admin", "csrf_token": session.csrf_token}
@@ -200,11 +203,11 @@ async def login_member(
         PlatformApiError: 429 too_many_attempts or 401 invalid_credentials.
     """
     ip = client_ip(request, runtime.settings)
-    _check_throttle(runtime, ip)
+    _check_throttle(runtime, ip, THROTTLE_MEMBER)
     resolved = runtime.members.resolve(body.key)
     if resolved is None:
-        raise _login_failed(runtime, ip, "member")
-    runtime.throttle.record_success(ip)
+        raise _login_failed(runtime, ip, THROTTLE_MEMBER)
+    runtime.throttle.record_success(ip, THROTTLE_MEMBER)
     member = resolved.member
     session = await _start_session(
         request, response, runtime, member_id=member.id, is_admin=False

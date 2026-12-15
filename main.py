@@ -48,7 +48,7 @@ import os
 import random
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Optional, TextIO
+from typing import Any, Dict, Optional, TextIO
 
 import httpx
 from fastapi import Depends, FastAPI
@@ -82,6 +82,7 @@ from kiro.config import (
     apply_vpn_proxy_environment,
     ACCOUNT_SYSTEM,
     PLATFORM_ENABLED,
+    PLATFORM_ALLOW_PLAIN_HTTP,
     ACCOUNTS_CONFIG_FILE,
     ACCOUNTS_STATE_FILE,
     _warn_timeout_configuration,
@@ -835,6 +836,37 @@ def resolve_server_config(args: argparse.Namespace) -> tuple[str, int]:
     return final_host, final_port
 
 
+def uvicorn_options(
+    host: str, port: int, *, platform_enabled: bool, allow_plain_http: bool
+) -> Dict[str, Any]:
+    """
+    Build the keyword arguments for uvicorn.run().
+
+    With the platform on, uvicorn rewrites the client address and scheme from
+    X-Forwarded-For / X-Forwarded-Proto only when the operator declared a TLS
+    proxy in front (PLATFORM_ALLOW_PLAIN_HTTP). Otherwise a local web page or
+    client could forge them and dodge the login throttle or fake https. With
+    the platform off, uvicorn keeps its defaults, as before the platform.
+
+    Args:
+        host: Address to bind.
+        port: Port to bind.
+        platform_enabled: Whether the team platform is on.
+        allow_plain_http: Whether a TLS proxy runs in front (PLATFORM_ALLOW_PLAIN_HTTP).
+
+    Returns:
+        Keyword arguments for uvicorn.run().
+    """
+    options: Dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "log_config": UVICORN_LOG_CONFIG,
+    }
+    if platform_enabled:
+        options["proxy_headers"] = allow_plain_http
+    return options
+
+
 def _select_banner_glyphs(stream: Optional[TextIO] = None) -> Dict[str, str]:
     """
     Choose banner glyphs the target stream is able to encode.
@@ -949,7 +981,10 @@ if __name__ == "__main__":
     # Use string reference to avoid double module import
     uvicorn.run(
         "main:app",
-        host=final_host,
-        port=final_port,
-        log_config=UVICORN_LOG_CONFIG,
+        **uvicorn_options(
+            final_host,
+            final_port,
+            platform_enabled=PLATFORM_ENABLED,
+            allow_plain_http=PLATFORM_ALLOW_PLAIN_HTTP,
+        ),
     )

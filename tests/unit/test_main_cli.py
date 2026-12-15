@@ -553,3 +553,80 @@ class TestCliVersion:
         print(f"APP_VERSION: {APP_VERSION}")
         
         assert APP_VERSION in captured.out
+
+class TestUvicornOptions:
+    """Tests for uvicorn_options(): forwarding headers with the team platform."""
+
+    def test_platform_off_keeps_uvicorn_defaults(self):
+        """
+        What it does: Builds the options with the platform off.
+        Purpose: proxy_headers is not set at all, so uvicorn behaves as before the platform.
+        """
+        from main import UVICORN_LOG_CONFIG, uvicorn_options
+
+        for allow_plain_http in (False, True):
+            options = uvicorn_options(
+                "127.0.0.1", 8000, platform_enabled=False, allow_plain_http=allow_plain_http
+            )
+            assert options == {
+                "host": "127.0.0.1",
+                "port": 8000,
+                "log_config": UVICORN_LOG_CONFIG,
+            }
+            assert "proxy_headers" not in options
+
+    def test_platform_on_without_proxy_disables_proxy_headers(self):
+        """
+        What it does: Builds the options with the platform on and allow_plain_http off.
+        Purpose: uvicorn ignores X-Forwarded-For/-Proto, so a local page cannot forge them.
+        """
+        from main import uvicorn_options
+
+        options = uvicorn_options("0.0.0.0", 9000, platform_enabled=True, allow_plain_http=False)
+
+        assert options["proxy_headers"] is False
+        assert options["host"] == "0.0.0.0" and options["port"] == 9000
+
+    def test_platform_on_behind_tls_proxy_enables_proxy_headers(self):
+        """
+        What it does: Builds the options with the platform on and allow_plain_http on.
+        Purpose: uvicorn applies the trusted proxy's X-Forwarded-For/-Proto.
+        """
+        from main import uvicorn_options
+
+        options = uvicorn_options("127.0.0.1", 8000, platform_enabled=True, allow_plain_http=True)
+
+        assert options["proxy_headers"] is True
+
+    def test_entry_point_passes_the_platform_settings(self):
+        """
+        What it does: Parses main.py and finds the uvicorn.run call in the __main__ block.
+        Purpose: The server is started with uvicorn_options(PLATFORM_ENABLED,
+                 PLATFORM_ALLOW_PLAIN_HTTP), not with hand-written keyword arguments.
+        """
+        import ast
+        from pathlib import Path
+
+        import main
+
+        tree = ast.parse(Path(main.__file__).read_text(encoding="utf-8"))
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "run"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "uvicorn"
+        ]
+
+        assert len(calls) == 1
+        (run_call,) = calls
+        spread = [kw.value for kw in run_call.keywords if kw.arg is None]
+        assert len(spread) == 1 and isinstance(spread[0], ast.Call)
+        assert getattr(spread[0].func, "id", None) == "uvicorn_options"
+        named = {kw.arg: getattr(kw.value, "id", None) for kw in spread[0].keywords}
+        assert named == {
+            "platform_enabled": "PLATFORM_ENABLED",
+            "allow_plain_http": "PLATFORM_ALLOW_PLAIN_HTTP",
+        }
+        assert [kw.arg for kw in run_call.keywords if kw.arg is not None] == []

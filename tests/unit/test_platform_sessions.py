@@ -20,7 +20,9 @@ from kiro.platform.sessions import (
     SESSION_ABSOLUTE_SECONDS,
     SESSION_IDLE_SECONDS,
     SESSION_TOUCH_SECONDS,
+    THROTTLE_ADMIN,
     THROTTLE_MAX_IPS,
+    THROTTLE_MEMBER,
     LoginThrottle,
     SessionService,
     client_ip,
@@ -309,26 +311,26 @@ class TestSessionService:
 
 
 class TestLoginThrottle:
-    """Per-IP login failure limit."""
+    """Per-(kind, IP) login failure limit."""
 
     def test_sixth_failure_blocked_with_retry_after(self, clock) -> None:
         """
-        What it does: Records five failures 2 s apart, then checks the IP.
+        What it does: Records five admin failures 2 s apart, then checks the IP.
         Purpose: Blocked until the oldest failure leaves the 60 s window.
         """
         throttle = LoginThrottle(clock)
         for _ in range(LOGIN_FAILURE_LIMIT):
-            assert throttle.retry_after("192.0.2.1") is None
-            throttle.record_failure("192.0.2.1")
+            assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is None
+            throttle.record_failure("192.0.2.1", THROTTLE_ADMIN)
             clock.now += 2
 
-        retry = throttle.retry_after("192.0.2.1")
+        retry = throttle.retry_after("192.0.2.1", THROTTLE_ADMIN)
         assert retry == LOGIN_WINDOW_SECONDS - 2 * LOGIN_FAILURE_LIMIT
         assert isinstance(retry, int)
         clock.now = _START + LOGIN_WINDOW_SECONDS - 0.5
-        assert throttle.retry_after("192.0.2.1") == 1
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) == 1
         clock.now = _START + LOGIN_WINDOW_SECONDS
-        assert throttle.retry_after("192.0.2.1") is None
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is None
 
     def test_window_slides(self, clock) -> None:
         """
@@ -337,32 +339,79 @@ class TestLoginThrottle:
         """
         throttle = LoginThrottle(clock)
         for _ in range(LOGIN_FAILURE_LIMIT):
-            throttle.record_failure("192.0.2.1")
+            throttle.record_failure("192.0.2.1", THROTTLE_MEMBER)
             clock.now += 1
-        assert throttle.retry_after("192.0.2.1") is not None
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is not None
 
         clock.now = _START + LOGIN_WINDOW_SECONDS
-        assert throttle.retry_after("192.0.2.1") is None
-        throttle.record_failure("192.0.2.1")
-        assert throttle.retry_after("192.0.2.1") == 1
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is None
+        throttle.record_failure("192.0.2.1", THROTTLE_MEMBER)
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) == 1
 
     def test_success_clears(self, clock) -> None:
         """
-        What it does: Records a success after five failures.
-        Purpose: The IP's failures are forgotten.
+        What it does: Records a success after five failures of the same kind.
+        Purpose: The IP's failures of that kind are forgotten.
         """
         throttle = LoginThrottle(clock)
         for _ in range(LOGIN_FAILURE_LIMIT):
-            throttle.record_failure("192.0.2.1")
-        assert throttle.retry_after("192.0.2.1") is not None
+            throttle.record_failure("192.0.2.1", THROTTLE_ADMIN)
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is not None
 
-        throttle.record_success("192.0.2.1")
+        throttle.record_success("192.0.2.1", THROTTLE_ADMIN)
 
-        assert throttle.retry_after("192.0.2.1") is None
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is None
         for _ in range(LOGIN_FAILURE_LIMIT - 1):
-            throttle.record_failure("192.0.2.1")
-        assert throttle.retry_after("192.0.2.1") is None
-        throttle.record_success("198.51.100.9")
+            throttle.record_failure("192.0.2.1", THROTTLE_ADMIN)
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is None
+        throttle.record_success("198.51.100.9", THROTTLE_ADMIN)
+
+    def test_success_clears_only_its_own_kind(self, clock) -> None:
+        """
+        What it does: Fails five admin and five member logins, then succeeds as a member.
+        Purpose: A member success leaves the admin count intact, and the reverse.
+        """
+        throttle = LoginThrottle(clock)
+        for _ in range(LOGIN_FAILURE_LIMIT):
+            throttle.record_failure("192.0.2.1", THROTTLE_ADMIN)
+            throttle.record_failure("192.0.2.1", THROTTLE_MEMBER)
+
+        throttle.record_success("192.0.2.1", THROTTLE_MEMBER)
+
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is not None
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is None
+        for _ in range(LOGIN_FAILURE_LIMIT):
+            throttle.record_failure("192.0.2.1", THROTTLE_MEMBER)
+        throttle.record_success("192.0.2.1", THROTTLE_ADMIN)
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is None
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is not None
+
+    def test_kinds_count_separately(self, clock) -> None:
+        """
+        What it does: Fails five member logins, then checks the admin kind, and the reverse.
+        Purpose: One kind's failures never block the other kind.
+        """
+        throttle = LoginThrottle(clock)
+        for _ in range(LOGIN_FAILURE_LIMIT):
+            throttle.record_failure("192.0.2.1", THROTTLE_MEMBER)
+            throttle.record_failure("192.0.2.2", THROTTLE_ADMIN)
+
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is None
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is not None
+        assert throttle.retry_after("192.0.2.2", THROTTLE_MEMBER) is None
+        assert throttle.retry_after("192.0.2.2", THROTTLE_ADMIN) is not None
+
+    @pytest.mark.parametrize("kind", ["", "Admin", "invite", None])
+    def test_unknown_kind_rejected(self, clock, kind) -> None:
+        """
+        What it does: Calls every method with a kind that is not a throttle kind.
+        Purpose: ValueError, so a typo cannot create an unthrottled bucket.
+        """
+        throttle = LoginThrottle(clock)
+        for call in (throttle.retry_after, throttle.record_failure, throttle.record_success):
+            with pytest.raises(ValueError):
+                call("192.0.2.1", kind)
+        assert len(throttle) == 0
 
     def test_ips_are_independent(self, clock) -> None:
         """
@@ -371,29 +420,31 @@ class TestLoginThrottle:
         """
         throttle = LoginThrottle(clock)
         for _ in range(LOGIN_FAILURE_LIMIT):
-            throttle.record_failure("192.0.2.1")
-        throttle.record_failure("198.51.100.7")
+            throttle.record_failure("192.0.2.1", THROTTLE_ADMIN)
+        throttle.record_failure("198.51.100.7", THROTTLE_ADMIN)
 
-        assert throttle.retry_after("192.0.2.1") is not None
-        assert throttle.retry_after("192.0.2.2") is None
-        assert throttle.retry_after("198.51.100.7") is None
+        assert throttle.retry_after("192.0.2.1", THROTTLE_ADMIN) is not None
+        assert throttle.retry_after("192.0.2.2", THROTTLE_ADMIN) is None
+        assert throttle.retry_after("198.51.100.7", THROTTLE_ADMIN) is None
 
     def test_tracking_is_bounded(self, clock) -> None:
         """
-        What it does: Blocks one IP, then fails once from THROTTLE_MAX_IPS other IPs.
-        Purpose: At most THROTTLE_MAX_IPS IPs are tracked; the oldest go first.
+        What it does: Blocks one IP, then fails once from THROTTLE_MAX_IPS other (kind, IP) entries.
+        Purpose: At most THROTTLE_MAX_IPS entries are tracked; the oldest go first.
         """
         throttle = LoginThrottle(clock)
         for _ in range(LOGIN_FAILURE_LIMIT):
-            throttle.record_failure("203.0.113.9")
-        for index in range(THROTTLE_MAX_IPS):
-            throttle.record_failure(f"10.{index // 65536}.{index // 256 % 256}.{index % 256}")
+            throttle.record_failure("203.0.113.9", THROTTLE_ADMIN)
+        for index in range(THROTTLE_MAX_IPS // 2):
+            ip = f"10.{index // 65536}.{index // 256 % 256}.{index % 256}"
+            throttle.record_failure(ip, THROTTLE_ADMIN)
+            throttle.record_failure(ip, THROTTLE_MEMBER)
 
         assert len(throttle) == THROTTLE_MAX_IPS
-        assert throttle.retry_after("203.0.113.9") is None
+        assert throttle.retry_after("203.0.113.9", THROTTLE_ADMIN) is None
         for _ in range(LOGIN_FAILURE_LIMIT - 1):
-            throttle.record_failure("10.0.0.0")
-        assert throttle.retry_after("10.0.0.0") is not None
+            throttle.record_failure("10.0.0.0", THROTTLE_MEMBER)
+        assert throttle.retry_after("10.0.0.0", THROTTLE_MEMBER) is not None
         assert len(throttle) == THROTTLE_MAX_IPS
 
 
@@ -432,42 +483,35 @@ def _request(
 class TestHelpers:
     """client_ip, is_secure_request and verify_admin_secret."""
 
-    def test_client_ip_ignores_forwarded_for_unless_behind_proxy(self, tmp_path) -> None:
+    @pytest.mark.parametrize("allow_plain_http", [False, True], ids=["direct", "proxied"])
+    def test_client_ip_is_the_asgi_client(self, tmp_path, allow_plain_http) -> None:
         """
         What it does: Sends X-Forwarded-For with allow_plain_http off and on.
-        Purpose: The header is trusted only behind a TLS proxy, right-most entry.
+        Purpose: client_ip never parses the header; uvicorn alone applies it
+                 (main.uvicorn_options), so forged values cannot pick the throttle key.
         """
-        direct = PlatformSettings.for_tests(tmp_path)
-        proxied = PlatformSettings.for_tests(tmp_path, allow_plain_http=True)
+        settings = PlatformSettings.for_tests(tmp_path, allow_plain_http=allow_plain_http)
         forwarded = _request([("X-Forwarded-For", "203.0.113.5, 198.51.100.2")])
-
-        assert client_ip(forwarded, direct) == "192.0.2.10"
-        assert client_ip(forwarded, proxied) == "198.51.100.2"
-        repeated = _request(
-            [("X-Forwarded-For", "203.0.113.5"), ("X-Forwarded-For", " 198.51.100.3 , ")]
+        loopback = _request(
+            [("X-Forwarded-For", "203.0.113.5")], client=("127.0.0.1", 50000)
         )
-        assert client_ip(repeated, proxied) == "198.51.100.3"
-        assert client_ip(_request([("X-Forwarded-For", " , ")]), proxied) == "192.0.2.10"
-        assert client_ip(_request(), proxied) == "192.0.2.10"
-        assert client_ip(_request(client=None), direct) == "unknown"
-        assert client_ip(_request(client=None), proxied) == "unknown"
 
-    def test_is_secure_request_trusts_forwarded_proto_only_behind_proxy(
-        self, tmp_path
-    ) -> None:
-        """
-        What it does: Checks https, http and X-Forwarded-Proto with allow_plain_http off and on.
-        Purpose: The forwarded scheme counts only behind a TLS proxy.
-        """
-        direct = PlatformSettings.for_tests(tmp_path)
-        proxied = PlatformSettings.for_tests(tmp_path, allow_plain_http=True)
-        forwarded = _request([("X-Forwarded-Proto", "https")])
+        assert client_ip(forwarded, settings) == "192.0.2.10"
+        assert client_ip(loopback, settings) == "127.0.0.1"
+        assert client_ip(_request(client=None), settings) == "unknown"
 
-        assert is_secure_request(_request(scheme="https"), direct) is True
-        assert is_secure_request(_request(), direct) is False
-        assert is_secure_request(forwarded, direct) is False
-        assert is_secure_request(forwarded, proxied) is True
-        assert is_secure_request(_request([("X-Forwarded-Proto", "http")]), proxied) is False
+    @pytest.mark.parametrize("allow_plain_http", [False, True], ids=["direct", "proxied"])
+    def test_is_secure_request_is_the_asgi_scheme(self, tmp_path, allow_plain_http) -> None:
+        """
+        What it does: Checks https, http and http with X-Forwarded-Proto: https.
+        Purpose: Only the request scheme counts; uvicorn alone applies X-Forwarded-Proto.
+        """
+        settings = PlatformSettings.for_tests(tmp_path, allow_plain_http=allow_plain_http)
+        forwarded = _request([("X-Forwarded-Proto", "https")], client=("127.0.0.1", 50000))
+
+        assert is_secure_request(_request(scheme="https"), settings) is True
+        assert is_secure_request(_request(), settings) is False
+        assert is_secure_request(forwarded, settings) is False
 
     def test_verify_admin_secret_cases(self, tmp_path) -> None:
         """
