@@ -27,7 +27,7 @@ Loads environment variables and provides typed access to them.
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, MutableMapping, Optional
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -119,6 +119,57 @@ PROXY_API_KEY: str = os.getenv("PROXY_API_KEY", "my-super-secret-password-123")
 #   VPN_PROXY_URL=http://user:password@proxy.company.com:8080
 #   VPN_PROXY_URL=192.168.1.100:8080  (defaults to http://)
 VPN_PROXY_URL: str = os.getenv("VPN_PROXY_URL", "")
+
+
+# Hosts that must never go through the VPN proxy (the gateway's own address).
+_PROXY_BYPASS_LOCAL_HOSTS = ("127.0.0.1", "localhost")
+
+
+def apply_vpn_proxy_environment(
+    proxy_url: str, environ: Optional[MutableMapping[str, str]] = None
+) -> Optional[str]:
+    """
+    Route outbound httpx traffic through VPN_PROXY_URL via proxy environment variables.
+
+    httpx reads proxies from the environment through urllib's ``getproxies()``,
+    which prefers lowercase variables (``https_proxy``) over uppercase ones. Both
+    spellings are therefore set, so a proxy variable already present (for example
+    one Docker Desktop injects) cannot replace VPN_PROXY_URL. The no-proxy list
+    keeps every host from ``NO_PROXY`` and ``no_proxy`` and adds localhost.
+
+    Must run before any httpx client is created.
+
+    Args:
+        proxy_url: VPN_PROXY_URL value; a missing scheme means ``http://``.
+        environ: Environment to update (default ``os.environ``).
+
+    Returns:
+        The proxy URL that was applied, or None when ``proxy_url`` is empty (the
+        environment is then left untouched).
+    """
+    if not proxy_url:
+        return None
+    env = os.environ if environ is None else environ
+    url = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+
+    no_proxy_hosts: List[str] = []
+    for key in ("NO_PROXY", "no_proxy"):
+        for host in env.get(key, "").split(","):
+            host = host.strip()
+            if host and host not in no_proxy_hosts:
+                no_proxy_hosts.append(host)
+    for host in _PROXY_BYPASS_LOCAL_HOSTS:
+        if host not in no_proxy_hosts:
+            no_proxy_hosts.append(host)
+    no_proxy = ",".join(no_proxy_hosts)
+
+    # On Windows os.environ keys are case-insensitive, so each pair is one variable.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        env[name] = url
+        env[name.lower()] = url
+    env["NO_PROXY"] = no_proxy
+    env["no_proxy"] = no_proxy
+    return url
 
 # ==================================================================================================
 # TLS / Extra CA trust (process-scoped)

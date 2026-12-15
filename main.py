@@ -79,6 +79,7 @@ from kiro.config import (
     HIDDEN_FROM_LIST,
     FALLBACK_MODELS,
     VPN_PROXY_URL,
+    apply_vpn_proxy_environment,
     ACCOUNT_SYSTEM,
     ACCOUNTS_CONFIG_FILE,
     ACCOUNTS_STATE_FILE,
@@ -193,24 +194,9 @@ setup_logging_intercept()
 # Must be set BEFORE creating any httpx clients (including in lifespan)
 # httpx automatically picks up HTTP_PROXY, HTTPS_PROXY, ALL_PROXY from environment
 
-if VPN_PROXY_URL:
-    # Normalize URL - add http:// if no scheme specified
-    proxy_url_with_scheme = VPN_PROXY_URL if "://" in VPN_PROXY_URL else f"http://{VPN_PROXY_URL}"
-    
-    # Set environment variables for httpx to pick up automatically
-    os.environ['HTTP_PROXY'] = proxy_url_with_scheme
-    os.environ['HTTPS_PROXY'] = proxy_url_with_scheme
-    os.environ['ALL_PROXY'] = proxy_url_with_scheme
-    
-    # Exclude localhost from proxy to avoid routing local requests through it
-    no_proxy_hosts = os.environ.get("NO_PROXY", "")
-    local_hosts = "127.0.0.1,localhost"
-    if no_proxy_hosts:
-        os.environ["NO_PROXY"] = f"{no_proxy_hosts},{local_hosts}"
-    else:
-        os.environ["NO_PROXY"] = local_hosts
-    
-    logger.info(f"Proxy configured: {proxy_url_with_scheme}")
+_applied_proxy_url = apply_vpn_proxy_environment(VPN_PROXY_URL)
+if _applied_proxy_url:
+    logger.info(f"Proxy configured: {_applied_proxy_url}")
     logger.debug(f"NO_PROXY: {os.environ['NO_PROXY']}")
 
 

@@ -308,3 +308,117 @@ def test_empty_vpn_proxy_url_does_not_set_variables(monkeypatch):
 
 
 print("VPN/Proxy tests loaded. Will verify proxy setup logic!")
+
+
+class TestApplyVpnProxyEnvironmentErrors:
+    """VPN_PROXY_URL wins over proxy variables already in the environment, in any case."""
+
+    VPN = "http://vpn.example:8080"
+
+    @staticmethod
+    def _effective(environ):
+        """Proxy settings httpx derives from an environment (it uses urllib's getproxies)."""
+        import urllib.request
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, environ, clear=True):
+            return urllib.request.getproxies()
+
+    def test_lowercase_proxy_variables_do_not_override_vpn_proxy(self):
+        """
+        What it does: Applies VPN_PROXY_URL where lowercase http(s)_proxy/all_proxy exist.
+        Purpose: urllib (and so httpx) prefers lowercase variables, so a proxy injected
+                 by Docker Desktop or the shell silently replaced VPN_PROXY_URL.
+        """
+        from kiro.config import apply_vpn_proxy_environment
+
+        environ = {
+            "http_proxy": "http://other.example:3128",
+            "https_proxy": "http://other.example:3128",
+            "all_proxy": "socks5://other.example:1080",
+        }
+        apply_vpn_proxy_environment(self.VPN, environ)
+
+        effective = self._effective(environ)
+        assert effective["http"] == self.VPN
+        assert effective["https"] == self.VPN
+        assert effective["all"] == self.VPN
+
+    def test_lowercase_no_proxy_keeps_its_hosts_and_gains_localhost(self):
+        """
+        What it does: Applies VPN_PROXY_URL where only lowercase no_proxy exists.
+        Purpose: the localhost exclusion was written to NO_PROXY only, which a
+                 lowercase no_proxy hides from httpx.
+        """
+        from kiro.config import apply_vpn_proxy_environment
+
+        environ = {"no_proxy": "internal.example"}
+        apply_vpn_proxy_environment(self.VPN, environ)
+
+        hosts = self._effective(environ)["no"].split(",")
+        assert "internal.example" in hosts
+        assert "127.0.0.1" in hosts and "localhost" in hosts
+
+    def test_both_no_proxy_spellings_are_merged_without_duplicates(self):
+        """What it does: NO_PROXY and no_proxy hosts are combined once, plus localhost."""
+        from kiro.config import apply_vpn_proxy_environment
+
+        environ = {"NO_PROXY": "a.example,localhost", "no_proxy": "b.example"}
+        apply_vpn_proxy_environment(self.VPN, environ)
+
+        hosts = self._effective(environ)["no"].split(",")
+        assert sorted(hosts) == sorted(["a.example", "b.example", "localhost", "127.0.0.1"])
+
+    def test_scheme_is_added_and_returned(self):
+        """What it does: a URL without a scheme gets http:// and the result is returned."""
+        from kiro.config import apply_vpn_proxy_environment
+
+        environ = {}
+        assert apply_vpn_proxy_environment("vpn.example:8080", environ) == "http://vpn.example:8080"
+        assert self._effective(environ)["https"] == "http://vpn.example:8080"
+
+    def test_empty_url_leaves_the_environment_untouched(self):
+        """What it does: no VPN_PROXY_URL means existing proxy variables stay as they are."""
+        from kiro.config import apply_vpn_proxy_environment
+
+        environ = {"https_proxy": "http://other.example:3128"}
+        assert apply_vpn_proxy_environment("", environ) is None
+        assert environ == {"https_proxy": "http://other.example:3128"}
+
+
+def test_main_applies_vpn_proxy_at_import(tmp_path):
+    """
+    What it does: Imports main in a clean subprocess with VPN_PROXY_URL and a lowercase proxy set.
+    Purpose: main.py applies the proxy at import time; this catches a broken wiring
+             (for example a missing import) that the in-process suite never executes,
+             because tests import main without VPN_PROXY_URL.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(repo_root),
+        "PYTHON_DOTENV_DISABLED": "1",
+        "PROXY_API_KEY": "test_proxy_key_12345",
+        "VPN_PROXY_URL": "vpn.example:8080",
+        "https_proxy": "http://other.example:3128",
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+    }
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+    code = (
+        "import urllib.request, main; "
+        "print('PROXY=' + str(urllib.request.getproxies().get('https')))"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "PROXY=http://vpn.example:8080" in result.stdout
