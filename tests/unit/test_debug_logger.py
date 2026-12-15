@@ -933,3 +933,152 @@ class TestDebugLoggerRuntimeMode:
 
             assert not debug_dir.exists()
             assert dbg_logger._request_body_buffer is None
+
+
+class TestDebugLoggerSwitchedOffMidRequest:
+    """
+    The admin turns debug logging off while a logged request is in flight
+    (fix round 1, finding 1): the capture must stop and be dropped, never kept
+    or written later.
+    """
+
+    @staticmethod
+    def _prepared(debug_dir, platform_runtime):
+        """
+        Start a request in "errors" mode with a buffered body and one captured line.
+
+        Returns:
+            The (fresh) DebugLogger with its capture sink installed.
+        """
+        from loguru import logger
+
+        platform_runtime.debug_mode.set(True, actor="admin")
+        dbg_logger = _make_logger(debug_dir)
+        dbg_logger.prepare_new_request()
+        dbg_logger.log_request_body(b'{"model": "test"}')
+        logger.info("line captured while on (test)")
+        assert dbg_logger._loguru_sink_id is not None
+        return dbg_logger
+
+    @pytest.mark.parametrize("end", ["discard_buffers", "flush_on_error"])
+    def test_request_ending_while_off_drops_the_capture(self, tmp_path, platform_runtime, end):
+        """
+        What it does: Prepares in "errors", switches logging off, logs 1000 lines,
+            then ends the request through discard_buffers() or flush_on_error().
+        Purpose: Nothing is captured while off (the buffer does not grow); the
+            request end removes the loguru sink, empties every buffer and writes
+            no file.
+        """
+        from loguru import logger
+
+        debug_dir = tmp_path / "debug_logs"
+        dbg_logger = self._prepared(debug_dir, platform_runtime)
+        sink_id = dbg_logger._loguru_sink_id
+        try:
+            platform_runtime.debug_mode.set(False, actor="admin")
+            size_at_off = len(dbg_logger._app_logs_buffer.getvalue())
+            for i in range(1000):
+                logger.info(f"line {i} while off (test)")
+            size_after_lines = len(dbg_logger._app_logs_buffer.getvalue())
+
+            if end == "discard_buffers":
+                dbg_logger.discard_buffers()
+            else:
+                dbg_logger.flush_on_error(500, "Upstream failure")
+
+            assert size_after_lines == size_at_off
+            assert dbg_logger._loguru_sink_id is None
+            assert dbg_logger._app_logs_buffer.getvalue() == ""
+            assert dbg_logger._request_body_buffer is None
+            with pytest.raises(ValueError):
+                logger.remove(sink_id)  # already gone
+            assert not debug_dir.exists()
+        finally:
+            dbg_logger._clear_buffers()
+
+    def test_lines_logged_while_off_never_reach_app_logs(self, tmp_path, platform_runtime):
+        """
+        What it does: Prepares in "errors", switches off, logs a line, switches
+            back on, logs another line, then the request fails.
+        Purpose: app_logs.txt holds the lines logged while on and none logged
+            while off.
+        """
+        from loguru import logger
+
+        debug_dir = tmp_path / "debug_logs"
+        dbg_logger = self._prepared(debug_dir, platform_runtime)
+        try:
+            platform_runtime.debug_mode.set(False, actor="admin")
+            logger.info("conversation-EXAMPLE logged while off (test)")
+            platform_runtime.debug_mode.set(True, actor="admin")
+            logger.info("line captured after on again (test)")
+
+            dbg_logger.flush_on_error(500, "Upstream failure")
+
+            app_logs = (debug_dir / "app_logs.txt").read_text(encoding="utf-8")
+            assert "line captured while on (test)" in app_logs
+            assert "line captured after on again (test)" in app_logs
+            assert "while off" not in app_logs
+        finally:
+            dbg_logger._clear_buffers()
+
+    def test_clear_buffers_tolerates_a_sink_removed_elsewhere(self, tmp_path, platform_runtime):
+        """
+        What it does: The capture sink is removed behind the logger's back
+            (for example by logger.remove() in main), then buffers are cleared twice.
+        Purpose: _clear_buffers() never raises and always resets the sink id.
+        """
+        from loguru import logger
+
+        dbg_logger = self._prepared(tmp_path / "debug_logs", platform_runtime)
+        logger.remove(dbg_logger._loguru_sink_id)
+
+        dbg_logger._clear_buffers()
+        dbg_logger._clear_buffers()
+
+        assert dbg_logger._loguru_sink_id is None
+
+
+class TestDebugLoggerCaptureHidesTracebackValues:
+    """Ruling R33: the capture sink prints traceback frames without variable values."""
+
+    def test_exception_in_app_logs_has_no_local_values(self, tmp_path):
+        """
+        What it does: Logs an exception raised in a frame whose local holds a
+            fictional invite token, then flushes on error.
+        Purpose: app_logs.txt has the traceback but not the token value.
+        """
+        from loguru import logger
+
+        debug_dir = tmp_path / "debug_logs"
+        with patch('kiro.debug_logger.DEBUG_MODE', 'errors'):
+            dbg_logger = _make_logger(debug_dir)
+            try:
+                dbg_logger.prepare_new_request()
+                dbg_logger.log_request_body(b'{"model": "test"}')
+                try:
+                    _lookup_invite(CAPTURE_TOKEN)
+                except RuntimeError:
+                    logger.exception("Invite lookup failed (test)")
+                dbg_logger.flush_on_error(500, "Invite lookup failed")
+            finally:
+                dbg_logger._clear_buffers()
+
+        app_logs = (debug_dir / "app_logs.txt").read_text(encoding="utf-8")
+        assert "Invite lookup failed (test)" in app_logs
+        assert "Traceback" in app_logs and "_lookup_invite" in app_logs
+        assert CAPTURE_TOKEN not in app_logs
+
+
+# A fictional one-time token; source lines in tracebacks show only its name
+CAPTURE_TOKEN = "tok-EXAMPLE-capture-0123456789"
+
+
+def _lookup_invite(invite_token):
+    """Raise from a frame whose source line references the token variable."""
+    _fail_store(invite_token)
+
+
+def _fail_store(token):
+    """Fail like a store error deep in a lookup."""
+    raise RuntimeError("store failed (test)")

@@ -36,7 +36,7 @@ import io
 import json
 import shutil
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 from loguru import logger
 
 from kiro.config import DEBUG_MODE, DEBUG_DIR
@@ -123,17 +123,58 @@ class DebugLogger:
     
     def _clear_app_logs_buffer(self):
         """Clears the application logs buffer and removes sink."""
-        # Remove sink from loguru
-        if self._loguru_sink_id is not None:
+        # Forget the sink id first, so it is reset even if removal fails
+        sink_id, self._loguru_sink_id = self._loguru_sink_id, None
+        if sink_id is not None:
             try:
-                logger.remove(self._loguru_sink_id)
+                logger.remove(sink_id)
             except ValueError:
-                # Sink already removed
+                # Sink already removed (for example by logger.remove() elsewhere)
                 pass
-            self._loguru_sink_id = None
         
         # Clear buffer
         self._app_logs_buffer = io.StringIO()
+
+    def _has_capture(self) -> bool:
+        """
+        Returns:
+            True when a capture sink, buffered data or a flush request exists.
+        """
+        return bool(
+            self._loguru_sink_id is not None
+            or self._request_body_buffer
+            or self._kiro_request_body_buffer
+            or self._raw_chunks_buffer
+            or self._modified_chunks_buffer
+            or self._app_logs_buffer.tell()
+            or self._flush_requested
+        )
+
+    def _drop_capture(self) -> None:
+        """
+        End a request while debug logging is off: remove the capture sink and
+        empty every buffer, writing nothing.
+
+        Debug logging can be switched off at runtime (the platform's Settings
+        page) while a request that started with it on is still running.
+        """
+        if not self._has_capture():
+            return
+        self._clear_buffers()
+        logger.debug("[DebugLogger] Debug logging is off; dropped this request's capture")
+
+    def _capture_filter(self, record: Dict[str, Any]) -> bool:
+        """
+        Loguru filter of the capture sink: keep records only while debug
+        logging is on, so nothing logged while it is switched off is captured.
+
+        Args:
+            record: The loguru record.
+
+        Returns:
+            Whether the record goes into the buffer.
+        """
+        return self._is_enabled()
     
     def _setup_app_logs_capture(self):
         """
@@ -148,12 +189,16 @@ class DebugLogger:
         
         # Add new sink to capture ALL logs
         # Format: time | level | module:function:line | message
+        # diagnose=False: tracebacks keep their frames but never print variable
+        # values, which can hold tokens, keys or cookies (Ruling R33).
         self._loguru_sink_id = logger.add(
             self._app_logs_buffer,
             format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} | {message}",
             level="DEBUG",  # Capture all levels from DEBUG and above
             colorize=False,  # No ANSI colors in file
-            # No filter - capture ALL logs during request processing
+            diagnose=False,
+            # Every module is captured, but only while debug logging is on
+            filter=self._capture_filter,
         )
 
     def prepare_new_request(self):
@@ -290,6 +335,8 @@ class DebugLogger:
             error_message: Error message (optional)
         """
         if not self._is_enabled():
+            # Switched off during the request: drop the capture, write nothing
+            self._drop_capture()
             return
         
         # In "all" mode data is already written, add error_info and app logs
@@ -389,10 +436,15 @@ class DebugLogger:
         response), the buffered artifacts are flushed to disk instead of being
         discarded, so the raw stream remains available for diagnosis.
         """
+        if not self._is_enabled():
+            # Switched off during the request: drop the capture, write nothing
+            self._drop_capture()
+            return
+
         # A forced-flush request overrides the normal discard-on-success path.
         # flush_on_error performs exactly the right file operations in both
         # "errors" (flush buffers) and "all" (write error_info + app logs) modes.
-        if self._flush_requested and self._is_enabled():
+        if self._flush_requested:
             self.flush_on_error(self._flush_status, self._flush_reason)
             self._reset_flush_request()
             return

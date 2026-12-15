@@ -118,16 +118,33 @@ from kiro.observability import ObservabilityMiddleware, install_request_id_loggi
 
 
 # --- Loguru Configuration ---
+# Line format of the gateway's log sink
+LOG_FORMAT = "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <magenta>{extra[request_id]}</magenta> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
+
+
+def add_log_sink(sink: Any, level: str) -> int:
+    """
+    Add a loguru sink with the gateway's log format.
+
+    diagnose=False: tracebacks keep their frames but never print variable
+    values, which can hold invite tokens, session cookies or API keys
+    (Ruling R33).
+
+    Args:
+        sink: Stream (or other loguru sink) to write to.
+        level: Minimum level.
+
+    Returns:
+        The loguru sink id.
+    """
+    return logger.add(sink, level=level, colorize=True, format=LOG_FORMAT, diagnose=False)
+
+
 logger.remove()
 # Install the request-id patcher and default BEFORE adding the sink, so the
 # format's {extra[request_id]} placeholder always resolves (full-link observability).
 install_request_id_logging()
-logger.add(
-    sys.stderr,
-    level=LOG_LEVEL,
-    colorize=True,
-    format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <magenta>{extra[request_id]}</magenta> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
-)
+add_log_sink(sys.stderr, LOG_LEVEL)
 
 
 class InterceptHandler(logging.Handler):

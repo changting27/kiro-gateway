@@ -914,3 +914,137 @@ class TestInterceptHandlerRedaction:
         lines = self._emit("uvicorn.error", "%s", ("/invite/tok-EXAMPLE-other",))
 
         assert lines == ["/invite/tok-EXAMPLE-other"]
+
+
+# A fictional one-time token; source lines in tracebacks show only its name
+TRACEBACK_TOKEN = "tok-EXAMPLE-traceback-0123456789"
+
+
+def _redeem_invite(invite_token):
+    """Raise from a frame whose source line references the token variable."""
+    _store_failure(invite_token)
+
+
+def _store_failure(token):
+    """Fail like a store error inside an invite lookup."""
+    raise RuntimeError("store failed (test)")
+
+
+class TestLogSinksHideTracebackValues:
+    """Ruling R33: gateway log sinks print traceback frames without variable values."""
+
+    @staticmethod
+    def _capture(fn):
+        """
+        Run fn with two extra sinks: one built by main.add_log_sink (the stderr
+        sink's configuration) and a control sink with loguru's default diagnose.
+
+        Returns:
+            (gateway sink output, control sink output).
+        """
+        import io
+
+        from loguru import logger
+
+        import main
+
+        gateway, control = io.StringIO(), io.StringIO()
+        gateway_id = main.add_log_sink(gateway, "DEBUG")
+        control_id = logger.add(control, level="DEBUG", diagnose=True, colorize=False)
+        try:
+            fn()
+        finally:
+            logger.remove(gateway_id)
+            logger.remove(control_id)
+        return gateway.getvalue(), control.getvalue()
+
+    def test_logger_exception_hides_local_values(self):
+        """
+        What it does: logger.exception() for an error raised in a frame holding a token.
+        Purpose: The gateway sink shows the traceback (frames kept) without the token;
+                 the control sink proves the frame would have leaked it.
+        """
+        from loguru import logger
+
+        def act():
+            try:
+                _redeem_invite(TRACEBACK_TOKEN)
+            except RuntimeError:
+                logger.exception("Invite redemption failed (test)")
+
+        gateway, control = self._capture(act)
+
+        assert TRACEBACK_TOKEN in control
+        assert "Invite redemption failed (test)" in gateway
+        assert "Traceback" in gateway and "_redeem_invite" in gateway
+        assert TRACEBACK_TOKEN not in gateway
+
+    def test_intercepted_uvicorn_error_hides_local_values(self):
+        """
+        What it does: uvicorn's "Exception in ASGI application" record with exc_info,
+                      forwarded through InterceptHandler.
+        Purpose: Same as for logger.exception: frames without the token value.
+        """
+        import logging
+
+        from main import InterceptHandler
+
+        def act():
+            try:
+                _redeem_invite(TRACEBACK_TOKEN)
+            except RuntimeError:
+                record = logging.LogRecord(
+                    "uvicorn.error", logging.ERROR, __file__, 1,
+                    "Exception in ASGI application\n", (), sys.exc_info(),
+                )
+                InterceptHandler().emit(record)
+
+        gateway, control = self._capture(act)
+
+        assert TRACEBACK_TOKEN in control
+        assert "Exception in ASGI application" in gateway and "_store_failure" in gateway
+        assert TRACEBACK_TOKEN not in gateway
+
+    @pytest.mark.parametrize("module_file", ["main.py", "kiro/debug_logger.py"])
+    def test_every_sink_passes_diagnose_false(self, module_file):
+        """
+        What it does: Parses the module and finds every logger.add(...) call.
+        Purpose: Each passes diagnose=False as a literal keyword, so no sink the
+                 gateway adds prints variable values in tracebacks.
+        """
+        import ast
+        from pathlib import Path
+
+        source = (Path(__file__).resolve().parents[2] / module_file).read_text(encoding="utf-8")
+        calls = [
+            node for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "logger"
+        ]
+
+        assert calls
+        for call in calls:
+            diagnose = [kw.value for kw in call.keywords if kw.arg == "diagnose"]
+            assert [getattr(value, "value", None) for value in diagnose] == [False], (
+                ast.unparse(call)
+            )
+            assert not [kw for kw in call.keywords if kw.arg is None], ast.unparse(call)
+
+    def test_no_other_module_adds_a_sink(self):
+        """
+        What it does: Greps kiro/ for logger.add( outside kiro/debug_logger.py.
+        Purpose: A new sink elsewhere would escape the diagnose check above.
+        """
+        from pathlib import Path
+
+        kiro_dir = Path(__file__).resolve().parents[2] / "kiro"
+        adders = sorted(
+            str(path.relative_to(kiro_dir.parent)).replace("\\", "/")
+            for path in kiro_dir.rglob("*.py")
+            if "logger.add(" in path.read_text(encoding="utf-8")
+        )
+
+        assert adders == ["kiro/debug_logger.py"]
