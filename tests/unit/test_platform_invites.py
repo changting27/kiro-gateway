@@ -39,6 +39,16 @@ async def setup(store):
     return now, InviteService(store, clock), members, member
 
 
+async def _active_keys(store, member_id: int) -> int:
+    """Count the member's non-revoked key rows."""
+    return await store.run(
+        lambda conn: conn.execute(
+            "SELECT COUNT(*) FROM member_keys WHERE member_id = ? AND revoked_at IS NULL",
+            (member_id,),
+        ).fetchone()[0]
+    )
+
+
 async def test_consume_once(setup) -> None:
     """
     What it does: Consumes a token twice.
@@ -143,7 +153,7 @@ async def test_redeem_issues_key(setup) -> None:
     assert await redeem_member_invite(invites, members, token) is None
 
 
-async def test_concurrent_redeem_issues_one_key(setup) -> None:
+async def test_concurrent_redeem_issues_one_key(setup, store) -> None:
     """
     What it does: Redeems one token twice at the same time.
     Purpose: Exactly one result, and the member has one active key.
@@ -157,7 +167,7 @@ async def test_concurrent_redeem_issues_one_key(setup) -> None:
     won = [r for r in results if r is not None]
     assert len(won) == 1
     assert members.resolve(won[0][1]) is not None
-    assert members.key_info(member.id) is not None
+    assert await _active_keys(store, member.id) == 1
 
 
 async def test_redeem_for_disabled_member_returns_none(setup) -> None:
@@ -172,3 +182,41 @@ async def test_redeem_for_disabled_member_returns_none(setup) -> None:
     assert members.key_info(member.id) is None
     await members.set_disabled(member.id, False, actor="admin")
     assert await redeem_member_invite(invites, members, token) is not None
+
+
+async def test_redeem_checks_db_row_not_cache(setup, store) -> None:
+    """
+    What it does: Disables the member in the DB only, so the cache is stale.
+    Purpose: Redeem returns None, issues no key, leaves the invite unused;
+    after re-enabling in the DB, redeem succeeds.
+    """
+    now, invites, members, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+    await store.run(
+        lambda conn: conn.execute(
+            "UPDATE members SET disabled_at = ? WHERE id = ?", (now[0], member.id)
+        )
+    )
+    assert members.get(member.id).disabled_at is None
+    assert await redeem_member_invite(invites, members, token) is None
+    assert await _active_keys(store, member.id) == 0
+    assert await invites.peek(token, "member") is not None
+    await store.run(
+        lambda conn: conn.execute("UPDATE members SET disabled_at = NULL WHERE id = ?", (member.id,))
+    )
+    assert await redeem_member_invite(invites, members, token) is not None
+    assert await _active_keys(store, member.id) == 1
+
+
+async def test_issue_key_refuses_missing_or_disabled_member(setup) -> None:
+    """
+    What it does: Issues keys for a disabled and an unknown member.
+    Purpose: PlatformInputError both times, no key stored.
+    """
+    _, _, members, member = setup
+    await members.set_disabled(member.id, True, actor="admin")
+    with pytest.raises(PlatformInputError):
+        await members.issue_key(member.id, actor="admin")
+    with pytest.raises(PlatformInputError):
+        await members.issue_key(999, actor="admin")
+    assert members.key_info(member.id) is None

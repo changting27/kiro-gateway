@@ -65,6 +65,10 @@ class Unset:
 UNSET = Unset()
 
 
+class _Rollback(Exception):
+    """Internal signal that a transaction must be abandoned without an error."""
+
+
 @dataclass(frozen=True)
 class Member:
     """A team member; allowance_credits None means unlimited."""
@@ -535,7 +539,7 @@ class MemberService:
     @staticmethod
     def _store_key(
         conn: sqlite3.Connection, member_id: int, key_hash: str, last4: str, now: float,
-        actor: str,
+        actor: str, require_enabled: bool = True,
     ) -> KeyInfo:
         """
         Revoke a member's active keys and insert a new one.
@@ -547,15 +551,21 @@ class MemberService:
             last4: Last 4 characters of the new key.
             now: Current time.
             actor: Audit actor.
+            require_enabled: Refuse a disabled member (checked on the DB row).
 
         Returns:
             Facts about the new key.
 
         Raises:
-            PlatformInputError: If the member is missing or the key is already in use.
+            PlatformInputError: If the member is missing or disabled, or the key is in use.
         """
-        if conn.execute("SELECT 1 FROM members WHERE id = ?", (member_id,)).fetchone() is None:
+        row = conn.execute(
+            "SELECT disabled_at FROM members WHERE id = ?", (member_id,)
+        ).fetchone()
+        if row is None:
             raise PlatformInputError("Member not found")
+        if require_enabled and row[0] is not None:
+            raise PlatformInputError("Member is disabled")
         conn.execute(
             "UPDATE member_keys SET revoked_at = ? WHERE member_id = ? AND revoked_at IS NULL",
             (now, member_id),
@@ -628,6 +638,53 @@ class MemberService:
         if not isinstance(plaintext, str) or not 0 < len(plaintext) <= MAX_KEY_LENGTH:
             raise PlatformInputError(f"Key must be 1 to {MAX_KEY_LENGTH} characters")
         await self._install_key(member_id, plaintext, actor)
+
+    async def issue_key_after(
+        self, claim: Callable[[sqlite3.Connection], Optional[int]]
+    ) -> Optional[Tuple[Member, str]]:
+        """
+        Claim something and issue a key for the resulting member in one transaction.
+
+        If the claim returns None, nothing is written. If the member is
+        missing or disabled, the transaction rolls back, so whatever the claim
+        consumed (such as an invite) stays unused.
+
+        Args:
+            claim: Runs inside the transaction; returns the member id, or None.
+
+        Returns:
+            (member, plaintext key), or None if the claim failed or the member
+            is missing or disabled.
+        """
+        key = KEY_PREFIX + secrets.token_urlsafe(32)
+        key_hash = self._hash(key)
+        now = self._clock()
+
+        def write(conn: sqlite3.Connection) -> Optional[Tuple[Member, KeyInfo]]:
+            member_id = claim(conn)
+            if member_id is None:
+                return None
+            row = conn.execute(
+                f"SELECT {_MEMBER_COLS} FROM members WHERE id = ?", (member_id,)
+            ).fetchone()
+            if row is None or row[6] is not None:
+                raise _Rollback()
+            info = self._store_key(
+                conn, member_id, key_hash, key[-4:], now, f"member:{member_id}"
+            )
+            return _member_from_row(row), info
+
+        try:
+            result = await self._store.run(write)
+        except _Rollback:
+            return None
+        if result is None:
+            return None
+        member, info = result
+        self._members[member.id] = member
+        self._index_key(info, key_hash)
+        logger.info(f"Key ending {info.last4} issued for member '{member.name}'")
+        return member, key
 
     async def revoke_keys(self, member_id: int, *, actor: str) -> int:
         """

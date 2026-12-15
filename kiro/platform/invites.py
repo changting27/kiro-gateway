@@ -219,10 +219,11 @@ async def redeem_member_invite(
     invites: InviteService, members: MemberService, token: str
 ) -> Optional[Tuple[Member, str]]:
     """
-    Redeem a member invite: consume it and issue the member's first key.
+    Redeem a member invite: consume it and issue the member's key atomically.
 
-    The member is checked before the invite is consumed, so an invite for a
-    disabled member stays unused.
+    Selecting the invite, checking the member on the DB row, marking the
+    invite used and issuing the key happen in one transaction. An invite for
+    a disabled or missing member stays unused.
 
     Args:
         invites: Invite service.
@@ -233,13 +234,25 @@ async def redeem_member_invite(
         (member, plaintext key), or None if the invite is not consumable or
         the member is missing or disabled.
     """
-    invite = await invites.peek(token, "member")
-    if invite is None:
+    token_hash = _safe_hash(token)
+    if token_hash is None:
         return None
-    member = members.get(invite.target_member_id)
-    if member is None or member.disabled_at is not None:
-        return None
-    if await invites.consume(token, "member") is None:
-        return None
-    key = await members.issue_key(member.id, actor=f"member:{member.id}")
-    return member, key
+    now = invites._clock()
+
+    def claim(conn: sqlite3.Connection) -> Optional[int]:
+        invite = InviteService._select(conn, token_hash, "member", now)
+        if invite is None:
+            return None
+        member = conn.execute(
+            "SELECT disabled_at FROM members WHERE id = ?", (invite.target_member_id,)
+        ).fetchone()
+        if member is None or member[0] is not None:
+            return None
+        cursor = conn.execute(
+            "UPDATE invites SET used_at = ? WHERE token_hash = ? AND kind = 'member' "
+            "AND used_at IS NULL AND expires_at > ?",
+            (now, token_hash, now),
+        )
+        return invite.target_member_id if cursor.rowcount == 1 else None
+
+    return await members.issue_key_after(claim)
