@@ -92,6 +92,7 @@ from kiro.auth import KiroAuthManager
 from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver
 from kiro.account_manager import AccountManager
+from kiro.log_redaction import redact_path
 from kiro.platform.routes_admin import router as platform_admin_router
 from kiro.platform.routes_member import (
     public_router as platform_public_router,
@@ -134,8 +135,13 @@ class InterceptHandler(logging.Handler):
     that use standard logging instead of loguru.
     
     Also filters out noisy shutdown-related exceptions (CancelledError, KeyboardInterrupt)
-    that are normal during Ctrl+C but uvicorn logs as ERROR.
+    that are normal during Ctrl+C but uvicorn logs as ERROR, and redacts one-time
+    invite/join tokens from uvicorn's access lines (kiro.log_redaction).
     """
+
+    # uvicorn's access record: args = (client_addr, method, full_path, http_version, status)
+    ACCESS_LOGGER = "uvicorn.access"
+    ACCESS_PATH_ARG = 2
     
     # Exceptions that are normal during shutdown and should not be logged as errors
     SHUTDOWN_EXCEPTIONS = (
@@ -144,7 +150,37 @@ class InterceptHandler(logging.Handler):
         "asyncio.exceptions.CancelledError",
     )
     
+    @classmethod
+    def _redact_access_path(cls, record: logging.LogRecord) -> None:
+        """
+        Redact the request path of a uvicorn access record in place.
+
+        Records of other loggers, and access records whose args are not the
+        access-line tuple, are left unchanged.
+
+        Args:
+            record: The record about to be formatted.
+        """
+        args = record.args
+        if (
+            record.name != cls.ACCESS_LOGGER
+            or not isinstance(args, tuple)
+            or len(args) <= cls.ACCESS_PATH_ARG
+            or not isinstance(args[cls.ACCESS_PATH_ARG], str)
+        ):
+            return
+        index = cls.ACCESS_PATH_ARG
+        record.args = args[:index] + (redact_path(args[index]),) + args[index + 1:]
+
     def emit(self, record: logging.LogRecord) -> None:
+        """
+        Forward one stdlib record to loguru.
+
+        Args:
+            record: The record.
+        """
+        self._redact_access_path(record)
+
         # Filter out shutdown-related exceptions that uvicorn logs as ERROR
         # These are normal during Ctrl+C and don't need to spam the console
         if record.exc_info:

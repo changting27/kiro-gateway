@@ -568,6 +568,48 @@ class TestObservabilityMiddleware:
         assert dict(start["headers"]).get(b"x-kiro-gateway-request-id") is None
         assert obs.registry.snapshot()["requests_total"] == 0
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [("/api/invite/tok-EXAMPLE-secret", "/api/invite/<redacted>"),
+         ("/api/join/tok-EXAMPLE-secret/flows/abc", "/api/join/<redacted>/flows/abc"),
+         ("/v1/messages", "/v1/messages")],
+    )
+    async def test_one_time_tokens_are_redacted_from_records(
+        self, tmp_path, monkeypatch, path, expected
+    ):
+        """
+        What it does: Ruling R29: a request whose path carries an invite or join token.
+        Purpose: The JSONL record shows the redacted path and the token reaches no
+                 log line (the [obs] summary has no path today; a later change that
+                 adds one is covered). Other paths are recorded unchanged.
+        """
+        from loguru import logger
+
+        monkeypatch.setattr(obs, "OBSERVABILITY_ENABLED", True)
+        monkeypatch.setattr(obs, "OBSERVABILITY_JSONL_ENABLED", True)
+        monkeypatch.setattr(obs, "OBSERVABILITY_LOG_DIR", str(tmp_path))
+
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 404, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        scope = {"type": "http", "method": "GET", "path": path, "headers": []}
+        lines = []
+        sink_id = logger.add(lambda m: lines.append(str(m)), level="INFO")
+        try:
+            await _drive(ObservabilityMiddleware(app), scope)
+        finally:
+            logger.remove(sink_id)
+
+        (jsonl,) = glob.glob(str(tmp_path / "requests-*.jsonl"))
+        record = json.loads(Path(jsonl).read_text(encoding="utf-8").strip())
+        summary = [line for line in lines if "[obs]" in line]
+        assert record["path"] == expected
+        assert len(summary) == 1
+        assert "tok-EXAMPLE-secret" not in Path(jsonl).read_text(encoding="utf-8")
+        assert not any("tok-EXAMPLE-secret" in line for line in lines)
+
 
 # ==================================================================================================
 # Prometheus exposition + /metrics endpoint

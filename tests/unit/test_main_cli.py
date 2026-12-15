@@ -630,3 +630,89 @@ class TestUvicornOptions:
             "allow_plain_http": "PLATFORM_ALLOW_PLAIN_HTTP",
         }
         assert [kw.arg for kw in run_call.keywords if kw.arg is not None] == []
+
+
+class TestInterceptHandlerRedaction:
+    """InterceptHandler keeps one-time tokens out of the uvicorn access log (Ruling R29)."""
+
+    @staticmethod
+    def _emit(name: str, msg: str, args: tuple) -> list:
+        """
+        Feed one stdlib record through InterceptHandler and capture loguru's output.
+
+        Args:
+            name: Logger name of the record.
+            msg: %-format string.
+            args: Format arguments.
+
+        Returns:
+            The captured messages.
+        """
+        import logging
+
+        from loguru import logger
+
+        from main import InterceptHandler
+
+        record = logging.LogRecord(name, logging.INFO, __file__, 1, msg, args, None)
+        lines = []
+        sink_id = logger.add(lambda m: lines.append(m.record["message"]), level="INFO")
+        try:
+            InterceptHandler().emit(record)
+        finally:
+            logger.remove(sink_id)
+        return lines
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [("/invite/tok-EXAMPLE-secret", "/invite/<redacted>"),
+         ("/api/join/tok-EXAMPLE-secret/flows/abc?x=1", "/api/join/<redacted>/flows/abc?x=1")],
+    )
+    def test_access_record_token_is_redacted(self, path, expected):
+        """
+        What it does: A record shaped like uvicorn's access line for a token path.
+        Purpose: The logged line carries the redacted path and never the token.
+        """
+        args = ("127.0.0.1:51234", "GET", path, "1.1", 200)
+
+        lines = self._emit("uvicorn.access", '%s - "%s %s HTTP/%s" %d', args)
+
+        assert lines == [f'127.0.0.1:51234 - "GET {expected} HTTP/1.1" 200']
+        assert "tok-EXAMPLE-secret" not in lines[0]
+
+    def test_access_record_for_other_paths_is_unchanged(self):
+        """
+        What it does: An access record for an API path.
+        Purpose: Ordinary access lines are logged exactly as uvicorn formats them.
+        """
+        args = ("127.0.0.1:51234", "POST", "/v1/messages", "1.1", 200)
+
+        lines = self._emit("uvicorn.access", '%s - "%s %s HTTP/%s" %d', args)
+
+        assert lines == ['127.0.0.1:51234 - "POST /v1/messages HTTP/1.1" 200']
+
+    @pytest.mark.parametrize(
+        "args", [(), ("only-one",), ("127.0.0.1:1", "GET", 42, "1.1", 200)],
+        ids=["no-args", "short", "non-str-path"],
+    )
+    def test_unexpected_access_record_shapes_do_not_raise(self, args):
+        """
+        What it does: uvicorn.access records whose args are not the access-line tuple.
+        Purpose: The handler logs them as before instead of raising.
+        """
+        msg = " ".join(["%s"] * len(args)) or "plain message"
+        if len(args) == 5:
+            msg = '%s - "%s %s HTTP/%s" %d'
+
+        lines = self._emit("uvicorn.access", msg, args)
+
+        assert len(lines) == 1
+
+    def test_other_loggers_are_untouched(self):
+        """
+        What it does: A uvicorn.error record whose arguments include a token path.
+        Purpose: Only uvicorn.access records are rewritten (the ruling's scope).
+        """
+        lines = self._emit("uvicorn.error", "%s", ("/invite/tok-EXAMPLE-other",))
+
+        assert lines == ["/invite/tok-EXAMPLE-other"]

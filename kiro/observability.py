@@ -67,6 +67,7 @@ from kiro.config import (
     OBSERVABILITY_JSONL_ENABLED,
     OBSERVABILITY_LOG_DIR,
 )
+from kiro.log_redaction import redact_path
 
 
 # ==================================================================================================
@@ -621,7 +622,8 @@ class ObservabilityMiddleware:
             request_id=rid,
             ts=datetime.now(timezone.utc).isoformat(),
             method=scope.get("method", ""),
-            path=scope.get("path", ""),
+            # One-time invite/join tokens never reach the log or the JSONL file
+            path=redact_path(scope.get("path", "")),
         )
         metrics.payload_bytes = _content_length(scope)
 
