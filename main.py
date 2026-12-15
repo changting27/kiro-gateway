@@ -83,6 +83,8 @@ from kiro.config import (
     ACCOUNT_SYSTEM,
     PLATFORM_ENABLED,
     PLATFORM_ALLOW_PLAIN_HTTP,
+    SSL_CERTFILE,
+    SSL_KEYFILE,
     ACCOUNTS_CONFIG_FILE,
     ACCOUNTS_STATE_FILE,
     _warn_timeout_configuration,
@@ -106,6 +108,7 @@ from kiro.platform.sessions import (
     require_metrics_access,
 )
 from kiro.platform.settings import PlatformSettings, validate_platform_settings
+from kiro.platform.team_mode import check_serving, team_mode_active
 from kiro.platform.ticket import PlatformMiddleware
 from kiro.routes_openai import router as openai_router
 from kiro.routes_anthropic import router as anthropic_router
@@ -446,7 +449,10 @@ async def lifespan(app: FastAPI):
                 for message in platform_errors:
                     logger.error(f"Platform configuration: {message}")
                 raise RuntimeError("Platform configuration is invalid")
-            platform_runtime = await start_platform(platform_settings)
+            # A non-loopback bind address implies team mode: debug logging starts off
+            platform_runtime = await start_platform(
+                platform_settings, team_mode=team_mode_active(platform_settings, SERVER_HOST)
+            )
         # --- end platform runtime ---
 
         # ==============================================================================
@@ -557,6 +563,8 @@ async def lifespan(app: FastAPI):
         await app.state.account_manager.load_credentials()
         if platform_runtime is not None:
             await platform_runtime.attach_pool(app.state.account_manager)
+            # Daily maintenance: DB snapshot, usage purge, web-session purge
+            platform_runtime.start_maintenance()
         await app.state.account_manager.load_state()
 
         # Store account_system flag
@@ -662,8 +670,9 @@ async def lifespan(app: FastAPI):
     await app.state.account_manager._save_state()
     logger.info("Final state saved")
 
-    # Deactivate and close the platform runtime
+    # Stop maintenance, then deactivate and close the platform runtime
     if platform_runtime is not None:
+        await platform_runtime.stop_maintenance()
         set_active_runtime(None)
         await platform_runtime.close()
     
@@ -676,21 +685,30 @@ async def lifespan(app: FastAPI):
 
 
 # --- FastAPI Application ---
+# With the team platform on, the interactive docs and the OpenAPI schema are
+# off (decided at import time); with it off, FastAPI's defaults apply.
+_DOCS_OPTIONS: Dict[str, Any] = (
+    {"docs_url": None, "redoc_url": None, "openapi_url": None} if PLATFORM_ENABLED else {}
+)
+
 app = FastAPI(
     title=APP_TITLE,
     description=APP_DESCRIPTION,
     version=APP_VERSION,
-    lifespan=lifespan
+    lifespan=lifespan,
+    **_DOCS_OPTIONS,
 )
 
 
 # --- CORS Middleware ---
 # Allow CORS for all origins to support browser clients
-# and tools that send preflight OPTIONS requests
+# and tools that send preflight OPTIONS requests. With the team platform on,
+# credentials are not allowed (decision 10): API clients send keys in headers
+# and are unaffected, but no other site can send the session cookie.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # Allow all origins
-    allow_credentials=True,
+    allow_credentials=not PLATFORM_ENABLED,
     allow_methods=["*"],  # Allow all methods (GET, POST, OPTIONS, etc.)
     allow_headers=["*"],  # Allow all headers
 )
@@ -733,19 +751,23 @@ app.include_router(openai_router)
 # Anthropic-compatible API: /v1/messages
 app.include_router(anthropic_router)
 
+# Team account platform routers are never listed in the OpenAPI schema
+# (include_in_schema=False), so /docs shows only the gateway API while the
+# platform is off; with it on, the docs are off entirely.
+
 # Team account platform: web sign-in and session endpoints (404 while the
 # platform is off).
-app.include_router(platform_web_router)
+app.include_router(platform_web_router, include_in_schema=False)
 
 # Team account platform: admin JSON API (admin session required; 404 while the
 # platform is off).
-app.include_router(platform_admin_router)
+app.include_router(platform_admin_router, include_in_schema=False)
 
 # Team account platform: member pages API (member session required), member
 # invite redemption and the account owner's join flow (404 while the platform
 # is off).
-app.include_router(platform_member_router)
-app.include_router(platform_public_router)
+app.include_router(platform_member_router, include_in_schema=False)
+app.include_router(platform_public_router, include_in_schema=False)
 
 # Observability: Prometheus metrics exposition at GET /metrics. Open while the
 # platform is off; with it on, only the admin (session or admin-secret Bearer).
@@ -888,7 +910,13 @@ def resolve_server_config(args: argparse.Namespace) -> tuple[str, int]:
 
 
 def uvicorn_options(
-    host: str, port: int, *, platform_enabled: bool, allow_plain_http: bool
+    host: str,
+    port: int,
+    *,
+    platform_enabled: bool,
+    allow_plain_http: bool,
+    ssl_certfile: str = "",
+    ssl_keyfile: str = "",
 ) -> Dict[str, Any]:
     """
     Build the keyword arguments for uvicorn.run().
@@ -899,11 +927,16 @@ def uvicorn_options(
     client could forge them and dodge the login throttle or fake https. With
     the platform off, uvicorn keeps its defaults, as before the platform.
 
+    The TLS certificate and key reach uvicorn only as a pair ("~" expanded),
+    with the platform on or off.
+
     Args:
         host: Address to bind.
         port: Port to bind.
         platform_enabled: Whether the team platform is on.
         allow_plain_http: Whether a TLS proxy runs in front (PLATFORM_ALLOW_PLAIN_HTTP).
+        ssl_certfile: SSL_CERTFILE, or "".
+        ssl_keyfile: SSL_KEYFILE, or "".
 
     Returns:
         Keyword arguments for uvicorn.run().
@@ -915,7 +948,36 @@ def uvicorn_options(
     }
     if platform_enabled:
         options["proxy_headers"] = allow_plain_http
+    if ssl_certfile and ssl_keyfile:
+        options["ssl_certfile"] = os.path.expanduser(ssl_certfile)
+        options["ssl_keyfile"] = os.path.expanduser(ssl_keyfile)
     return options
+
+
+def validate_serving(host: str, *, platform_enabled: bool, certfile: str, keyfile: str) -> None:
+    """
+    Refuse to serve the platform beyond this machine without TLS.
+
+    Runs the team-mode serving checks (kiro.platform.team_mode.check_serving)
+    when the platform is on; with it off, nothing is checked.
+
+    Args:
+        host: Resolved bind address.
+        platform_enabled: Whether the team platform is on.
+        certfile: SSL_CERTFILE, or "".
+        keyfile: SSL_KEYFILE, or "".
+
+    Raises:
+        SystemExit: With status 1 after logging each error.
+    """
+    if not platform_enabled:
+        return
+    errors = check_serving(PlatformSettings.from_config(), host, certfile, keyfile)
+    if not errors:
+        return
+    for message in errors:
+        logger.error(f"Platform serving check: {message}")
+    raise SystemExit(1)
 
 
 def _select_banner_glyphs(stream: Optional[TextIO] = None) -> Dict[str, str]:
@@ -949,7 +1011,9 @@ def _select_banner_glyphs(stream: Optional[TextIO] = None) -> Dict[str, str]:
     return BANNER_GLYPHS_UNICODE
 
 
-def print_startup_banner(host: str, port: int) -> None:
+def print_startup_banner(
+    host: str, port: int, *, platform_enabled: bool = False, tls: bool = False
+) -> None:
     """
     Print a startup banner with server information.
     
@@ -959,6 +1023,9 @@ def print_startup_banner(host: str, port: int) -> None:
     Args:
         host: Server host address
         port: Server port
+        platform_enabled: Whether the team platform is on: the admin and member
+            page URLs replace the API docs line (the docs are off).
+        tls: Whether uvicorn serves TLS itself (https URLs).
     """
     if sys.stdout is None:
         # pythonw.exe has no console streams. A cosmetic banner must not block
@@ -979,8 +1046,17 @@ def print_startup_banner(host: str, port: int) -> None:
 
     # Determine display URL
     display_host = "localhost" if host == "0.0.0.0" else host
-    url = f"http://{display_host}:{port}"
-    
+    scheme = "https" if tls else "http"
+    url = f"{scheme}://{display_host}:{port}"
+
+    if platform_enabled:
+        page_lines = [
+            f"  {DIM}Admin:         {url}/admin{RESET}",
+            f"  {DIM}Member:        {url}/me{RESET}",
+        ]
+    else:
+        page_lines = [f"  {DIM}API Docs:      {url}/docs{RESET}"]
+
     lines = [
         "",
         f"  {WHITE}{BOLD}{glyphs['logo']} {APP_TITLE} v{APP_VERSION}{RESET}",
@@ -988,7 +1064,7 @@ def print_startup_banner(host: str, port: int) -> None:
         f"  {WHITE}Server running at:{RESET}",
         f"  {GREEN}{BOLD}{glyphs['arrow']}  {url}{RESET}",
         "",
-        f"  {DIM}API Docs:      {url}/docs{RESET}",
+        *page_lines,
         f"  {DIM}Health Check:  {url}/health{RESET}",
         "",
         f"  {DIM}{rule}{RESET}",
@@ -1023,9 +1099,25 @@ if __name__ == "__main__":
     
     # Resolve final configuration with priority hierarchy
     final_host, final_port = resolve_server_config(args)
-    
+
+    # With the platform on, refuse to serve beyond this machine without TLS
+    validate_serving(
+        final_host, platform_enabled=PLATFORM_ENABLED, certfile=SSL_CERTFILE, keyfile=SSL_KEYFILE
+    )
+
+    # uvicorn imports this file again as the "main" module, whose lifespan reads
+    # SERVER_HOST from kiro.config to decide team mode; hand it the resolved host
+    # (a --host argument overrides the environment).
+    import kiro.config
+    kiro.config.SERVER_HOST = final_host
+
     # Print startup banner
-    print_startup_banner(final_host, final_port)
+    print_startup_banner(
+        final_host,
+        final_port,
+        platform_enabled=PLATFORM_ENABLED,
+        tls=bool(SSL_CERTFILE and SSL_KEYFILE),
+    )
     
     logger.info(f"Starting Uvicorn server on {final_host}:{final_port}...")
     
@@ -1037,5 +1129,7 @@ if __name__ == "__main__":
             final_port,
             platform_enabled=PLATFORM_ENABLED,
             allow_plain_http=PLATFORM_ALLOW_PLAIN_HTTP,
+            ssl_certfile=SSL_CERTFILE,
+            ssl_keyfile=SSL_KEYFILE,
         ),
     )

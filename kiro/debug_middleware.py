@@ -41,6 +41,7 @@ from starlette.responses import Response
 from loguru import logger
 
 from kiro.config import DEBUG_MODE
+from kiro.platform.team_mode import effective_debug_mode
 
 
 # API endpoints that should have debug logging enabled
@@ -50,6 +51,19 @@ LOGGED_ENDPOINTS = frozenset({
     "/v1/responses",         # OpenAI Responses endpoint (Codex CLI / IDE)
     "/v1/messages",          # Anthropic-compatible endpoint
 })
+
+
+def _mode() -> str:
+    """
+    The debug mode that applies now.
+
+    With the team platform running, its runtime switch decides (Settings
+    page); otherwise this module's DEBUG_MODE does.
+
+    Returns:
+        "off", "errors" or "all".
+    """
+    return effective_debug_mode(DEBUG_MODE)
 
 
 class DebugLoggerMiddleware(BaseHTTPMiddleware):
@@ -85,7 +99,7 @@ class DebugLoggerMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         
         # Skip if debug mode is disabled
-        if DEBUG_MODE == "off":
+        if _mode() == "off":
             return await call_next(request)
         
         # Import here to avoid circular imports and allow graceful degradation

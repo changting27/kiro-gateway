@@ -329,6 +329,69 @@ class TestPrintStartupBanner:
         assert "/health" in captured.out
 
 
+class TestPrintStartupBannerPlatform:
+    """The startup banner with the team platform on and with TLS."""
+
+    def test_banner_shows_platform_urls_and_https(self, capsys):
+        """
+        What it does: Prints the banner with the platform on and TLS configured.
+        Purpose: https:// URLs, the Admin and Member page URLs, and no API Docs line
+                 (the docs are off with the platform on); the health check stays.
+        """
+        from main import print_startup_banner
+
+        print_startup_banner("0.0.0.0", 8443, platform_enabled=True, tls=True)
+        out = capsys.readouterr().out
+
+        assert "https://localhost:8443" in out
+        assert "http://" not in out.replace("https://github.com", "")
+        assert "Admin:" in out and "https://localhost:8443/admin" in out
+        assert "Member:" in out and "https://localhost:8443/me" in out
+        assert "/docs" not in out and "API Docs" not in out
+        assert "https://localhost:8443/health" in out
+
+    def test_banner_platform_without_tls_uses_http(self, capsys):
+        """
+        What it does: Platform on, no TLS (loopback or behind a TLS proxy).
+        Purpose: http:// URLs with the platform page links and no docs line.
+        """
+        from main import print_startup_banner
+
+        print_startup_banner("127.0.0.1", 8000, platform_enabled=True, tls=False)
+        out = capsys.readouterr().out
+
+        assert "http://127.0.0.1:8000/admin" in out and "http://127.0.0.1:8000/me" in out
+        assert "API Docs" not in out
+
+    def test_banner_without_platform_unchanged(self, capsys):
+        """
+        What it does: Prints the banner with the defaults (platform off, no TLS).
+        Purpose: The pre-platform banner: http URL, API Docs and Health Check lines,
+                 and no Admin or Member line.
+        """
+        from main import print_startup_banner
+
+        print_startup_banner("0.0.0.0", 8000)
+        out = capsys.readouterr().out
+
+        assert "http://localhost:8000" in out
+        assert "API Docs:      http://localhost:8000/docs" in out
+        assert "Health Check:  http://localhost:8000/health" in out
+        assert "Admin:" not in out and "Member:" not in out
+
+    def test_banner_without_platform_with_tls_shows_https_docs(self, capsys):
+        """
+        What it does: Platform off with SSL_CERTFILE/SSL_KEYFILE set.
+        Purpose: TLS works without the platform too; the docs line stays.
+        """
+        from main import print_startup_banner
+
+        print_startup_banner("0.0.0.0", 8443, tls=True)
+        out = capsys.readouterr().out
+
+        assert "API Docs:      https://localhost:8443/docs" in out
+
+
 class TestPrintStartupBannerEncoding:
     """Tests that the startup banner never crashes on a non-UTF-8 output stream.
 
@@ -602,7 +665,8 @@ class TestUvicornOptions:
         """
         What it does: Parses main.py and finds the uvicorn.run call in the __main__ block.
         Purpose: The server is started with uvicorn_options(PLATFORM_ENABLED,
-                 PLATFORM_ALLOW_PLAIN_HTTP), not with hand-written keyword arguments.
+                 PLATFORM_ALLOW_PLAIN_HTTP, SSL_CERTFILE, SSL_KEYFILE), not with
+                 hand-written keyword arguments.
         """
         import ast
         from pathlib import Path
@@ -628,8 +692,142 @@ class TestUvicornOptions:
         assert named == {
             "platform_enabled": "PLATFORM_ENABLED",
             "allow_plain_http": "PLATFORM_ALLOW_PLAIN_HTTP",
+            "ssl_certfile": "SSL_CERTFILE",
+            "ssl_keyfile": "SSL_KEYFILE",
         }
         assert [kw.arg for kw in run_call.keywords if kw.arg is not None] == []
+
+    def test_tls_files_passed_only_when_both_are_set(self):
+        """
+        What it does: Ruling R26: builds the options with both, one or neither TLS file,
+                      with the platform on and off.
+        Purpose: ssl_certfile/ssl_keyfile reach uvicorn only as a pair ("~" expanded);
+                 a half-configured pair adds neither (check_serving names it).
+        """
+        import os
+
+        from main import uvicorn_options
+
+        for platform_enabled in (False, True):
+            both = uvicorn_options(
+                "0.0.0.0", 8443, platform_enabled=platform_enabled, allow_plain_http=False,
+                ssl_certfile="/workspace/tls/cert.pem", ssl_keyfile="~/tls/key.pem",
+            )
+            cert_only = uvicorn_options(
+                "0.0.0.0", 8443, platform_enabled=platform_enabled, allow_plain_http=False,
+                ssl_certfile="/workspace/tls/cert.pem", ssl_keyfile="",
+            )
+            key_only = uvicorn_options(
+                "0.0.0.0", 8443, platform_enabled=platform_enabled, allow_plain_http=False,
+                ssl_certfile="", ssl_keyfile="/workspace/tls/key.pem",
+            )
+
+            assert both["ssl_certfile"] == "/workspace/tls/cert.pem"
+            assert both["ssl_keyfile"] == os.path.expanduser("~/tls/key.pem")
+            assert not both["ssl_keyfile"].startswith("~")
+            for options in (cert_only, key_only):
+                assert "ssl_certfile" not in options and "ssl_keyfile" not in options
+
+
+class TestValidateServing:
+    """validate_serving(): the startup serving checks in the __main__ block."""
+
+    @staticmethod
+    def _platform_config(monkeypatch, tmp_path, *, team_mode=False, allow_plain_http=False):
+        """Point the platform settings at tmp_path with the given serving flags."""
+        import kiro.config
+
+        monkeypatch.setattr(kiro.config, "PLATFORM_DATA_DIR", str(tmp_path / "platform"))
+        monkeypatch.setattr(kiro.config, "PLATFORM_TEAM_MODE", team_mode)
+        monkeypatch.setattr(kiro.config, "PLATFORM_ALLOW_PLAIN_HTTP", allow_plain_http)
+        monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+
+    def test_platform_beyond_loopback_without_tls_exits(self, monkeypatch, tmp_path):
+        """
+        What it does: Platform on, bound to 0.0.0.0, no TLS and no declared TLS proxy.
+        Purpose: Each error is logged and startup exits with status 1 before uvicorn
+                 starts; the platform data directory is not created.
+        """
+        from loguru import logger
+
+        from main import validate_serving
+
+        self._platform_config(monkeypatch, tmp_path)
+        messages = []
+        sink_id = logger.add(lambda m: messages.append(str(m)), level="ERROR")
+        try:
+            with pytest.raises(SystemExit) as exit_info:
+                validate_serving("0.0.0.0", platform_enabled=True, certfile="", keyfile="")
+        finally:
+            logger.remove(sink_id)
+
+        assert exit_info.value.code == 1
+        assert any("without TLS" in m and "PLATFORM_ALLOW_PLAIN_HTTP" in m for m in messages)
+        assert not (tmp_path / "platform").exists()
+
+    def test_platform_with_tls_or_on_loopback_starts(self, monkeypatch, tmp_path):
+        """
+        What it does: Platform on with real TLS files on 0.0.0.0, and plain HTTP on loopback.
+        Purpose: Both pass the checks (no exit).
+        """
+        from main import validate_serving
+
+        self._platform_config(monkeypatch, tmp_path)
+        cert = tmp_path / "cert.pem"
+        key = tmp_path / "key.pem"
+        cert.write_text("EXAMPLE CERTIFICATE\n", encoding="utf-8")
+        key.write_text("EXAMPLE KEY\n", encoding="utf-8")
+
+        validate_serving("0.0.0.0", platform_enabled=True, certfile=str(cert), keyfile=str(key))
+        validate_serving("127.0.0.1", platform_enabled=True, certfile="", keyfile="")
+
+    def test_platform_off_skips_the_checks(self, monkeypatch, tmp_path):
+        """
+        What it does: Platform off, bound to 0.0.0.0 without TLS, FORWARDED_ALLOW_IPS=*.
+        Purpose: Behaviour with the platform off is unchanged: no check, no exit.
+        """
+        from main import validate_serving
+
+        self._platform_config(monkeypatch, tmp_path)
+        monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+
+        validate_serving("0.0.0.0", platform_enabled=False, certfile="cert.pem", keyfile="")
+
+    def test_entry_point_checks_before_serving(self):
+        """
+        What it does: Parses the __main__ block of main.py.
+        Purpose: validate_serving(final_host, PLATFORM_ENABLED, SSL_CERTFILE, SSL_KEYFILE)
+                 runs before the banner and uvicorn.run, and the resolved host is handed
+                 to kiro.config.SERVER_HOST (the app module that uvicorn imports reads it
+                 for the team-mode decision) before uvicorn.run.
+        """
+        import ast
+        from pathlib import Path
+
+        import main
+
+        tree = ast.parse(Path(main.__file__).read_text(encoding="utf-8"))
+        (main_block,) = [
+            node for node in tree.body
+            if isinstance(node, ast.If) and "__main__" in ast.unparse(node.test)
+        ]
+        source = [ast.unparse(statement) for statement in main_block.body]
+
+        def index_of(fragment: str) -> int:
+            matches = [i for i, line in enumerate(source) if fragment in line]
+            assert len(matches) == 1, (fragment, source)
+            return matches[0]
+
+        check = index_of("validate_serving(")
+        handoff = index_of("SERVER_HOST = final_host")
+        banner = index_of("print_startup_banner(")
+        run = index_of("uvicorn.run(")
+        assert source[check] == (
+            "validate_serving(final_host, platform_enabled=PLATFORM_ENABLED, "
+            "certfile=SSL_CERTFILE, keyfile=SSL_KEYFILE)"
+        )
+        assert index_of("resolve_server_config(") < check < banner < run
+        assert check < handoff < run
 
 
 class TestInterceptHandlerRedaction:

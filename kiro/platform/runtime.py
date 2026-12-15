@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 
 """
-Platform runtime: builds and owns the platform services.
+Platform runtime: builds and owns the platform services, and runs the daily
+maintenance (database snapshot, usage-row and web-session purges).
 
 No service created here may hold a loop-bound object (asyncio.Lock, Event or
 Task) after create(); those are created lazily on the running loop.
@@ -13,10 +14,11 @@ import math
 import sqlite3
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Set
+from typing import TYPE_CHECKING, Awaitable, Callable, Dict, Optional, Set
 
 from loguru import logger
 
+from kiro import config
 from kiro.observability import get_request_id
 from kiro.platform.accounts import AccountRegistry
 from kiro.platform.active import get_active_runtime, set_active_runtime
@@ -29,12 +31,15 @@ from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.sessions import LoginThrottle, SessionService
 from kiro.platform.settings import PlatformSettings
 from kiro.platform.store import PlatformStore, PlatformStoreError
+from kiro.platform.team_mode import DebugModeControl
 from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_tracking_available
+from kiro.platform.usage import purge_usage
 
 if TYPE_CHECKING:
     from kiro.account_manager import AccountManager
 
 __all__ = [
+    "MAINTENANCE_INTERVAL_SECONDS",
     "PlatformRuntime",
     "Rejection",
     "get_active_runtime",
@@ -53,6 +58,15 @@ TRACKING_UNAVAILABLE_MESSAGE = "Platform request tracking is unavailable."
 
 # OIDC error code that means the account's login was revoked or expired
 REAUTH_ERROR_CODE = "invalid_grant"
+
+# Seconds between two maintenance rounds; the first runs at startup. The
+# snapshot is written once per UTC day, so hourly rounds catch a new day soon.
+MAINTENANCE_INTERVAL_SECONDS = 3600
+
+SECONDS_PER_DAY = 86400
+
+# Errors one maintenance step logs and survives
+_MAINTENANCE_ERRORS = (sqlite3.Error, OSError, PlatformStoreError)
 
 
 @dataclass(frozen=True)
@@ -77,7 +91,8 @@ class PlatformRuntime:
     The platform services of one process.
 
     ``registry`` and ``device_flows`` are None until attach_pool() connects
-    the account pool.
+    the account pool. ``maintenance_sleep`` waits between maintenance rounds
+    (tests replace it).
     """
 
     settings: PlatformSettings
@@ -88,16 +103,26 @@ class PlatformRuntime:
     limiter: ConcurrencyLimiter
     sessions: SessionService
     throttle: LoginThrottle
+    debug_mode: DebugModeControl
     clock: Callable[[], float] = field(default=time.time)
+    maintenance_sleep: Callable[[float], Awaitable[None]] = field(
+        default=asyncio.sleep, repr=False
+    )
     registry: Optional[AccountRegistry] = None
     device_flows: Optional[DeviceFlowManager] = None
     # mark_reauth_needed tasks started by the auth-failure listener, until done
     _auth_tasks: Set["asyncio.Task[None]"] = field(default_factory=set, repr=False)
+    # The maintenance loop, from start_maintenance() until stop_maintenance()
+    _maintenance_task: Optional["asyncio.Task[None]"] = field(default=None, repr=False)
     _closed: bool = field(default=False, repr=False)
 
     @classmethod
     async def create(
-        cls, settings: PlatformSettings, clock: Callable[[], float] = time.time
+        cls,
+        settings: PlatformSettings,
+        clock: Callable[[], float] = time.time,
+        *,
+        team_mode: bool = False,
     ) -> "PlatformRuntime":
         """
         Open the store, build the services and create the bootstrap admin.
@@ -105,6 +130,8 @@ class PlatformRuntime:
         Args:
             settings: Platform settings.
             clock: Time source.
+            team_mode: Whether team mode is active (team_mode_active()); in
+                team mode debug logging starts off whatever DEBUG_MODE says.
 
         Returns:
             A ready runtime.
@@ -130,6 +157,7 @@ class PlatformRuntime:
             limiter=ConcurrencyLimiter(),
             sessions=SessionService(store, members, clock),
             throttle=LoginThrottle(clock),
+            debug_mode=DebugModeControl(config.DEBUG_MODE, team_mode),
             clock=clock,
         )
 
@@ -194,12 +222,99 @@ class PlatformRuntime:
         """
         return len(self._auth_tasks)
 
+    # --- Daily maintenance ---
+
+    def start_maintenance(self) -> None:
+        """
+        Start the maintenance loop on the running event loop: one round now,
+        then one every MAINTENANCE_INTERVAL_SECONDS. Does nothing while the
+        loop runs or after close().
+
+        Raises:
+            RuntimeError: When called outside a running event loop.
+        """
+        if self._closed or (
+            self._maintenance_task is not None and not self._maintenance_task.done()
+        ):
+            return
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(self._maintenance_loop(), name="platform-maintenance")
+        task.add_done_callback(self._maintenance_task_done)
+        self._maintenance_task = task
+        logger.info(
+            f"Platform maintenance started (every {MAINTENANCE_INTERVAL_SECONDS} s: "
+            f"snapshot, usage purge, session purge)"
+        )
+
+    async def stop_maintenance(self) -> None:
+        """
+        Cancel the maintenance loop and wait for it to end. Safe to call twice.
+        """
+        task, self._maintenance_task = self._maintenance_task, None
+        if task is None:
+            return
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        logger.debug("Platform maintenance stopped")
+
+    def _maintenance_task_done(self, task: "asyncio.Task[None]") -> None:
+        """
+        Log a maintenance loop that ended with an unexpected error.
+
+        Args:
+            task: The finished task.
+        """
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(f"Platform maintenance stopped after an unexpected error: {error!r}")
+
+    async def _maintenance_loop(self) -> None:
+        """
+        Run maintenance rounds until cancelled.
+        """
+        while True:
+            await self.run_maintenance()
+            await self.maintenance_sleep(MAINTENANCE_INTERVAL_SECONDS)
+
+    async def run_maintenance(self) -> None:
+        """
+        One maintenance round: snapshot the database (once per UTC day), delete
+        usage rows older than usage_retention_days and delete expired web
+        sessions. Each step logs its own database or file error and the next
+        step still runs; any other exception propagates.
+        """
+        now = self.clock()
+        day = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date()
+        try:
+            path = await self.store.snapshot(
+                self.settings.data_dir / "snapshots", self.settings.snapshot_keep, day
+            )
+        except _MAINTENANCE_ERRORS as exc:
+            logger.error(f"Platform maintenance: database snapshot failed: {exc}")
+        else:
+            if path is not None:
+                logger.info(f"Platform database snapshot written: {path.name}")
+
+        cutoff = now - self.settings.usage_retention_days * SECONDS_PER_DAY
+        try:
+            await purge_usage(self.store, older_than=cutoff)
+        except _MAINTENANCE_ERRORS as exc:
+            logger.error(f"Platform maintenance: usage purge failed: {exc}")
+
+        try:
+            await self.sessions.purge_expired()
+        except _MAINTENANCE_ERRORS as exc:
+            logger.error(f"Platform maintenance: web session purge failed: {exc}")
+
     async def close(self) -> None:
         """
-        Close the device flows, cancel pending listener tasks and close the
-        store. Safe to call twice.
+        Stop the maintenance loop, close the device flows, cancel pending
+        listener tasks and close the store. Safe to call twice.
         """
         self._closed = True
+        await self.stop_maintenance()
         if self.device_flows is not None:
             await self.device_flows.close()
         tasks = list(self._auth_tasks)
@@ -366,17 +481,20 @@ class PlatformRuntime:
                 self.limiter.release(ticket.member_id)
 
 
-async def start_platform(settings: PlatformSettings) -> PlatformRuntime:
+async def start_platform(
+    settings: PlatformSettings, *, team_mode: bool = False
+) -> PlatformRuntime:
     """
     Create the runtime, activate it and warn about a stale proxy key.
 
     Args:
         settings: Validated platform settings.
+        team_mode: Whether team mode is active (team_mode_active()).
 
     Returns:
         The active runtime.
     """
-    runtime = await PlatformRuntime.create(settings)
+    runtime = await PlatformRuntime.create(settings, team_mode=team_mode)
     set_active_runtime(runtime)
     if runtime.members.resolve(settings.proxy_api_key) is None and any(
         m.role == "admin" for m in runtime.members.list_members()

@@ -873,3 +873,63 @@ class TestDebugLoggerRequestFlush:
             assert error_info["status_code"] == 500
             assert error_info["error_message"] == "Upstream failure"
             assert dbg_logger._flush_requested is False
+
+
+class TestDebugLoggerRuntimeMode:
+    """
+    With the team platform on, the runtime's debug-mode switch (Settings page)
+    decides instead of the module-level DEBUG_MODE.
+    """
+
+    def test_runtime_debug_mode_overrides_module_value(self, tmp_path, platform_runtime):
+        """
+        What it does: Module DEBUG_MODE="all" with the runtime switch "off", then "errors".
+        Purpose: "off" writes nothing although the module says "all"; "errors"
+            buffers (no immediate write) and flushes the buffers on an error.
+        """
+        debug_dir = tmp_path / "debug_logs"
+        with patch('kiro.debug_logger.DEBUG_MODE', 'all'):
+            # Arrange: switch off
+            platform_runtime.debug_mode.set(False, actor="admin")
+            dbg_logger = _make_logger(debug_dir)
+
+            # Act
+            dbg_logger.prepare_new_request()
+            dbg_logger.log_request_body(b'{"secret": "conversation"}')
+            dbg_logger.flush_on_error(500, "Upstream failure")
+
+            # Assert: nothing on disk
+            assert not debug_dir.exists()
+
+            # Arrange: switch on (errors)
+            platform_runtime.debug_mode.set(True, actor="admin")
+
+            # Act
+            dbg_logger.prepare_new_request()
+            dbg_logger.log_request_body(b'{"model": "test"}')
+            buffered_only = not debug_dir.exists()
+            dbg_logger.flush_on_error(500, "Upstream failure")
+
+            # Assert
+            assert buffered_only
+            assert (debug_dir / "request_body.json").exists()
+            error_info = json.loads((debug_dir / "error_info.json").read_text())
+            assert error_info["status_code"] == 500
+
+    def test_runtime_errors_mode_discards_on_success(self, tmp_path, platform_runtime):
+        """
+        What it does: Module DEBUG_MODE="all", runtime "errors", a successful request.
+        Purpose: discard_buffers() follows the runtime value: no app_logs.txt is
+            written for a success (that would be "all" behaviour).
+        """
+        debug_dir = tmp_path / "debug_logs"
+        with patch('kiro.debug_logger.DEBUG_MODE', 'all'):
+            platform_runtime.debug_mode.set(True, actor="admin")
+            dbg_logger = _make_logger(debug_dir)
+
+            dbg_logger.prepare_new_request()
+            dbg_logger.log_request_body(b'{"model": "test"}')
+            dbg_logger.discard_buffers()
+
+            assert not debug_dir.exists()
+            assert dbg_logger._request_body_buffer is None

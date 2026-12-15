@@ -1472,7 +1472,8 @@ class TestOverviewAuditSettings:
         env.usage_row(alice.id, 1.25)
         env.usage_row(bob.id, 2.5)
         env.usage_row(carol.id, 9.0, ts=time.time() - 40 * DAY)
-        monkeypatch.setattr(config, "DEBUG_MODE", "off")
+        monkeypatch.setattr(config, "DEBUG_MODE", "all")  # ignored: the runtime decides
+        env.runtime.debug_mode.set(False, actor="admin")
         before = time.time()
 
         body = env.get("/overview").json()
@@ -1486,9 +1487,11 @@ class TestOverviewAuditSettings:
     def test_overview_without_pool(self, admin_session, monkeypatch) -> None:
         """
         What it does: Reads the overview with no account pool and debug logging on.
-        Purpose: 200 with zero accounts (not 503) and debug_logging true.
+        Purpose: 200 with zero accounts (not 503) and debug_logging true (the runtime
+        switch, not kiro.config.DEBUG_MODE).
         """
-        monkeypatch.setattr(config, "DEBUG_MODE", "errors")
+        monkeypatch.setattr(config, "DEBUG_MODE", "off")
+        admin_session.runtime.debug_mode.set(True, actor="admin")
 
         body = admin_session.get("/overview").json()
 
@@ -1546,13 +1549,15 @@ class TestOverviewAuditSettings:
 
     def test_settings_reports_data_dir_and_version(self, admin_session, monkeypatch) -> None:
         """
-        What it does: Reads settings with debug logging off and on.
-        Purpose: Data dir, version, team mode and TLS reported; debug_logging follows DEBUG_MODE.
+        What it does: Reads settings with the runtime debug switch off and on.
+        Purpose: Data dir, version, team mode and TLS reported; debug_logging follows
+        the runtime switch, not kiro.config.DEBUG_MODE; tls is false over plain http.
         """
         env = admin_session
-        monkeypatch.setattr(config, "DEBUG_MODE", "off")
-        off = env.get("/settings").json()
         monkeypatch.setattr(config, "DEBUG_MODE", "all")
+        env.runtime.debug_mode.set(False, actor="admin")
+        off = env.get("/settings").json()
+        env.runtime.debug_mode.set(True, actor="admin")
         on = env.get("/settings").json()
 
         assert off == {
@@ -1561,21 +1566,108 @@ class TestOverviewAuditSettings:
         }
         assert on["debug_logging"] is True
 
-    @pytest.mark.parametrize(
-        ("body", "code"),
-        [({"debug_logging": True}, "not_supported"), ({"debug_logging": "on"}, "invalid_input"),
-         ({"tls": True}, "invalid_input")],
-        ids=["valid", "text", "unknown-field"],
-    )
-    def test_patch_settings_not_supported_yet(self, admin_session, monkeypatch, body, code) -> None:
+    def test_settings_reports_tls_and_effective_team_mode(
+        self, clean_app, platform_runtime, test_client, monkeypatch
+    ) -> None:
         """
-        What it does: Changes settings before the runtime debug toggle exists (Task 10).
-        Purpose: 400 not_supported for a valid body, 400 invalid_input for an invalid one;
-        DEBUG_MODE is unchanged.
+        What it does: Reads settings over https while team mode is active through the
+        bind address (PLATFORM_TEAM_MODE itself is off).
+        Purpose: tls reflects the request scheme (direct TLS, or a declared TLS proxy
+        once uvicorn rewrote the scheme) and team_mode is the effective value.
         """
+        from kiro.platform.team_mode import DebugModeControl
+
+        monkeypatch.setattr(platform_runtime, "debug_mode", DebugModeControl("off", True))
+        with TestClient(clean_app, base_url="https://testserver") as client:
+            login = client.post(
+                "/api/login/admin", json={"secret": platform_runtime.settings.admin_secret}
+            )
+            body = client.get("/api/admin/settings").json()
+
+        assert login.status_code == 200, login.text
+        assert platform_runtime.settings.team_mode is False
+        assert (body["tls"], body["team_mode"]) == (True, True)
+
+    def test_patch_settings_toggles_debug_logging_with_audit(self, admin_session, monkeypatch) -> None:
+        """
+        What it does: Turns debug logging on, then off, through PATCH /settings.
+        Purpose: The runtime switch selects "errors" then "off"; each response is the
+        settings object; each change writes a settings.debug_mode audit row with
+        {"enabled": bool}; GET /overview follows; kiro.config.DEBUG_MODE is untouched.
+        """
+        env = admin_session
         monkeypatch.setattr(config, "DEBUG_MODE", "off")
 
-        response = admin_session.send("PATCH", "/settings", body)
+        on = env.send("PATCH", "/settings", {"debug_logging": True})
+        on_mode = env.runtime.debug_mode.current()
+        overview_on = env.get("/overview").json()["debug_logging"]
+        off = env.send("PATCH", "/settings", {"debug_logging": False})
+        off_mode = env.runtime.debug_mode.current()
+        events = env.run_sync(list_audit(env.runtime.store, limit=10))
 
-        _assert_error(response, 400, code)
+        assert on.status_code == 200, on.text
+        assert on.json() == {
+            "debug_logging": True, "data_dir": str(env.runtime.settings.data_dir),
+            "version": config.APP_VERSION, "team_mode": False, "tls": False,
+        }
+        assert (on_mode, overview_on) == ("errors", True)
+        assert off.status_code == 200 and off.json()["debug_logging"] is False
+        assert off_mode == "off"
+        toggles = [e for e in events if e.action == "settings.debug_mode"]
+        assert [(e.actor, e.detail) for e in reversed(toggles)] == [
+            ("admin", {"enabled": True}), ("admin", {"enabled": False}),
+        ]
         assert config.DEBUG_MODE == "off"
+
+    @pytest.mark.parametrize(
+        "body",
+        [{"debug_logging": "on"}, {"debug_logging": 1}, {"debug_logging": None}, {"tls": True},
+         {}, {"debug_logging": True, "tls": True}],
+        ids=["text", "int", "null", "unknown-field", "empty", "extra-field"],
+    )
+    def test_patch_settings_rejects_invalid_bodies(self, admin_session, body) -> None:
+        """
+        What it does: Sends malformed settings bodies.
+        Purpose: 400 invalid_input; the switch is unchanged and no audit row is written.
+        """
+        env = admin_session
+        env.runtime.debug_mode.set(False, actor="admin")
+
+        response = env.send("PATCH", "/settings", body)
+
+        _assert_error(response, 400, "invalid_input")
+        assert env.runtime.debug_mode.current() == "off"
+        assert "settings.debug_mode" not in env.audit_actions()
+
+    def test_patch_settings_without_csrf_changes_nothing(self, admin_session) -> None:
+        """
+        What it does: A valid body without the CSRF header.
+        Purpose: Refused before the switch changes; no audit row.
+        """
+        env = admin_session
+        env.runtime.debug_mode.set(False, actor="admin")
+
+        response = env.send("PATCH", "/settings", {"debug_logging": True}, csrf=False)
+
+        assert response.status_code == 403
+        assert env.runtime.debug_mode.current() == "off"
+        assert "settings.debug_mode" not in env.audit_actions()
+
+    def test_patch_settings_audit_failure_leaves_switch_unchanged(
+        self, admin_session, monkeypatch
+    ) -> None:
+        """
+        What it does: The audit write fails (the store raises sqlite3.Error).
+        Purpose: No unaudited change: the switch stays off and the request fails.
+        """
+        env = admin_session
+        env.runtime.debug_mode.set(False, actor="admin")
+
+        async def failing_run(fn: Any) -> Any:
+            raise sqlite3.OperationalError("database is locked (test)")
+
+        monkeypatch.setattr(env.runtime.store, "run", failing_run)
+        with pytest.raises(sqlite3.OperationalError):
+            env.send("PATCH", "/settings", {"debug_logging": True})
+
+        assert env.runtime.debug_mode.current() == "off"

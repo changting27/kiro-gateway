@@ -32,10 +32,11 @@ login_unavailable.
 
 import math
 import re
+import sqlite3
 from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from loguru import logger
 from pydantic import BaseModel, Field
 
@@ -49,7 +50,7 @@ from kiro.platform.accounts import (
     AccountRegistry,
     account_status,
 )
-from kiro.platform.audit import AuditEvent, list_audit
+from kiro.platform.audit import AuditEvent, list_audit, record_audit
 from kiro.platform.device_auth import (
     PURPOSE_ADMIN_ADD,
     PURPOSE_REAUTH,
@@ -70,6 +71,7 @@ from kiro.platform.route_helpers import (
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
     PlatformApiError,
+    is_secure_request,
     require_admin,
     require_admin_write,
     require_platform,
@@ -285,12 +287,15 @@ async def _start_flow(
         raise PlatformApiError(502, "login_unavailable", str(e)) from None
 
 
-def _debug_logging() -> bool:
+def _debug_logging(runtime: PlatformRuntime) -> bool:
     """
+    Args:
+        runtime: The platform runtime.
+
     Returns:
-        Whether debug logging is on now (read at call time).
+        Whether debug logging is on now (the runtime switch).
     """
-    return config.DEBUG_MODE != "off"
+    return runtime.debug_mode.current() != "off"
 
 
 def _parse_period(period: Optional[str], now: float) -> str:
@@ -480,20 +485,23 @@ def _audit_view(runtime: PlatformRuntime, event: AuditEvent) -> Dict[str, Any]:
     }
 
 
-def _settings_view(runtime: PlatformRuntime) -> Dict[str, Any]:
+def _settings_view(runtime: PlatformRuntime, request: Request) -> Dict[str, Any]:
     """
     Args:
         runtime: The platform runtime.
+        request: The request; its scheme tells whether the browser reached the
+            gateway over TLS (directly, or through a declared TLS proxy).
 
     Returns:
-        The settings object of the admin API.
+        The settings object of the admin API; team_mode is the effective value
+        (PLATFORM_TEAM_MODE or a non-loopback bind address).
     """
     return {
-        "debug_logging": _debug_logging(),
+        "debug_logging": _debug_logging(runtime),
         "data_dir": str(runtime.settings.data_dir),
         "version": config.APP_VERSION,
-        "team_mode": runtime.settings.team_mode,
-        "tls": False,
+        "team_mode": runtime.debug_mode.team_mode,
+        "tls": is_secure_request(request, runtime.settings),
     }
 
 
@@ -532,7 +540,7 @@ async def get_overview(runtime: PlatformRuntime = Depends(require_platform)) -> 
         "accounts_total": len(records),
         "credits_this_month": math.fsum(credits for _, credits in totals.values()),
         "active_members": len(totals),
-        "debug_logging": _debug_logging(),
+        "debug_logging": _debug_logging(runtime),
         "device_login_configured": runtime.settings.device_login_configured,
         "period": period,
         "resets_at": next_reset_at(now),
@@ -1116,32 +1124,46 @@ async def get_audit(
 
 
 @router.get("/settings", dependencies=[Depends(require_admin)])
-async def get_settings(runtime: PlatformRuntime = Depends(require_platform)) -> Dict[str, Any]:
+async def get_settings(
+    request: Request, runtime: PlatformRuntime = Depends(require_platform)
+) -> Dict[str, Any]:
     """
     Args:
+        request: The request.
         runtime: The platform runtime.
 
     Returns:
         {"debug_logging", "data_dir", "version", "team_mode", "tls"}.
     """
-    return _settings_view(runtime)
+    return _settings_view(runtime, request)
 
 
 @router.patch("/settings", dependencies=[Depends(require_admin_write)])
-async def update_settings(body: SettingsBody) -> Dict[str, Any]:
+async def update_settings(
+    body: SettingsBody, request: Request, runtime: PlatformRuntime = Depends(require_platform)
+) -> Dict[str, Any]:
     """
-    Change settings. The runtime debug-logging switch does not exist yet, so
-    a valid body is refused.
+    Turn debug logging on ("errors") or off until the next restart.
+
+    The audit row is written first, so the switch never changes unrecorded.
 
     Args:
         body: {"debug_logging": bool}.
+        request: The request.
+        runtime: The platform runtime.
 
     Returns:
-        Never returns normally yet.
+        The settings object.
 
     Raises:
-        PlatformApiError: 400 not_supported.
+        sqlite3.Error: If the audit row cannot be written; the switch is unchanged.
     """
-    raise PlatformApiError(
-        400, "not_supported", "Changing debug logging at runtime is not supported yet."
-    )
+    enabled = body.debug_logging
+    now = runtime.clock()
+
+    def write(conn: sqlite3.Connection) -> None:
+        record_audit(conn, now, ADMIN_ACTOR, "settings.debug_mode", None, {"enabled": enabled})
+
+    await runtime.store.run(write)
+    runtime.debug_mode.set(enabled, actor=ADMIN_ACTOR)
+    return _settings_view(runtime, request)

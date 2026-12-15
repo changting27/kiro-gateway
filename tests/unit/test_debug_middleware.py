@@ -424,3 +424,33 @@ class TestLoggedEndpointsConstant:
         
         print(f"LOGGED_ENDPOINTS type: {type(LOGGED_ENDPOINTS)}")
         assert isinstance(LOGGED_ENDPOINTS, frozenset)
+
+
+class TestDebugLoggerMiddlewareRuntimeMode:
+    """The runtime's debug-mode switch decides while the team platform runs."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("runtime_on", "prepared"), [(False, False), (True, True)])
+    async def test_runtime_debug_mode_overrides_module_value(
+        self, platform_runtime, runtime_on, prepared
+    ):
+        """
+        What it does: Module DEBUG_MODE="all" with the runtime switch off, then on.
+        Purpose: Switch off: the middleware skips debug logging although the module
+            says "all". Switch on ("errors"): it prepares the request as usual.
+        """
+        with patch('kiro.debug_middleware.DEBUG_MODE', 'all'):
+            from kiro.debug_middleware import DebugLoggerMiddleware
+
+            platform_runtime.debug_mode.set(runtime_on, actor="admin")
+            middleware = DebugLoggerMiddleware(app=MagicMock())
+            mock_request = MagicMock(spec=Request)
+            mock_request.url.path = "/v1/messages"
+            mock_request.body = AsyncMock(return_value=b'{"test": "data"}')
+            mock_call_next = AsyncMock(return_value=MagicMock(spec=Response))
+
+            with patch('kiro.debug_logger.debug_logger') as mock_logger:
+                await middleware.dispatch(mock_request, mock_call_next)
+
+            assert mock_logger.prepare_new_request.called is prepared
+            mock_call_next.assert_called_once()

@@ -1422,10 +1422,10 @@ class TestLifespanPlatform:
         started = []
         real_start = main.start_platform
 
-        async def start(settings):
+        async def start(settings, **kwargs):
             if failure == "start_platform":
                 raise RuntimeError("forced start_platform failure")
-            runtime = await real_start(settings)
+            runtime = await real_start(settings, **kwargs)
             started.append(runtime)
             return runtime
 
@@ -1492,3 +1492,285 @@ class TestLifespanPlatform:
                     pass
 
         assert calls == ([{"min_accounts": 0}] if platform else [{}])
+
+    @pytest.mark.asyncio
+    async def test_maintenance_started_and_stopped(self, tmp_path, monkeypatch):
+        """
+        What it does: Records the maintenance and shutdown calls of a platform lifespan.
+        Purpose: Maintenance starts after the pool is attached (before accounts are
+        initialized) and stops before the runtime is closed.
+        """
+        from kiro.platform.runtime import PlatformRuntime
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        calls = []
+        real_attach = PlatformRuntime.attach_pool
+        real_close = PlatformRuntime.close
+
+        async def attach(runtime, manager):
+            await real_attach(runtime, manager)
+            calls.append("attach_pool")
+
+        def start(runtime):
+            calls.append("start_maintenance")
+
+        async def stop(runtime):
+            calls.append("stop_maintenance")
+
+        async def close(runtime):
+            calls.append("close")
+            await real_close(runtime)
+
+        class Recording(_PlatformMockAccountManager):
+            async def _initialize_account(self, account_id):
+                calls.append("initialize")
+                return True
+
+        monkeypatch.setattr(PlatformRuntime, "attach_pool", attach)
+        monkeypatch.setattr(PlatformRuntime, "start_maintenance", start)
+        monkeypatch.setattr(PlatformRuntime, "stop_maintenance", stop)
+        monkeypatch.setattr(PlatformRuntime, "close", close)
+        with patch("main.AccountManager", Recording):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    calls.append("serving")
+
+        # close() stops maintenance again itself (idempotent), hence the last entry
+        assert calls == [
+            "attach_pool", "start_maintenance", "initialize", "serving",
+            "stop_maintenance", "close", "stop_maintenance",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_maintenance_runs_during_a_real_lifespan(self, tmp_path, monkeypatch):
+        """
+        What it does: Runs a platform lifespan with the real maintenance task.
+        Purpose: The first round writes today's snapshot while serving, and the task
+        is gone (cancelled) after shutdown.
+        """
+        from kiro.platform.active import get_active_runtime
+        from kiro.platform.runtime import PlatformRuntime
+
+        data_dir = self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        first_round = asyncio.Event()
+        real_round = PlatformRuntime.run_maintenance
+
+        async def run_maintenance(runtime):
+            await real_round(runtime)
+            first_round.set()
+
+        monkeypatch.setattr(PlatformRuntime, "run_maintenance", run_maintenance)
+        with patch("main.AccountManager", _PlatformMockAccountManager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    runtime = get_active_runtime()
+                    task = runtime._maintenance_task
+                    await asyncio.wait_for(first_round.wait(), timeout=10)
+
+        assert len(list((data_dir / "snapshots").glob("platform-*.db"))) == 1
+        assert task is not None and task.done()
+        assert runtime._maintenance_task is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("host", "team_mode", "expected"),
+        [("127.0.0.1", False, False), ("0.0.0.0", False, True), ("127.0.0.1", True, True)],
+        ids=["loopback", "beyond-loopback", "forced"],
+    )
+    async def test_runtime_gets_effective_team_mode(
+        self, tmp_path, monkeypatch, host, team_mode, expected
+    ):
+        """
+        What it does: Starts the platform with different bind hosts and PLATFORM_TEAM_MODE,
+        and DEBUG_MODE=all configured.
+        Purpose: The runtime's debug switch is built with team_mode_active(settings,
+        SERVER_HOST): in team mode debug logging starts off whatever DEBUG_MODE says.
+        """
+        import kiro.config
+        from kiro.platform.active import get_active_runtime
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        monkeypatch.setattr("main.SERVER_HOST", host)
+        monkeypatch.setattr(kiro.config, "PLATFORM_TEAM_MODE", team_mode)
+        monkeypatch.setattr(kiro.config, "DEBUG_MODE", "all")
+        with patch("main.AccountManager", _PlatformMockAccountManager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    control = get_active_runtime().debug_mode
+
+        assert control.team_mode is expected
+        assert control.current() == ("off" if expected else "all")
+
+
+# =============================================================================
+# Test Class: Docs, OpenAPI schema and CORS with the platform on and off
+# =============================================================================
+
+# Runs in a clean interpreter: imports main with PLATFORM_ENABLED=true (decided at
+# import time) and probes the app without starting its lifespan.
+_PLATFORM_ON_PROBE = r"""
+import json
+from fastapi.testclient import TestClient
+import main
+
+client = TestClient(main.app)
+health = client.get("/health")
+simple = client.get("/health", headers={"Origin": "https://app.example.com"})
+preflight = client.options(
+    "/v1/messages",
+    headers={
+        "Origin": "https://app.example.com",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "x-api-key",
+    },
+)
+print("PROBE=" + json.dumps({
+    "docs": client.get("/docs").status_code,
+    "redoc": client.get("/redoc").status_code,
+    "openapi": client.get("/openapi.json").status_code,
+    "health_status": health.status_code,
+    "health_keys": sorted(health.json()),
+    "simple_headers": {k.lower(): v for k, v in simple.headers.items()},
+    "preflight_status": preflight.status_code,
+    "preflight_headers": {k.lower(): v for k, v in preflight.headers.items()},
+}))
+"""
+
+
+@pytest.fixture(scope="module")
+def platform_on_probe(tmp_path_factory):
+    """
+    Import main with the platform on in a sandboxed subprocess and probe it.
+
+    The environment has no real credentials or config: dotenv is off and every
+    platform and account path points into a temp directory.
+
+    Returns:
+        The probe results (status codes and response headers).
+    """
+    import json
+    import os
+    import subprocess
+
+    sandbox = tmp_path_factory.mktemp("platform-on")
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(repo_root),
+        "PYTHON_DOTENV_DISABLED": "1",
+        "PROXY_API_KEY": "test_proxy_key_12345",
+        "PLATFORM_ENABLED": "true",
+        "PLATFORM_DATA_DIR": str(sandbox / "platform"),
+        "ACCOUNTS_CONFIG_FILE": str(sandbox / "credentials.json"),
+        "ACCOUNTS_STATE_FILE": str(sandbox / "state.json"),
+        "OBSERVABILITY_JSONL_ENABLED": "false",
+        "HOME": str(sandbox),
+        "USERPROFILE": str(sandbox),
+    }
+    if os.name == "nt":
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+
+    result = subprocess.run(
+        [sys.executable, "-c", _PLATFORM_ON_PROBE], cwd=sandbox, env=env,
+        capture_output=True, text=True, timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr[-2000:]
+    (line,) = [l for l in result.stdout.splitlines() if l.startswith("PROBE=")]
+    assert not (sandbox / "platform").exists()
+    return json.loads(line[len("PROBE="):])
+
+
+def _openapi(client):
+    """
+    GET /openapi.json and return the schema.
+
+    FastAPI warns about duplicate operation ids for the GET+HEAD routes (/ and
+    /health) when it first builds the schema; that warning is pre-existing and
+    unrelated, so it is silenced here only.
+
+    Args:
+        client: TestClient of the app.
+
+    Returns:
+        The parsed schema.
+    """
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Duplicate Operation ID", category=UserWarning)
+        response = client.get("/openapi.json")
+    assert response.status_code == 200
+    return response.json()
+
+
+class TestDocsAndCors:
+    """
+    What it does: /docs, /redoc, /openapi.json and CORS credentials by platform state
+    Purpose: With the platform on the docs are off and browsers cannot send the
+    session cookie cross-origin; with it off nothing changes except that platform
+    routes stay out of the schema (Ruling R28)
+    """
+
+    def test_docs_disabled_when_platform_on(self, platform_on_probe):
+        """
+        What it does: Probes the docs routes and /health of an app imported with the
+        platform on.
+        Purpose: /docs, /redoc and /openapi.json are 404; /health is 200 and returns
+        only status, timestamp and version.
+        """
+        probe = platform_on_probe
+
+        assert (probe["docs"], probe["redoc"], probe["openapi"]) == (404, 404, 404)
+        assert probe["health_status"] == 200
+        assert probe["health_keys"] == ["status", "timestamp", "version"]
+
+    def test_cors_credentials_off_when_platform_on(self, platform_on_probe):
+        """
+        What it does: A simple request and a preflight with an Origin header, platform on.
+        Purpose: Decision 10: no Access-Control-Allow-Credentials on either; any origin
+        is still allowed for API clients (header-borne keys are unaffected).
+        """
+        simple = platform_on_probe["simple_headers"]
+        preflight = platform_on_probe["preflight_headers"]
+
+        assert "access-control-allow-credentials" not in simple
+        assert simple.get("access-control-allow-origin") == "*"
+        assert platform_on_probe["preflight_status"] == 200
+        assert "access-control-allow-credentials" not in preflight
+        assert preflight.get("access-control-allow-origin") == "*"
+
+    def test_platform_off_keeps_docs_and_cors_credentials(self, test_client):
+        """
+        What it does: The in-process app (imported with the platform off).
+        Purpose: /docs and /openapi.json still work and CORS still allows credentials,
+        exactly as before the platform.
+        """
+        origin = {"Origin": "https://app.example.com"}
+
+        docs = test_client.get("/docs")
+        schema = _openapi(test_client)
+        simple = test_client.get("/health", headers=origin)
+
+        assert docs.status_code == 200 and "paths" in schema
+        assert simple.headers.get("access-control-allow-credentials") == "true"
+
+    def test_platform_routes_not_in_schema_when_platform_off(self, test_client):
+        """
+        What it does: Ruling R28: reads /openapi.json with the platform off.
+        Purpose: No path starts with /api/ (web, admin, member and public platform
+        routers are all excluded), while the gateway's own API is still listed.
+        """
+        paths = list(_openapi(test_client)["paths"])
+
+        assert not [path for path in paths if path.startswith("/api/")]
+        assert "/v1/messages" in paths and "/v1/chat/completions" in paths

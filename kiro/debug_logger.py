@@ -40,6 +40,20 @@ from typing import Optional
 from loguru import logger
 
 from kiro.config import DEBUG_MODE, DEBUG_DIR
+from kiro.platform.team_mode import effective_debug_mode
+
+
+def _mode() -> str:
+    """
+    The debug mode that applies now.
+
+    With the team platform running, its runtime switch decides (Settings
+    page); otherwise this module's DEBUG_MODE does.
+
+    Returns:
+        "off", "errors" or "all".
+    """
+    return effective_debug_mode(DEBUG_MODE)
 
 
 class DebugLogger:
@@ -86,11 +100,11 @@ class DebugLogger:
     
     def _is_enabled(self) -> bool:
         """Checks if logging is enabled."""
-        return DEBUG_MODE in ("errors", "all")
+        return _mode() in ("errors", "all")
     
     def _is_immediate_write(self) -> bool:
         """Checks if immediate file writing is needed (all mode)."""
-        return DEBUG_MODE == "all"
+        return _mode() == "all"
     
     def _clear_buffers(self):
         """Clears all buffers."""
@@ -383,9 +397,10 @@ class DebugLogger:
             self._reset_flush_request()
             return
 
-        if DEBUG_MODE == "errors":
+        mode = _mode()
+        if mode == "errors":
             self._clear_buffers()
-        elif DEBUG_MODE == "all":
+        elif mode == "all":
             # In "all" mode save logs even for successful requests
             self._write_app_logs_to_file()
             self._clear_app_logs_buffer()
