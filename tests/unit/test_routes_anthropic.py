@@ -3330,3 +3330,88 @@ class TestAnthropicUpstreamDisconnectStatus:
             "type": "error",
             "error": {"type": "api_error", "message": "The server closed the connection."},
         }
+
+
+# =============================================================================
+# Platform member keys
+# =============================================================================
+
+class TestPlatformApiKeys:
+    """API keys through platform members on the Anthropic surface."""
+
+    _BODY = {
+        "model": "claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": "Hello"}],
+    }
+
+    @staticmethod
+    def _issue(run_sync, platform_runtime, name: str = "Alice") -> str:
+        async def go() -> str:
+            member = await platform_runtime.members.create_member(
+                name, allowance_credits=10.0, concurrency=2, actor="admin"
+            )
+            return await platform_runtime.members.issue_key(member.id, actor="admin")
+
+        return run_sync(go())
+
+    def test_member_key_in_x_api_key(self, test_client, platform_runtime, run_sync):
+        """
+        What it does: count_tokens with a member key in x-api-key.
+        Purpose: Anthropic-native header works with member keys.
+        """
+        key = self._issue(run_sync, platform_runtime)
+        response = test_client.post(
+            "/v1/messages/count_tokens", headers={"x-api-key": key}, json=self._BODY
+        )
+        assert response.status_code == 200
+
+    def test_member_key_as_bearer(self, test_client, platform_runtime, run_sync):
+        """
+        What it does: count_tokens with a member key as Authorization: Bearer.
+        Purpose: The compatibility header works with member keys.
+        """
+        key = self._issue(run_sync, platform_runtime)
+        response = test_client.post(
+            "/v1/messages/count_tokens",
+            headers={"Authorization": f"Bearer {key}"},
+            json=self._BODY,
+        )
+        assert response.status_code == 200
+
+    def test_revoked_key_rejected(self, test_client, platform_runtime, run_sync):
+        """
+        What it does: Revokes a member key and uses it.
+        Purpose: 401 in the Anthropic error envelope.
+        """
+        key = self._issue(run_sync, platform_runtime, "Bob")
+        member = next(m for m in platform_runtime.members.list_members() if m.name == "Bob")
+        run_sync(platform_runtime.members.revoke_keys(member.id, actor="admin"))
+        response = test_client.post(
+            "/v1/messages/count_tokens", headers={"x-api-key": key}, json=self._BODY
+        )
+        assert response.status_code == 401
+        assert response.json()["detail"]["error"]["type"] == "authentication_error"
+
+    @pytest.mark.parametrize("platform_on", [True, False])
+    @pytest.mark.parametrize(
+        "value",
+        ["ключ".encode("utf-8"), b"x" * 5000, b"sk-kg-x"],
+    )
+    def test_non_ascii_and_oversized_keys_get_401(
+        self, test_client, monkeypatch, request, value, platform_on
+    ):
+        """
+        What it does: Sends malformed x-api-key values with the platform on and off.
+        Purpose: Always 401, never 500.
+        """
+        import kiro.config
+
+        if platform_on:
+            request.getfixturevalue("platform_runtime")
+        else:
+            monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
+        response = test_client.post(
+            "/v1/messages/count_tokens", headers={"x-api-key": value}, json=self._BODY
+        )
+        assert response.status_code == 401
+        assert response.json()["detail"]["error"]["type"] == "authentication_error"

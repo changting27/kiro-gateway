@@ -140,6 +140,7 @@ class RequestMetrics:
         message_count: Number of messages in the request.
         tool_count: Number of tools declared in the request.
         payload_bytes: Request body size from the Content-Length header.
+        member: Member name when the platform is on, else None.
         account_id: Account used (multi-account mode), else None.
         upstream_status: HTTP status returned by the upstream Kiro API.
         retries: Number of upstream re-attempts performed for this request.
@@ -164,6 +165,7 @@ class RequestMetrics:
     message_count: Optional[int] = None
     tool_count: Optional[int] = None
     payload_bytes: Optional[int] = None
+    member: Optional[str] = None
     account_id: Optional[str] = None
     upstream_status: Optional[int] = None
     retries: int = 0
@@ -232,6 +234,8 @@ class RequestMetrics:
             parts.append(f"retries={self.retries}")
         if self.credits is not None:
             parts.append(f"credits={self.credits:.4f}")
+        if self.member:
+            parts.append(f"member={self.member}")
         if self.account_id:
             parts.append(f"account={self.account_id}")
         return " ".join(parts)

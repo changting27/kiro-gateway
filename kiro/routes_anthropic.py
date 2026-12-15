@@ -34,7 +34,6 @@ from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from loguru import logger
 
-from kiro.config import PROXY_API_KEY
 from kiro.models_anthropic import (
     AnthropicMessagesRequest,
     AnthropicCountTokensRequest,
@@ -51,6 +50,7 @@ from kiro.streaming_anthropic import (
     stream_with_first_token_retry_anthropic,
 )
 from kiro.observability import enrich_current_metrics
+from kiro.platform.api_auth import authenticate_api_key, bearer_token, set_api_caller
 from kiro.http_client import KiroHttpClient
 from kiro.routes_common import StreamKeepalive, execute_kiro_request
 from kiro.account_scheduling import derive_session_key
@@ -184,11 +184,16 @@ async def verify_anthropic_api_key(
         HTTPException: 401 if key is invalid or missing
     """
     # Check x-api-key first (Anthropic native)
-    if x_api_key and x_api_key == PROXY_API_KEY:
-        return True
+    caller = authenticate_api_key(x_api_key)
     
     # Fall back to Authorization: Bearer
-    if authorization and authorization == f"Bearer {PROXY_API_KEY}":
+    if caller is None:
+        caller = authenticate_api_key(bearer_token(authorization))
+
+    if caller is not None:
+        set_api_caller(caller)
+        if caller.member is not None:
+            enrich_current_metrics(member=caller.member.name)
         return True
     
     logger.warning("Access attempt with invalid API key (Anthropic endpoint)")

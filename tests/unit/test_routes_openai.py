@@ -2994,3 +2994,78 @@ class TestOpenAIUpstreamDisconnectStatus:
         )
 
         assert response.status_code == 500
+
+
+# =============================================================================
+# Platform member keys
+# =============================================================================
+
+class TestPlatformApiKeys:
+    """API keys through platform members on the OpenAI surface."""
+
+    @staticmethod
+    def _issue(run_sync, platform_runtime, name: str = "Alice") -> str:
+        async def go() -> str:
+            member = await platform_runtime.members.create_member(
+                name, allowance_credits=10.0, concurrency=2, actor="admin"
+            )
+            return await platform_runtime.members.issue_key(member.id, actor="admin")
+
+        return run_sync(go())
+
+    def test_member_key_accepted_on_models(self, test_client, platform_runtime, run_sync):
+        """
+        What it does: GET /v1/models with an issued member key.
+        Purpose: Member keys authenticate when the platform is on.
+        """
+        key = self._issue(run_sync, platform_runtime)
+        response = test_client.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
+        assert response.status_code == 200
+
+    def test_bootstrap_proxy_key_still_works(self, test_client, platform_runtime):
+        """
+        What it does: GET /v1/models with PROXY_API_KEY (the bootstrap admin key).
+        Purpose: Existing clients keep working after migration.
+        """
+        response = test_client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {PROXY_API_KEY}"}
+        )
+        assert response.status_code == 200
+
+    def test_revoked_key_rejected(self, test_client, platform_runtime, run_sync):
+        """
+        What it does: Revokes a member key and uses it.
+        Purpose: 401 with the usual body.
+        """
+        key = self._issue(run_sync, platform_runtime, "Bob")
+        member = next(m for m in platform_runtime.members.list_members() if m.name == "Bob")
+        run_sync(platform_runtime.members.revoke_keys(member.id, actor="admin"))
+        response = test_client.get("/v1/models", headers={"Authorization": f"Bearer {key}"})
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Invalid or missing API Key"}
+
+    @pytest.mark.parametrize("platform_on", [True, False])
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "Bearer ключ".encode("utf-8"),
+            b"Bearer " + b"x" * 5000,
+            b"Bearer ",
+            b"bearer sk-kg-x",
+        ],
+    )
+    def test_non_ascii_and_oversized_keys_get_401(
+        self, test_client, monkeypatch, request, header, platform_on
+    ):
+        """
+        What it does: Sends malformed Authorization headers with the platform on and off.
+        Purpose: Always 401, never 500.
+        """
+        import kiro.config
+
+        if platform_on:
+            request.getfixturevalue("platform_runtime")
+        else:
+            monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
+        response = test_client.get("/v1/models", headers={"Authorization": header})
+        assert response.status_code == 401

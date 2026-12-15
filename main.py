@@ -81,6 +81,7 @@ from kiro.config import (
     VPN_PROXY_URL,
     apply_vpn_proxy_environment,
     ACCOUNT_SYSTEM,
+    PLATFORM_ENABLED,
     ACCOUNTS_CONFIG_FILE,
     ACCOUNTS_STATE_FILE,
     _warn_timeout_configuration,
@@ -90,6 +91,8 @@ from kiro.auth import KiroAuthManager
 from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver
 from kiro.account_manager import AccountManager
+from kiro.platform.runtime import set_active_runtime, start_platform
+from kiro.platform.settings import PlatformSettings, validate_platform_settings
 from kiro.routes_openai import router as openai_router
 from kiro.routes_anthropic import router as anthropic_router
 from kiro.exceptions import validation_exception_handler
@@ -375,6 +378,21 @@ async def lifespan(app: FastAPI):
             f"for this process only (OS trust store untouched)"
         )
     
+    # --- Platform runtime (team account platform) ---
+    platform_runtime = None
+    if PLATFORM_ENABLED:
+        platform_settings = PlatformSettings.from_config()
+        platform_errors = validate_platform_settings(
+            platform_settings, account_system=ACCOUNT_SYSTEM
+        )
+        if platform_errors:
+            for message in platform_errors:
+                logger.error(f"Platform configuration: {message}")
+            await app.state.http_client.aclose()
+            raise RuntimeError("Platform configuration is invalid")
+        platform_runtime = await start_platform(platform_settings)
+    # --- end platform runtime ---
+
     # ==============================================================================
     # Legacy Fallback: .env → credentials.json
     # ==============================================================================
@@ -564,6 +582,11 @@ async def lifespan(app: FastAPI):
     # Final state save
     await app.state.account_manager._save_state()
     logger.info("Final state saved")
+
+    # Deactivate and close the platform runtime
+    if platform_runtime is not None:
+        set_active_runtime(None)
+        await platform_runtime.close()
     
     # Close HTTP client
     try:

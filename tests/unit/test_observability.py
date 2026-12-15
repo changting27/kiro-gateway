@@ -700,3 +700,12 @@ class TestRequestCredits:
         assert "credits=0.4375" in m.summary_line()
         assert m.to_dict()["credits"] == 0.43751
         assert "credits=" not in _make_metrics().summary_line()
+
+
+    def test_summary_line_includes_member(self):
+        """What it does: member shows before account in the log line and is kept in JSONL."""
+        m = _make_metrics(member="alice", account_id="acc")
+
+        assert "member=alice account=acc" in m.summary_line()
+        assert m.to_dict()["member"] == "alice"
+        assert "member=" not in _make_metrics().summary_line()

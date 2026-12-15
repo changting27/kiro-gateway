@@ -1,0 +1,106 @@
+# -*- coding: utf-8 -*-
+
+"""
+API-key check shared by the OpenAI and Anthropic dependencies.
+
+With the platform off, the shared PROXY_API_KEY is compared in constant time.
+With the platform on, the key must resolve to a member.
+"""
+
+import hmac
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Optional
+
+from kiro.platform.active import get_active_runtime
+from kiro.platform.members import Member
+
+MAX_PRESENTED_KEY_LENGTH = 256
+_BEARER_PREFIX = "Bearer "
+
+
+@dataclass(frozen=True)
+class ApiCaller:
+    """
+    The authenticated caller of an API request.
+
+    Attributes:
+        member: The member, or None when the platform is off.
+        key_id: The member key id, or None when the platform is off.
+    """
+
+    member: Optional[Member]
+    key_id: Optional[int]
+
+
+_current_caller: ContextVar[Optional[ApiCaller]] = ContextVar(
+    "kiro_api_caller", default=None
+)
+
+
+def bearer_token(header: Optional[str]) -> Optional[str]:
+    """
+    Extract the token from an "Authorization: Bearer <token>" value.
+
+    Args:
+        header: Header value, or None.
+
+    Returns:
+        Everything after the exact "Bearer " prefix, or None.
+    """
+    if not header or not header.startswith(_BEARER_PREFIX):
+        return None
+    return header[len(_BEARER_PREFIX):]
+
+
+def authenticate_api_key(presented: Optional[str]) -> Optional[ApiCaller]:
+    """
+    Check a presented API key. Never raises.
+
+    Args:
+        presented: The key the client sent, or None.
+
+    Returns:
+        The caller on success, None when the key is missing or invalid.
+    """
+    if not presented or len(presented) > MAX_PRESENTED_KEY_LENGTH:
+        return None
+    from kiro import config
+
+    if not config.PLATFORM_ENABLED:
+        try:
+            ok = hmac.compare_digest(
+                presented.encode("utf-8", "surrogatepass"),
+                config.PROXY_API_KEY.encode("utf-8", "surrogatepass"),
+            )
+        except (UnicodeEncodeError, TypeError, ValueError):
+            return None
+        return ApiCaller(member=None, key_id=None) if ok else None
+
+    runtime = get_active_runtime()
+    if runtime is None:
+        return None
+    resolved = runtime.members.resolve(presented)
+    if resolved is None:
+        return None
+    return ApiCaller(member=resolved.member, key_id=resolved.key_id)
+
+
+def set_api_caller(caller: ApiCaller) -> None:
+    """
+    Record the caller for the current request task.
+
+    Args:
+        caller: The authenticated caller.
+    """
+    _current_caller.set(caller)
+
+
+def current_api_caller() -> Optional[ApiCaller]:
+    """
+    Return the caller recorded for the current request.
+
+    Returns:
+        The caller, or None outside an authenticated request.
+    """
+    return _current_caller.get()

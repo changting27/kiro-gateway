@@ -1141,3 +1141,126 @@ class TestLifespanUsagePoller:
                     await asyncio.sleep(0)
 
         mock_manager.poll_usage_periodically.assert_not_called()
+
+
+# =============================================================================
+# Test Class: Platform runtime
+# =============================================================================
+
+class _PlatformMockAccountManager:
+    """Minimal AccountManager stand-in for platform lifespan tests."""
+
+    def __init__(self, credentials_file, state_file):
+        self._accounts = {"test": MagicMock()}
+        self._current_account_index = 0
+
+    async def load_credentials(self):
+        pass
+
+    async def load_state(self):
+        pass
+
+    async def _initialize_account(self, account_id):
+        return True
+
+    async def _save_state(self):
+        pass
+
+    async def save_state_periodically(self):
+        await asyncio.sleep(1000)
+
+    async def poll_usage_periodically(self):
+        return
+
+
+class TestLifespanPlatform:
+    """
+    Tests for the platform runtime in lifespan().
+
+    What it does: Verifies validation, activation and shutdown of the runtime
+    Purpose: Platform on starts the runtime; platform off leaves no trace
+    """
+
+    @staticmethod
+    def _patch(monkeypatch, tmp_path, *, platform: bool, account_system: bool) -> Path:
+        import kiro.config
+
+        data_dir = tmp_path / "platform"
+        monkeypatch.setattr("main.PLATFORM_ENABLED", platform)
+        monkeypatch.setattr("main.ACCOUNT_SYSTEM", account_system)
+        monkeypatch.setattr("main.REFRESH_TOKEN", "test_token")
+        monkeypatch.setattr("main.KIRO_CREDS_FILE", None)
+        monkeypatch.setattr("main.KIRO_CLI_DB_FILE", None)
+        monkeypatch.setattr("main.ACCOUNTS_CONFIG_FILE", str(tmp_path / "credentials.json"))
+        monkeypatch.setattr("main.ACCOUNTS_STATE_FILE", str(tmp_path / "state.json"))
+        monkeypatch.setattr(kiro.config, "PLATFORM_DATA_DIR", str(data_dir))
+        monkeypatch.setattr(kiro.config, "PLATFORM_ADMIN_SECRET", "test-admin-secret-0123456789")
+        monkeypatch.setattr(kiro.config, "PROXY_API_KEY", "test_proxy_key_12345")
+        return data_dir
+
+    @pytest.mark.asyncio
+    async def test_platform_requires_account_system(self, tmp_path, monkeypatch):
+        """
+        What it does: Starts with the platform on and the account system off.
+        Purpose: Startup fails with a clear message.
+        """
+        from loguru import logger
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=False)
+        messages = []
+        sink_id = logger.add(lambda m: messages.append(str(m)), level="ERROR")
+        try:
+            with patch("main.AccountManager", _PlatformMockAccountManager):
+                with patch("main.httpx.AsyncClient") as mock_client_class:
+                    mock_client_class.return_value = AsyncMock()
+                    from main import lifespan, app
+
+                    with pytest.raises(RuntimeError, match="Platform configuration is invalid"):
+                        async with lifespan(app):
+                            pass
+        finally:
+            logger.remove(sink_id)
+        assert any("requires ACCOUNT_SYSTEM=true" in m for m in messages)
+
+    @pytest.mark.asyncio
+    async def test_platform_runtime_active_during_lifespan(self, tmp_path, monkeypatch):
+        """
+        What it does: Runs a lifespan with the platform on.
+        Purpose: The runtime is active inside, PROXY_API_KEY resolves to an admin, and
+        the runtime is cleared after exit.
+        """
+        from kiro.platform.active import get_active_runtime
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        with patch("main.AccountManager", _PlatformMockAccountManager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    runtime = get_active_runtime()
+                    assert runtime is not None
+                    resolved = runtime.members.resolve("test_proxy_key_12345")
+                    assert resolved is not None and resolved.member.role == "admin"
+        assert get_active_runtime() is None
+
+    @pytest.mark.asyncio
+    async def test_platform_off_creates_no_runtime_and_no_data_dir(self, tmp_path, monkeypatch):
+        """
+        What it does: Runs a lifespan with the platform off.
+        Purpose: No runtime and no platform data directory (sandbox or patched).
+        """
+        import kiro.config
+        from kiro.platform.active import get_active_runtime
+
+        sandbox_dir = Path(kiro.config.PLATFORM_DATA_DIR)
+        data_dir = self._patch(monkeypatch, tmp_path, platform=False, account_system=True)
+        with patch("main.AccountManager", _PlatformMockAccountManager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    assert get_active_runtime() is None
+        assert not data_dir.exists()
+        assert not sandbox_dir.exists()

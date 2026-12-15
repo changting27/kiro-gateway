@@ -33,7 +33,6 @@ from fastapi.security import APIKeyHeader
 from loguru import logger
 
 from kiro.config import (
-    PROXY_API_KEY,
     APP_VERSION,
     HEALTH_CHECK_METHODS,
     DEFAULT_MAX_INPUT_TOKENS,
@@ -49,6 +48,7 @@ from kiro.model_resolver import ModelResolver
 from kiro.converters_openai import build_kiro_payload
 from kiro.streaming_openai import stream_kiro_to_openai, collect_stream_response, stream_with_first_token_retry
 from kiro.observability import enrich_current_metrics
+from kiro.platform.api_auth import authenticate_api_key, bearer_token, set_api_caller
 from kiro.mcp_tools import handle_native_web_search
 from typing import Optional
 from kiro.tokenizer import estimate_request_tokens
@@ -118,7 +118,8 @@ async def verify_api_key(auth_header: str = Security(api_key_header)) -> bool:
     """
     Verify API key in Authorization header.
     
-    Expects format: "Bearer {PROXY_API_KEY}"
+    Expects "Bearer <key>": the shared PROXY_API_KEY, or a member key when
+    the platform is on.
     
     Args:
         auth_header: Authorization header value
@@ -129,9 +130,13 @@ async def verify_api_key(auth_header: str = Security(api_key_header)) -> bool:
     Raises:
         HTTPException: 401 if key is invalid or missing
     """
-    if not auth_header or auth_header != f"Bearer {PROXY_API_KEY}":
+    caller = authenticate_api_key(bearer_token(auth_header))
+    if caller is None:
         logger.warning("Access attempt with invalid API key.")
         raise HTTPException(status_code=401, detail="Invalid or missing API Key")
+    set_api_caller(caller)
+    if caller.member is not None:
+        enrich_current_metrics(member=caller.member.name)
     return True
 
 

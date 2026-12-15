@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 import pytest
 import time
-from typing import AsyncGenerator, Dict, Any, List, Optional
+from typing import Any, AsyncGenerator, Coroutine, Dict, List, Optional, TypeVar
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from datetime import datetime, timezone
 
@@ -802,6 +802,82 @@ def block_all_network_calls():
         patcher.stop()
     
     print("🛡️ GLOBAL NETWORK BLOCKING DEACTIVATED")
+
+
+# =============================================================================
+# Platform Fixtures
+# =============================================================================
+
+T = TypeVar("T")
+
+
+def run_in_thread(coro: Coroutine[Any, Any, T]) -> T:
+    """
+    Run a coroutine to completion on a fresh event loop in a worker thread.
+
+    Lets sync fixtures drive async setup without touching the test's own loop.
+
+    Args:
+        coro: The coroutine to run.
+
+    Returns:
+        The coroutine's result.
+
+    Raises:
+        BaseException: Whatever the coroutine raised.
+    """
+    outcome: Dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            outcome["value"] = asyncio.run(coro)
+        except BaseException as exc:  # re-raised in the caller's thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=target)
+    worker.start()
+    worker.join()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+@pytest.fixture
+def run_sync():
+    """
+    Expose run_in_thread to tests (test modules must not import tests.conftest).
+
+    Returns:
+        The run_in_thread function.
+    """
+    return run_in_thread
+
+
+@pytest.fixture
+def platform_runtime(tmp_path, monkeypatch):
+    """
+    An active PlatformRuntime on tmp_path with PLATFORM_ENABLED on.
+
+    Only kiro.config.PLATFORM_ENABLED (the request-path reader) is patched, so a
+    test_client lifespan still starts the way main.PLATFORM_ENABLED says.
+
+    Yields:
+        The PlatformRuntime.
+    """
+    import kiro.config
+    from kiro.platform.active import set_active_runtime
+    from kiro.platform.runtime import PlatformRuntime
+    from kiro.platform.settings import PlatformSettings
+
+    settings = PlatformSettings.for_tests(tmp_path / "platform")
+    runtime = run_in_thread(PlatformRuntime.create(settings))
+    try:
+        set_active_runtime(runtime)
+        monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", True)
+        yield runtime
+    finally:
+        set_active_runtime(None)
+        run_in_thread(runtime.close())
 
 
 # =============================================================================
