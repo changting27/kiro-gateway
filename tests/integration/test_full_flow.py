@@ -395,3 +395,28 @@ class TestHealthEndpointIntegration:
         assert root_response.json()["version"] == health_response.json()["version"]
         
         print("Health endpoints are consistent")
+
+
+class TestClaudeDesktopAutoAlias:
+    """The auto model is reachable under a name Claude Desktop accepts."""
+
+    def test_claude_auto_is_listed(self, test_client, valid_proxy_api_key):
+        """
+        What it does: /v1/models advertises claude-auto.
+        Purpose: Claude Desktop's third-party gateway mode only lists model ids that
+                 look like Anthropic models, so neither "auto" nor "auto-kiro" can be
+                 selected there.
+        """
+        response = test_client.get("/v1/models", headers={"Authorization": f"Bearer {valid_proxy_api_key}"})
+
+        assert response.status_code == 200
+        ids = {m["id"] for m in response.json()["data"]}
+        assert "claude-auto" in ids
+        assert "auto-kiro" in ids
+
+    def test_claude_auto_resolves_to_the_auto_model(self):
+        """What it does: claude-auto is sent to Kiro as the auto model."""
+        from kiro.config import MODEL_ALIASES
+
+        assert MODEL_ALIASES["claude-auto"] == "auto"
+        assert MODEL_ALIASES["auto-kiro"] == "auto"

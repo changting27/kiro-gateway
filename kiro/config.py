@@ -480,9 +480,12 @@ HIDDEN_MODELS: Dict[str, str] = {
 #       "gpt-5": "claude-sonnet-4.5"
 #   }
 #
-# Default: {"auto-kiro": "auto"} to avoid Cursor IDE conflict
+# Default: {"auto-kiro": "auto", "claude-auto": "auto"}
 MODEL_ALIASES: Dict[str, str] = {
     "auto-kiro": "auto",  # Default alias to avoid Cursor's "auto" model conflict
+    # Claude Desktop's third-party gateway mode only lists model ids that look
+    # like Anthropic models, so it accepts neither "auto" nor "auto-kiro".
+    "claude-auto": "auto",
 }
 
 # Models to hide from /v1/models endpoint.
