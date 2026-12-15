@@ -1993,7 +1993,62 @@ class TestKiroAuthManagerGracefulDegradation:
             
             print(f"Verification: ValueError raised with helpful message: {exc_info.value}")
             assert "kiro-cli login" in str(exc_info.value).lower()
-    
+
+    @pytest.mark.asyncio
+    async def test_sqlite_refresh_failure_chains_status_error(self, tmp_path):
+        """
+        What it does: SQLite mode, an expired access token and two 400 refresh responses.
+        Purpose: The ValueError is raised from the HTTPStatusError, so the OIDC
+        error code (e.g. invalid_grant) can still be read from __cause__.
+        """
+        import sqlite3
+
+        db_file = tmp_path / "data.sqlite3"
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute(
+                "INSERT INTO auth_kv (key, value) VALUES (?, ?)",
+                ("kirocli:odic:token", json.dumps({
+                    "access_token": "expired_access_token",
+                    "refresh_token": "revoked_refresh_token",
+                    "expires_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+                    "region": "us-east-1",
+                })),
+            )
+            conn.execute(
+                "INSERT INTO auth_kv (key, value) VALUES (?, ?)",
+                ("kirocli:odic:device-registration", json.dumps({
+                    "client_id": "client-EXAMPLE",
+                    "client_secret": "secret-EXAMPLE",
+                    "region": "us-east-1",
+                })),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        manager = KiroAuthManager(sqlite_db=str(db_file))
+        request = httpx.Request("POST", "https://oidc.us-east-1.amazonaws.com/token")
+        responses = [
+            httpx.Response(400, json={"error": "invalid_grant"}, request=request)
+            for _ in range(2)
+        ]
+
+        with patch("kiro.auth.httpx.AsyncClient") as mock_client_class:
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(side_effect=responses)
+            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+            mock_client.__aexit__ = AsyncMock(return_value=None)
+            mock_client_class.return_value = mock_client
+
+            with pytest.raises(ValueError) as exc_info:
+                await manager.get_access_token()
+
+        assert mock_client.post.await_count == 2
+        assert "kiro-cli login" in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+        assert exc_info.value.__cause__.response.json() == {"error": "invalid_grant"}
+
     @pytest.mark.asyncio
     async def test_get_access_token_non_sqlite_mode_propagates_400_error(self):
         """

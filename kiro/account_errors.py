@@ -28,8 +28,11 @@ This enables intelligent failover that doesn't waste time retrying
 requests that will fail on all accounts.
 """
 
+import re
 from enum import Enum
 from typing import Optional
+
+import httpx
 
 from kiro.kiro_errors import QUOTA_EXCEEDED_REASONS, UPSTREAM_INTERMEDIARY_REASON
 
@@ -61,6 +64,10 @@ ACCOUNT_AUTH_FAILURE_STATUS: int = 401
 ACCOUNT_AUTH_FAILURE_CLIENT_STATUS: int = 503
 
 
+# Shape of an OIDC error code (RFC 6749 section 5.2), e.g. "invalid_grant"
+_OIDC_ERROR_CODE_RE = re.compile(r"^[a-z_]{1,64}$")
+
+
 class AccountAuthError(ValueError):
     """
     Raised when an account's credentials cannot produce a usable access token.
@@ -69,7 +76,48 @@ class AccountAuthError(ValueError):
     several accounts fail over to the next one. Subclasses ValueError, which
     the auth layer raised for these failures before, so existing handlers keep
     working.
+
+    Attributes:
+        error_code: The OIDC ``error`` field of the rejected refresh (for
+            example ``invalid_grant``), or None when unknown.
     """
+
+    def __init__(self, message: str, error_code: Optional[str] = None) -> None:
+        """
+        Args:
+            message: Safe, user-facing description of the failure.
+            error_code: OIDC error code of the rejected refresh, if known.
+        """
+        super().__init__(message)
+        self.error_code = error_code
+
+
+def oidc_error_code(exc: BaseException) -> Optional[str]:
+    """
+    Read the OIDC error code of a rejected token refresh.
+
+    Looks at ``exc`` and then ``exc.__cause__`` and takes the first
+    ``httpx.HTTPStatusError``. Never raises.
+
+    Args:
+        exc: The error raised while obtaining or refreshing a token.
+
+    Returns:
+        The response body's ``"error"`` value when it matches ``^[a-z_]{1,64}$``,
+        otherwise None.
+    """
+    for candidate in (exc, exc.__cause__):
+        if isinstance(candidate, httpx.HTTPStatusError):
+            try:
+                body = candidate.response.json()
+            except (ValueError, httpx.ResponseNotRead):
+                # ValueError covers json.JSONDecodeError and UnicodeDecodeError
+                return None
+            code = body.get("error") if isinstance(body, dict) else None
+            if isinstance(code, str) and _OIDC_ERROR_CODE_RE.match(code):
+                return code
+            return None
+    return None
 
 
 def classify_error(

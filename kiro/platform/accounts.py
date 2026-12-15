@@ -1,0 +1,1301 @@
+# -*- coding: utf-8 -*-
+
+# Kiro Gateway
+# https://github.com/jwadow/kiro-gateway
+# Copyright (C) 2025 Jwadow
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+
+"""
+Account registry: the platform's rows for pool accounts and the pool selection policy.
+
+The ``accounts`` table is the source of truth once the first start has
+imported credentials.json. The registry keeps every live row in memory, so
+the selection policy (``is_eligible``) runs synchronously under the account
+manager's lock without touching the database. Writes go through the store
+first and update memory after the commit.
+"""
+
+import datetime
+import json
+import math
+import sqlite3
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+
+from loguru import logger
+
+from kiro.account_manager import (
+    QUOTA_BLOCKED,
+    QUOTA_EXHAUSTED,
+    Account,
+    AccountManager,
+    DuplicateAccountError,
+    _has_auth_kv_table,
+    _identity_key_for_path,
+)
+from kiro.auth import SQLITE_REGISTRATION_KEYS
+from kiro.platform.audit import record_audit
+from kiro.platform.errors import PlatformInputError
+from kiro.platform.periods import period_of
+from kiro.platform.store import PlatformStore
+from kiro.platform.ticket import current_ticket
+
+# The owner's page prompts for re-authorization this long before reauth_due_at
+REAUTH_PROMPT_SECONDS = 14 * 86400
+
+# Account statuses, in the priority order account_status() checks them
+STATUS_PAUSED = "paused"
+STATUS_REAUTH = "reauth_needed"
+STATUS_OVERAGE_BLOCKED = "overage_blocked"
+STATUS_OVERAGE_UNKNOWN = "overage_unknown"
+STATUS_EXHAUSTED = "exhausted"
+STATUS_BLOCKED = "blocked"
+STATUS_UNINITIALIZED = "uninitialized"
+STATUS_HEALTHY = "healthy"
+
+SOURCE_ADMIN_PATH = "admin_path"
+SOURCE_ADMIN_LOGIN = "admin_login"
+SOURCE_OWNER_LOGIN = "owner_login"
+_GATEWAY_SOURCES = (SOURCE_ADMIN_LOGIN, SOURCE_OWNER_LOGIN)
+
+MAX_ACCOUNT_NAME_LENGTH = 64
+MAX_PATH_LENGTH = 4096
+
+# settings row written once the first start imported credentials.json
+_IMPORTED_SETTING = "accounts_imported"
+
+# Entry fields kept in entry_json (never a refresh token)
+_ENTRY_OVERRIDE_KEYS = ("profile_arn", "region", "api_region")
+
+_NOT_FOUND = "Account not found"
+
+_COLUMNS = (
+    "id, pool_id, name, source, owner_member_id, db_path, gateway_owned, share_cap_credits, "
+    "overage_allowed, paused, reauth_needed, reauth_due_at, created_at, removed_at"
+)
+
+
+@dataclass(frozen=True)
+class AccountRecord:
+    """
+    One row of the ``accounts`` table.
+
+    Attributes:
+        id: Row id (the platform's account id).
+        pool_id: AccountManager account id (resolved file path or refresh_token_<hash>).
+        name: Admin-given label, or None.
+        source: "admin_path", "admin_login" or "owner_login".
+        owner_member_id: Member who joined the account, or None.
+        db_path: Credentials file, or None for a refresh_token entry.
+        gateway_owned: The gateway wrote the file under <data_dir>/accounts/.
+        share_cap_credits: Credits other members may use per month, or None.
+        overage_allowed: Whether paid overage may be used on this account.
+        paused: Paused by the admin or the owner.
+        reauth_needed: The login was rejected (invalid_grant).
+        reauth_due_at: When the device registration expires, if known.
+        created_at: When the account joined the pool.
+        removed_at: When it was removed, or None.
+    """
+
+    id: int
+    pool_id: str
+    name: Optional[str]
+    source: str
+    owner_member_id: Optional[int]
+    db_path: Optional[str]
+    gateway_owned: bool
+    share_cap_credits: Optional[float]
+    overage_allowed: bool
+    paused: bool
+    reauth_needed: bool
+    reauth_due_at: Optional[float]
+    created_at: float
+    removed_at: Optional[float]
+
+
+@dataclass(frozen=True)
+class OwnerAccountUsage:
+    """
+    What an owner sees about one account they joined (no name: decision 7).
+
+    Attributes:
+        account_id: Row id.
+        joined_at: When the account joined the pool.
+        paused: Whether it is paused.
+        reauth_prompt: Whether to show the re-authorize prompt.
+        total_credits: Credits used on the account in the period, by everyone.
+        by_member: (member name, credits), largest first.
+    """
+
+    account_id: int
+    joined_at: float
+    paused: bool
+    reauth_prompt: bool
+    total_credits: float
+    by_member: List[Tuple[str, float]]
+
+
+def _record_from_row(row: Tuple[Any, ...]) -> AccountRecord:
+    """
+    Args:
+        row: The ``_COLUMNS`` of one accounts row.
+
+    Returns:
+        The record, with integer flags as booleans.
+    """
+    return AccountRecord(
+        id=row[0], pool_id=row[1], name=row[2], source=row[3], owner_member_id=row[4],
+        db_path=row[5], gateway_owned=bool(row[6]), share_cap_credits=row[7],
+        overage_allowed=bool(row[8]), paused=bool(row[9]), reauth_needed=bool(row[10]),
+        reauth_due_at=row[11], created_at=row[12], removed_at=row[13],
+    )
+
+
+def account_status(record: AccountRecord, account: Optional[Account], now: float) -> str:
+    """
+    Summarize an account's state for the admin's list.
+
+    Args:
+        record: The registry row.
+        account: The pool account, or None when it is not in the pool.
+        now: Current Unix time.
+
+    Returns:
+        The first matching STATUS_* constant, in this order: paused,
+        reauth_needed, overage_blocked (overage disallowed and Kiro-side
+        overage on), overage_unknown (overage disallowed and no snapshot),
+        exhausted (parked until its reset), blocked (quota-blocked, or parked
+        past its reset and about to be probed), uninitialized, healthy.
+    """
+    snapshot = account.usage_snapshot if account is not None else None
+    if record.paused:
+        return STATUS_PAUSED
+    if record.reauth_needed:
+        return STATUS_REAUTH
+    if not record.overage_allowed and snapshot is not None and snapshot.overage_enabled:
+        return STATUS_OVERAGE_BLOCKED
+    if not record.overage_allowed and snapshot is None:
+        return STATUS_OVERAGE_UNKNOWN
+    if account is not None and account.quota_state == QUOTA_EXHAUSTED:
+        return STATUS_EXHAUSTED if now < account.quota_until else STATUS_BLOCKED
+    if account is not None and account.quota_state == QUOTA_BLOCKED:
+        return STATUS_BLOCKED
+    if account is None or account.auth_manager is None:
+        return STATUS_UNINITIALIZED
+    return STATUS_HEALTHY
+
+
+def _parse_utc_timestamp(value: object) -> Optional[float]:
+    """
+    Parse "YYYY-MM-DDTHH:MM:SS[.ffffff]Z".
+
+    Args:
+        value: Raw value.
+
+    Returns:
+        Unix time, or None for any other value.
+    """
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            moment = datetime.datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        return moment.replace(tzinfo=datetime.timezone.utc).timestamp()
+    return None
+
+
+def read_registration_expiry(db_path: Path) -> Optional[float]:
+    """
+    Read when a kiro-cli database's device registration expires, read-only.
+
+    Checks ``kirocli:odic:device-registration``, then
+    ``codewhisperer:odic:device-registration``.
+
+    Args:
+        db_path: kiro-cli database.
+
+    Returns:
+        ``client_secret_expires_at`` as Unix time, or None on any SQLite,
+        JSON or format problem (a missing file is never created).
+    """
+    try:
+        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+    try:
+        values = []
+        for key in SQLITE_REGISTRATION_KEYS:
+            row = conn.execute("SELECT value FROM auth_kv WHERE key = ?", (key,)).fetchone()
+            if row is not None:
+                values.append(row[0])
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not values:
+        return None
+    try:
+        registration = json.loads(values[0])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(registration, dict):
+        return None
+    return _parse_utc_timestamp(registration.get("client_secret_expires_at"))
+
+
+def _validate_name(name: object) -> Optional[str]:
+    """
+    Args:
+        name: None (no name) or a label.
+
+    Returns:
+        The stripped label, or None.
+
+    Raises:
+        PlatformInputError: If it is not None or 1..MAX_ACCOUNT_NAME_LENGTH characters.
+    """
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        raise PlatformInputError("Name must be text")
+    stripped = name.strip()
+    if not 1 <= len(stripped) <= MAX_ACCOUNT_NAME_LENGTH:
+        raise PlatformInputError(f"Name must be 1 to {MAX_ACCOUNT_NAME_LENGTH} characters")
+    return stripped
+
+
+def _validate_share_cap(credits: object) -> Optional[float]:
+    """
+    Args:
+        credits: None (no cap) or a number of credits.
+
+    Returns:
+        The cap as float, or None.
+
+    Raises:
+        PlatformInputError: If it is not None or a finite number >= 0.
+    """
+    if credits is None:
+        return None
+    if isinstance(credits, bool) or not isinstance(credits, (int, float)):
+        raise PlatformInputError("Share cap must be a number of credits or none")
+    try:
+        value = float(credits)
+    except OverflowError:
+        raise PlatformInputError("Share cap must be a finite number of at least 0") from None
+    if not math.isfinite(value) or value < 0:
+        raise PlatformInputError("Share cap must be a finite number of at least 0")
+    return value
+
+
+def _is_inside(path: Path, directory: Path) -> bool:
+    """
+    Check whether a path lies strictly inside a directory, comparing resolved paths.
+
+    Args:
+        path: Candidate path.
+        directory: Directory.
+
+    Returns:
+        True if the resolved path is below the resolved directory.
+    """
+    resolved = path.resolve()
+    root = directory.resolve()
+    return resolved != root and root in resolved.parents
+
+
+def _stored_entry(entry: Optional[Dict[str, Any]], account_id: str) -> Dict[str, Any]:
+    """
+    Build the entry_json of an imported account.
+
+    The path is the concrete file (a folder entry becomes one entry per file).
+    Refresh tokens are never stored: the manager keeps loading those entries
+    from credentials.json.
+
+    Args:
+        entry: The credentials.json entry the manager loaded the account from.
+        account_id: The account id.
+
+    Returns:
+        type, path (file entries) and the per-account overrides that were set.
+    """
+    entry = entry or {}
+    stored: Dict[str, Any] = {"type": entry.get("type", "sqlite")}
+    if stored["type"] != "refresh_token":
+        stored["path"] = account_id
+    for key in _ENTRY_OVERRIDE_KEYS:
+        if entry.get(key) is not None:
+            stored[key] = entry[key]
+    return stored
+
+
+def _audit_target(account_id: int) -> str:
+    """
+    Args:
+        account_id: Row id.
+
+    Returns:
+        The audit target label.
+    """
+    return f"account:{account_id}"
+
+
+class AccountRegistry:
+    """Account rows, their sync with the AccountManager, and the selection policy."""
+
+    def __init__(
+        self,
+        store: PlatformStore,
+        manager: AccountManager,
+        clock: Callable[[], float],
+        records: List[AccountRecord],
+        usage_rows: List[Tuple[str, str, int, float]],
+    ) -> None:
+        """
+        Use AccountRegistry.create() instead.
+
+        Args:
+            store: Open platform store.
+            manager: The account pool.
+            clock: Time source.
+            records: Live (not removed) rows.
+            usage_rows: (pool id, period, member id, credits) from account_usage.
+        """
+        self._store = store
+        self.manager = manager
+        self._clock = clock
+        self._accounts_dir = store.db_path.parent / "accounts"
+        self._records: Dict[int, AccountRecord] = {r.id: r for r in records}
+        self._by_pool: Dict[str, int] = {r.pool_id: r.id for r in records}
+        # Pool ids being added: not selectable until their row is written
+        self._pending: Set[str] = set()
+        # (pool id, period) -> member id -> credits
+        self._usage: Dict[Tuple[str, str], Dict[int, float]] = {}
+        # (pool id, period) -> credits used by members other than the owner
+        self._shared: Dict[Tuple[str, str], float] = {}
+        owners = {r.pool_id: r.owner_member_id for r in records}
+        for pool_id, period, member_id, credits in usage_rows:
+            self._add_usage(pool_id, period, member_id, credits, owners.get(pool_id))
+
+    @classmethod
+    async def create(
+        cls,
+        store: PlatformStore,
+        manager: AccountManager,
+        clock: Callable[[], float] = time.time,
+    ) -> "AccountRegistry":
+        """
+        Load the live rows and the per-account usage.
+
+        Args:
+            store: Open platform store.
+            manager: The account pool.
+            clock: Time source.
+
+        Returns:
+            A registry; call sync() next.
+        """
+
+        def load(
+            conn: sqlite3.Connection,
+        ) -> Tuple[List[AccountRecord], List[Tuple[str, str, int, float]]]:
+            records = [
+                _record_from_row(row)
+                for row in conn.execute(
+                    f"SELECT {_COLUMNS} FROM accounts WHERE removed_at IS NULL ORDER BY id"
+                )
+            ]
+            usage = [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT a.pool_id, u.period, u.member_id, u.credits FROM account_usage u "
+                    "JOIN accounts a ON a.id = u.account_id"
+                )
+            ]
+            return records, usage
+
+        records, usage = await store.run(load)
+        return cls(store, manager, clock, records, usage)
+
+    # ------------------------------------------------------------------
+    # Lookups
+    # ------------------------------------------------------------------
+
+    def get(self, account_id: int) -> Optional[AccountRecord]:
+        """
+        Args:
+            account_id: Row id.
+
+        Returns:
+            The live record, or None (unknown or removed).
+        """
+        return self._records.get(account_id)
+
+    def by_pool_id(self, pool_id: str) -> Optional[AccountRecord]:
+        """
+        Args:
+            pool_id: AccountManager account id.
+
+        Returns:
+            The live record, or None.
+        """
+        record_id = self._by_pool.get(pool_id)
+        return self._records.get(record_id) if record_id is not None else None
+
+    def list_records(self) -> List[AccountRecord]:
+        """
+        Returns:
+            Every live record, by id.
+        """
+        return [self._records[key] for key in sorted(self._records)]
+
+    def owned_by(self, member_id: int) -> List[AccountRecord]:
+        """
+        Args:
+            member_id: Member id.
+
+        Returns:
+            The member's live accounts, by id.
+        """
+        return [r for r in self.list_records() if r.owner_member_id == member_id]
+
+    def reauth_prompt(self, record: AccountRecord) -> bool:
+        """
+        Whether the re-authorize prompt shows for an account.
+
+        Args:
+            record: The account.
+
+        Returns:
+            True when reauth_needed, or from REAUTH_PROMPT_SECONDS before reauth_due_at.
+        """
+        if record.reauth_needed:
+            return True
+        due = record.reauth_due_at
+        return due is not None and self._clock() >= due - REAUTH_PROMPT_SECONDS
+
+    def status(self, record: AccountRecord) -> str:
+        """
+        Args:
+            record: The account.
+
+        Returns:
+            account_status() for the record and its pool account now.
+        """
+        return account_status(record, self.manager.get_account(record.pool_id), self._clock())
+
+    # ------------------------------------------------------------------
+    # Selection policy and usage
+    # ------------------------------------------------------------------
+
+    def is_eligible(self, account: Account) -> bool:
+        """
+        The pool selection policy. Synchronous and in memory: it runs inside
+        the manager's _select_candidate with its lock held.
+
+        Args:
+            account: Candidate pool account.
+
+        Returns:
+            False for an account without a live record (fail closed), paused or
+            needing re-authorization, at its share cap for a requester who is not
+            its owner, or with overage disallowed unless a snapshot confirms that
+            Kiro-side overage is off; otherwise True.
+        """
+        record = self.by_pool_id(account.id)
+        if record is None:
+            if account.id not in self._pending:
+                logger.warning(f"Account {account.id} has no registry record; not selecting it")
+            return False
+        if record.paused or record.reauth_needed:
+            return False
+        if record.share_cap_credits is not None:
+            ticket = current_ticket()
+            requester = ticket.member_id if ticket is not None else None
+            if requester is None or requester != record.owner_member_id:
+                period = ticket.period if ticket is not None else period_of(self._clock())
+                if self._shared.get((record.pool_id, period), 0.0) >= record.share_cap_credits:
+                    return False
+        if not record.overage_allowed:
+            snapshot = account.usage_snapshot
+            if snapshot is None or snapshot.overage_enabled:
+                return False
+        return True
+
+    def _add_usage(
+        self, pool_id: str, period: str, member_id: int, credits: float, owner: Optional[int]
+    ) -> None:
+        """
+        Add credits to the in-memory per-account usage.
+
+        Args:
+            pool_id: Pool account id.
+            period: Month "YYYY-MM".
+            member_id: Member who made the request.
+            credits: Positive credit amount.
+            owner: The account's owner, or None.
+        """
+        per_member = self._usage.setdefault((pool_id, period), {})
+        per_member[member_id] = per_member.get(member_id, 0.0) + credits
+        if member_id != owner:
+            key = (pool_id, period)
+            self._shared[key] = self._shared.get(key, 0.0) + credits
+
+    def apply_usage(self, pool_id: str, period: str, member_id: int, credits: float) -> None:
+        """
+        Record committed usage in memory (the settle step calls it after commit).
+
+        Args:
+            pool_id: Pool account that served the request.
+            period: The request's month.
+            member_id: Member who made the request.
+            credits: Credits metered on that account.
+        """
+        record = self.by_pool_id(pool_id)
+        if record is None or not isinstance(credits, (int, float)) or isinstance(credits, bool):
+            return
+        if not math.isfinite(credits) or credits <= 0:
+            return
+        self._add_usage(pool_id, period, member_id, float(credits), record.owner_member_id)
+
+    def shared_credits(self, pool_id: str, period: str) -> float:
+        """
+        Args:
+            pool_id: Pool account id.
+            period: Month "YYYY-MM".
+
+        Returns:
+            Credits members other than the owner used on the account that month.
+        """
+        return self._shared.get((pool_id, period), 0.0)
+
+    def owner_usage(
+        self, member_id: int, period: str, member_names: Mapping[int, str]
+    ) -> List[OwnerAccountUsage]:
+        """
+        Usage of each account a member joined, for the owner's page.
+
+        Args:
+            member_id: The owner.
+            period: Month "YYYY-MM".
+            member_names: Member id -> name.
+
+        Returns:
+            One entry per live account the member owns, by id.
+        """
+        result = []
+        for record in self.owned_by(member_id):
+            per_member = self._usage.get((record.pool_id, period), {})
+            by_member = sorted(
+                ((member_names.get(mid, f"#{mid}"), credits) for mid, credits in per_member.items()),
+                key=lambda item: (-item[1], item[0]),
+            )
+            result.append(OwnerAccountUsage(
+                account_id=record.id,
+                joined_at=record.created_at,
+                paused=record.paused,
+                reauth_prompt=self.reauth_prompt(record),
+                total_credits=math.fsum(per_member.values()),
+                by_member=by_member,
+            ))
+        return result
+
+    # ------------------------------------------------------------------
+    # Sync with the account manager
+    # ------------------------------------------------------------------
+
+    async def sync(self) -> None:
+        """
+        Reconcile the manager's accounts with the registry. Never raises for
+        an account that cannot be restored.
+
+        On the first start (settings key ``accounts_imported`` absent), every
+        account the manager loaded from credentials.json becomes an
+        ``admin_path`` row. Afterwards the registry is the source of truth:
+        manager accounts without a live row are dropped, and live rows missing
+        from the manager are added back (kiro-cli SQLite entries only, Ruling
+        R4); any other missing row stays ``uninitialized`` with a WARNING.
+        """
+        imported = await self._store.run(
+            lambda conn: conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (_IMPORTED_SETTING,)
+            ).fetchone()
+            is not None
+        )
+        if not imported:
+            await self._import_manager_accounts()
+            return
+
+        for pool_id in self.manager.account_ids():
+            if pool_id not in self._by_pool:
+                await self.manager.remove_account(pool_id)
+                logger.info(
+                    f"Ignoring the credentials.json entry for account {pool_id}: the "
+                    f"platform's account registry is the source of truth (add it on the "
+                    f"Accounts page to use it)"
+                )
+
+        entries = await self._store.run(
+            lambda conn: dict(
+                conn.execute("SELECT id, entry_json FROM accounts WHERE removed_at IS NULL")
+            )
+        )
+        for record in self.list_records():
+            if self.manager.get_account(record.pool_id) is None:
+                await self._restore(record, entries.get(record.id))
+
+    async def _import_manager_accounts(self) -> None:
+        """Write one admin_path row per manager account and mark the import done."""
+        now = self._clock()
+        rows = []
+        for pool_id in self.manager.account_ids():
+            entry = _stored_entry(self.manager.get_credentials_entry(pool_id), pool_id)
+            is_file = entry["type"] != "refresh_token"
+            expiry = read_registration_expiry(Path(pool_id)) if entry["type"] == "sqlite" else None
+            rows.append((pool_id, json.dumps(entry), pool_id if is_file else None, expiry))
+
+        def write(conn: sqlite3.Connection) -> List[AccountRecord]:
+            for pool_id, entry_json, db_path, expiry in rows:
+                conn.execute(
+                    "INSERT INTO accounts (pool_id, source, entry_json, db_path, gateway_owned, "
+                    "overage_allowed, reauth_due_at, created_at) VALUES (?, ?, ?, ?, 0, 1, ?, ?)",
+                    (pool_id, SOURCE_ADMIN_PATH, entry_json, db_path, expiry, now),
+                )
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, '1')", (_IMPORTED_SETTING,)
+            )
+            record_audit(conn, now, "system", "account.import", None, {"count": len(rows)})
+            return [
+                _record_from_row(row)
+                for row in conn.execute(
+                    f"SELECT {_COLUMNS} FROM accounts WHERE removed_at IS NULL ORDER BY id"
+                )
+            ]
+
+        for record in await self._store.run(write):
+            self._remember(record)
+        logger.info(f"Imported {len(rows)} account(s) from credentials.json into the registry")
+
+    async def _restore(self, record: AccountRecord, entry_json: Optional[str]) -> bool:
+        """
+        Add a live row's account back to the manager (Ruling R4).
+
+        Args:
+            record: The row.
+            entry_json: Its stored entry.
+
+        Returns:
+            True if the account is in the manager afterwards.
+        """
+        try:
+            entry = json.loads(entry_json) if entry_json is not None else None
+        except ValueError:
+            entry = None
+        if not isinstance(entry, dict):
+            logger.warning(f"Account {record.id} has no usable stored entry; it stays uninitialized")
+            return False
+        if entry.get("type") != "sqlite":
+            logger.warning(
+                f"Account {record.id} ({entry.get('type')}) is no longer listed in "
+                f"credentials.json; it stays uninitialized until it is listed again or removed"
+            )
+            return False
+        try:
+            pool_id = await self.manager.add_account(entry)
+        except ValueError as e:
+            logger.warning(f"Account {record.id} could not be loaded ({e}); it stays uninitialized")
+            return False
+        if pool_id != record.pool_id:
+            await self.manager.remove_account(pool_id)
+            logger.warning(
+                f"Account {record.id}: its file now resolves to another path; it stays uninitialized"
+            )
+            return False
+        return True
+
+    def _remember(self, record: AccountRecord) -> None:
+        """
+        Keep a live record in memory (or forget a removed one).
+
+        Args:
+            record: The committed row.
+        """
+        if record.removed_at is not None:
+            self._records.pop(record.id, None)
+            if self._by_pool.get(record.pool_id) == record.id:
+                del self._by_pool[record.pool_id]
+            return
+        self._records[record.id] = record
+        self._by_pool[record.pool_id] = record.id
+
+    # ------------------------------------------------------------------
+    # Adding accounts
+    # ------------------------------------------------------------------
+
+    def _check_in_pool(self, db_path: Path) -> None:
+        """
+        Refuse a database whose file or login is already in the pool.
+
+        Args:
+            db_path: Candidate kiro-cli database (exists, has a token row).
+
+        Raises:
+            PlatformInputError: Same resolved path or same login identity.
+        """
+        resolved = str(db_path.resolve())
+        identity = _identity_key_for_path(db_path, "sqlite")
+        if (
+            resolved in self._by_pool
+            or self.manager.get_account(resolved) is not None
+            or (identity is not None and self.manager.account_with_identity(identity) is not None)
+        ):
+            raise PlatformInputError("This account is already in the pool")
+
+    async def add_admin_path(self, path: str, *, name: Optional[str], actor: str) -> AccountRecord:
+        """
+        Add an existing kiro-cli database by path (it is used in place, never copied).
+
+        Checks, in order: the file exists; it is a SQLite database with an
+        auth_kv table and a token row; it is not inside <data_dir>/accounts/;
+        it is not already in the pool (same resolved path or same login).
+
+        Args:
+            path: Database path on the gateway host.
+            name: Label, or None.
+            actor: Audit actor.
+
+        Returns:
+            The new record (uninitialized if initialization failed).
+
+        Raises:
+            PlatformInputError: For the first failed check or an invalid name.
+        """
+        if not isinstance(path, str) or not path.strip() or len(path) > MAX_PATH_LENGTH:
+            raise PlatformInputError(f"Enter a database file path (at most {MAX_PATH_LENGTH} characters)")
+        label = _validate_name(name)
+        db_path = Path(path.strip()).expanduser()
+        if not db_path.is_file():
+            raise PlatformInputError("Database file not found")
+        if not _has_auth_kv_table(db_path):
+            raise PlatformInputError("This file is not a kiro-cli database (no auth_kv table)")
+        if _identity_key_for_path(db_path, "sqlite") is None:
+            raise PlatformInputError("This database holds no login; log in with kiro-cli first")
+        if _is_inside(db_path, self._accounts_dir):
+            raise PlatformInputError(
+                "This file is in the gateway's own accounts directory and cannot be added by path"
+            )
+        self._check_in_pool(db_path)
+        return await self._add(
+            db_path, source=SOURCE_ADMIN_PATH, owner_member_id=None, name=label,
+            reauth_due_at=read_registration_expiry(db_path), actor=actor,
+        )
+
+    async def add_gateway_account(
+        self,
+        db_path: Path,
+        *,
+        source: str,
+        owner_member_id: Optional[int],
+        name: Optional[str],
+        reauth_due_at: Optional[float],
+        actor: str,
+    ) -> AccountRecord:
+        """
+        Add a database the gateway wrote under <data_dir>/accounts/ (device login).
+
+        Args:
+            db_path: The written kiro-cli database.
+            source: "admin_login" or "owner_login".
+            owner_member_id: Owning member (required for owner_login).
+            name: Label, or None.
+            reauth_due_at: Registration expiry, or None.
+            actor: Audit actor.
+
+        Returns:
+            The new record (uninitialized if initialization failed).
+
+        Raises:
+            PlatformInputError: For a bad source, a missing owner, a file outside
+                <data_dir>/accounts/ or without a login, or an account already in the pool.
+        """
+        if source not in _GATEWAY_SOURCES:
+            raise PlatformInputError("Gateway accounts come from an admin or owner login")
+        if source == SOURCE_OWNER_LOGIN and owner_member_id is None:
+            raise PlatformInputError("An owner login needs its member")
+        if reauth_due_at is not None and not (
+            isinstance(reauth_due_at, (int, float)) and math.isfinite(reauth_due_at)
+        ):
+            raise PlatformInputError("Re-authorization time must be a finite number")
+        label = _validate_name(name)
+        db_path = Path(db_path)
+        if not _is_inside(db_path, self._accounts_dir) or not db_path.is_file():
+            raise PlatformInputError("Gateway account files must be in the gateway's accounts directory")
+        if not _has_auth_kv_table(db_path) or _identity_key_for_path(db_path, "sqlite") is None:
+            raise PlatformInputError("The written account database holds no login")
+        self._check_in_pool(db_path)
+        return await self._add(
+            db_path, source=source, owner_member_id=owner_member_id, name=label,
+            reauth_due_at=reauth_due_at, actor=actor,
+        )
+
+    async def _add(
+        self,
+        db_path: Path,
+        *,
+        source: str,
+        owner_member_id: Optional[int],
+        name: Optional[str],
+        reauth_due_at: Optional[float],
+        actor: str,
+    ) -> AccountRecord:
+        """
+        Add a checked database to the manager, write its row, then initialize it
+        and fetch its usage once.
+
+        A removed row for the same file is reused (pool_id is unique), with
+        fresh settings.
+
+        Args:
+            db_path: Checked kiro-cli database.
+            source: Row source.
+            owner_member_id: Owning member, or None.
+            name: Validated label, or None.
+            reauth_due_at: Registration expiry, or None.
+            actor: Audit actor.
+
+        Returns:
+            The committed record.
+
+        Raises:
+            PlatformInputError: The account or its login joined the pool
+                meanwhile, or the owner does not exist.
+        """
+        entry = {"type": "sqlite", "path": str(db_path.resolve())}
+        try:
+            pool_id = await self.manager.add_account(entry)
+        except DuplicateAccountError:
+            raise PlatformInputError("This account is already in the pool") from None
+        except ValueError as e:
+            raise PlatformInputError(f"The account could not be added: {e}") from None
+        self._pending.add(pool_id)
+        now = self._clock()
+        gateway_owned = int(source in _GATEWAY_SOURCES)
+        action = "account.join" if source == SOURCE_OWNER_LOGIN else "account.add"
+
+        def write(conn: sqlite3.Connection) -> AccountRecord:
+            if owner_member_id is not None and conn.execute(
+                "SELECT 1 FROM members WHERE id = ?", (owner_member_id,)
+            ).fetchone() is None:
+                raise PlatformInputError("Member not found")
+            # The database file is the account id (a resolved path)
+            values = (
+                name, source, owner_member_id, json.dumps(entry), pool_id, gateway_owned,
+                reauth_due_at, now,
+            )
+            removed = conn.execute(
+                "SELECT id FROM accounts WHERE pool_id = ? AND removed_at IS NOT NULL", (pool_id,)
+            ).fetchone()
+            if removed is not None:
+                conn.execute(
+                    "UPDATE accounts SET name = ?, source = ?, owner_member_id = ?, entry_json = ?, "
+                    "db_path = ?, gateway_owned = ?, share_cap_credits = NULL, overage_allowed = 1, "
+                    "paused = 0, reauth_needed = 0, reauth_due_at = ?, created_at = ?, "
+                    "removed_at = NULL WHERE id = ?",
+                    (*values, removed[0]),
+                )
+                row_id = removed[0]
+            else:
+                row_id = conn.execute(
+                    "INSERT INTO accounts (name, source, owner_member_id, entry_json, db_path, "
+                    "gateway_owned, reauth_due_at, created_at, pool_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (*values, pool_id),
+                ).lastrowid
+            record_audit(conn, now, actor, action, _audit_target(row_id), {"source": source})
+            return _record_from_row(
+                conn.execute(f"SELECT {_COLUMNS} FROM accounts WHERE id = ?", (row_id,)).fetchone()
+            )
+
+        try:
+            record = await self._store.run(write)
+        except BaseException:
+            await self.manager.remove_account(pool_id)
+            raise
+        finally:
+            self._pending.discard(pool_id)
+        self._remember(record)
+        logger.info(f"Account {record.id} added to the pool ({source})")
+
+        if not await self.manager.reinitialize_account(pool_id):
+            logger.warning(f"Account {record.id} could not be initialized; it stays uninitialized")
+        await self.manager.refresh_usage(pool_id)
+        return self._records.get(record.id, record)
+
+    # ------------------------------------------------------------------
+    # Changing accounts
+    # ------------------------------------------------------------------
+
+    def _live(self, account_id: int, owner_member_id: Optional[int] = None) -> AccountRecord:
+        """
+        Args:
+            account_id: Row id.
+            owner_member_id: When set, the record must be owned by this member.
+
+        Returns:
+            The live record.
+
+        Raises:
+            PlatformInputError: "Account not found" (also for another member's account).
+        """
+        record = self._records.get(account_id)
+        if record is None or (
+            owner_member_id is not None and record.owner_member_id != owner_member_id
+        ):
+            raise PlatformInputError(_NOT_FOUND)
+        return record
+
+    async def _update(
+        self,
+        account_id: int,
+        changes: Dict[str, Any],
+        *,
+        actor: str,
+        action: str,
+        detail: Optional[Dict[str, Any]] = None,
+        owner_member_id: Optional[int] = None,
+        always: bool = False,
+    ) -> AccountRecord:
+        """
+        Change columns of a live row in one transaction with its audit row.
+        Unless ``always`` is set, nothing is written (and nothing audited)
+        when no value changes.
+
+        Args:
+            account_id: Row id.
+            changes: Column -> new value.
+            actor: Audit actor.
+            action: Audit action.
+            detail: Audit detail.
+            owner_member_id: When set, the record must be owned by this member.
+            always: Write and audit even when the values are unchanged.
+
+        Returns:
+            The record after the change.
+
+        Raises:
+            PlatformInputError: If the account is not found.
+        """
+        self._live(account_id, owner_member_id)
+        now = self._clock()
+
+        def write(conn: sqlite3.Connection) -> AccountRecord:
+            row = conn.execute(
+                f"SELECT {_COLUMNS} FROM accounts WHERE id = ? AND removed_at IS NULL", (account_id,)
+            ).fetchone()
+            if row is None:
+                raise PlatformInputError(_NOT_FOUND)
+            record = _record_from_row(row)
+            current = {column: getattr(record, column) for column in changes}
+            if not always and all(current[c] == changes[c] for c in changes):
+                return record
+            assignments = ", ".join(f"{column} = ?" for column in changes)
+            values = [int(v) if isinstance(v, bool) else v for v in changes.values()]
+            conn.execute(f"UPDATE accounts SET {assignments} WHERE id = ?", (*values, account_id))
+            record_audit(conn, now, actor, action, _audit_target(account_id), detail)
+            return replace(record, **changes)
+
+        record = await self._store.run(write)
+        self._remember(record)
+        return record
+
+    async def rename(self, account_id: int, name: Optional[str], *, actor: str) -> AccountRecord:
+        """
+        Args:
+            account_id: Row id.
+            name: New label, or None to clear it.
+            actor: Audit actor.
+
+        Returns:
+            The updated record.
+
+        Raises:
+            PlatformInputError: Unknown account or invalid name.
+        """
+        label = _validate_name(name)
+        return await self._update(
+            account_id, {"name": label}, actor=actor, action="account.rename", detail={"name": label}
+        )
+
+    async def set_paused(
+        self, account_id: int, paused: bool, *, actor: str, owner_member_id: Optional[int] = None
+    ) -> AccountRecord:
+        """
+        Pause or resume an account (the admin, or its owner).
+
+        Args:
+            account_id: Row id.
+            paused: Target state.
+            actor: Audit actor.
+            owner_member_id: When set, only this member's own account may change.
+
+        Returns:
+            The updated record.
+
+        Raises:
+            PlatformInputError: Unknown account, or not owned by owner_member_id.
+        """
+        record = await self._update(
+            account_id, {"paused": bool(paused)}, actor=actor,
+            action="account.pause" if paused else "account.resume",
+            owner_member_id=owner_member_id,
+        )
+        logger.info(f"Account {account_id} {'paused' if paused else 'resumed'} by {actor}")
+        return record
+
+    async def set_share_cap(
+        self, account_id: int, credits: Optional[float], *, actor: str
+    ) -> AccountRecord:
+        """
+        Args:
+            account_id: Row id.
+            credits: Monthly credits other members may use, or None for no cap.
+            actor: Audit actor.
+
+        Returns:
+            The updated record.
+
+        Raises:
+            PlatformInputError: Unknown account or invalid cap.
+        """
+        cap = _validate_share_cap(credits)
+        return await self._update(
+            account_id, {"share_cap_credits": cap}, actor=actor, action="account.share_cap",
+            detail={"credits": cap},
+        )
+
+    async def set_overage_allowed(self, account_id: int, allowed: bool, *, actor: str) -> AccountRecord:
+        """
+        Allow or disallow paid overage. Disallowing fetches a usage snapshot
+        once after the commit, so the account is usable again as soon as Kiro
+        confirms its overage is off.
+
+        Args:
+            account_id: Row id.
+            allowed: Target state.
+            actor: Audit actor.
+
+        Returns:
+            The updated record.
+
+        Raises:
+            PlatformInputError: Unknown account.
+        """
+        record = await self._update(
+            account_id, {"overage_allowed": bool(allowed)}, actor=actor, action="account.overage",
+            detail={"allowed": bool(allowed)},
+        )
+        if not allowed:
+            await self.manager.refresh_usage(record.pool_id)
+        return record
+
+    async def mark_reauth_needed(self, pool_id: str) -> None:
+        """
+        Flag an account whose login was rejected (invalid_grant); it is skipped
+        until it is re-authorized or re-checked.
+
+        Args:
+            pool_id: Pool account id.
+        """
+        record = self.by_pool_id(pool_id)
+        if record is None or record.reauth_needed:
+            return
+        await self._update(
+            record.id, {"reauth_needed": True}, actor="system", action="account.reauth_needed"
+        )
+        logger.warning(f"Account {record.id} needs re-authorization: its login was rejected")
+
+    async def recheck(self, account_id: int, *, actor: str) -> AccountRecord:
+        """
+        Initialize an account again (e.g. after the admin logged in with kiro-cli).
+
+        On success the reauth flag is cleared and the registration expiry is
+        read again from the file.
+
+        Args:
+            account_id: Row id.
+            actor: Audit actor.
+
+        Returns:
+            The record after the check.
+
+        Raises:
+            PlatformInputError: Unknown account.
+        """
+        record = self._live(account_id)
+        ok = await self._ensure_in_manager(record) and await self.manager.reinitialize_account(
+            record.pool_id
+        )
+        changes: Dict[str, Any] = {}
+        if ok:
+            changes["reauth_needed"] = False
+            expiry = read_registration_expiry(Path(record.db_path)) if record.db_path else None
+            if expiry is not None:
+                changes["reauth_due_at"] = expiry
+        now = self._clock()
+
+        def write(conn: sqlite3.Connection) -> None:
+            if changes:
+                assignments = ", ".join(f"{column} = ?" for column in changes)
+                conn.execute(
+                    f"UPDATE accounts SET {assignments} WHERE id = ? AND removed_at IS NULL",
+                    (*[int(v) if isinstance(v, bool) else v for v in changes.values()], account_id),
+                )
+            record_audit(conn, now, actor, "account.recheck", _audit_target(account_id), {"ok": ok})
+
+        await self._store.run(write)
+        current = self._records.get(account_id)
+        if current is not None and changes:
+            current = replace(current, **changes)
+            self._remember(current)
+        logger.info(f"Account {account_id} re-check {'succeeded' if ok else 'failed'}")
+        return current or record
+
+    async def replace_gateway_tokens(
+        self, account_id: int, *, reauth_due_at: Optional[float], actor: str
+    ) -> AccountRecord:
+        """
+        Finish a re-authorization: the token file was replaced in place.
+
+        Clears the reauth flag, stores the new registration expiry and
+        initializes the account again.
+
+        Args:
+            account_id: Row id of a gateway-owned account.
+            reauth_due_at: New registration expiry, or None.
+            actor: Audit actor.
+
+        Returns:
+            The updated record.
+
+        Raises:
+            PlatformInputError: Unknown or not gateway-owned account.
+        """
+        if not self._live(account_id).gateway_owned:
+            raise PlatformInputError("Only accounts the gateway logged in can be re-authorized here")
+        record = await self._update(
+            account_id, {"reauth_needed": False, "reauth_due_at": reauth_due_at},
+            actor=actor, action="account.reauth", always=True,
+        )
+        if await self._ensure_in_manager(record) and not await self.manager.reinitialize_account(
+            record.pool_id
+        ):
+            logger.warning(f"Account {account_id} could not be initialized after re-authorization")
+        return record
+
+    async def _ensure_in_manager(self, record: AccountRecord) -> bool:
+        """
+        Args:
+            record: A live record.
+
+        Returns:
+            True if its account is in the manager (adding it back when possible).
+        """
+        if self.manager.get_account(record.pool_id) is not None:
+            return True
+        entry_json = await self._store.run(
+            lambda conn: (conn.execute(
+                "SELECT entry_json FROM accounts WHERE id = ?", (record.id,)
+            ).fetchone() or (None,))[0]
+        )
+        return await self._restore(record, entry_json)
+
+    # ------------------------------------------------------------------
+    # Removing accounts
+    # ------------------------------------------------------------------
+
+    async def remove(
+        self, account_id: int, *, actor: str, owner_member_id: Optional[int] = None
+    ) -> None:
+        """
+        Remove an account: from the manager first, then mark the row removed.
+
+        Requests already using the account finish normally. For a
+        gateway-owned account the token file (and its -wal/-shm files and
+        empty directory) under <data_dir>/accounts/ is deleted; nothing
+        outside that directory is ever deleted.
+
+        Args:
+            account_id: Row id.
+            actor: Audit actor.
+            owner_member_id: When set, the owner leaves: the account must be theirs
+                (audited as account.leave).
+
+        Raises:
+            PlatformInputError: Unknown account, or not owned by owner_member_id.
+        """
+        record = self._live(account_id, owner_member_id)
+        await self.manager.remove_account(record.pool_id)
+        now = self._clock()
+        action = "account.leave" if owner_member_id is not None else "account.remove"
+
+        def write(conn: sqlite3.Connection) -> AccountRecord:
+            conn.execute(
+                "UPDATE accounts SET removed_at = ? WHERE id = ? AND removed_at IS NULL",
+                (now, account_id),
+            )
+            record_audit(conn, now, actor, action, _audit_target(account_id))
+            return replace(record, removed_at=now)
+
+        self._remember(await self._store.run(write))
+        if record.gateway_owned and record.db_path:
+            self._delete_gateway_files(Path(record.db_path))
+        logger.info(f"Account {account_id} removed from the pool by {actor}")
+
+    def _delete_gateway_files(self, db_path: Path) -> None:
+        """
+        Delete a gateway-owned token database, its -wal/-shm files and its
+        directory once empty, but only paths that resolve inside
+        <data_dir>/accounts/ (a symlink pointing elsewhere is never followed).
+
+        Args:
+            db_path: The account's database file.
+        """
+        for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            if not (candidate.exists() or candidate.is_symlink()):
+                continue
+            if not _is_inside(candidate, self._accounts_dir):
+                logger.warning(
+                    f"Not deleting {candidate.name}: it is outside the gateway's accounts directory"
+                )
+                continue
+            try:
+                candidate.unlink()
+            except OSError as e:
+                logger.warning(f"Could not delete {candidate.name}: {e}")
+        directory = db_path.parent
+        try:
+            if (
+                not directory.is_symlink()
+                and _is_inside(directory, self._accounts_dir)
+                and directory.is_dir()
+                and not any(directory.iterdir())
+            ):
+                directory.rmdir()
+        except OSError as e:
+            logger.warning(f"Could not delete the account directory {directory.name}: {e}")

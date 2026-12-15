@@ -53,7 +53,7 @@ from kiro.config import (
     SSL_VERIFY,
     STREAMING_READ_TIMEOUT,
 )
-from kiro.account_errors import AccountAuthError
+from kiro.account_errors import AccountAuthError, oidc_error_code
 from kiro.auth import KiroAuthManager
 from kiro.utils import get_kiro_generation_headers, get_kiro_headers
 from kiro.network_errors import classify_network_error, get_short_error_message, NetworkErrorInfo
@@ -70,7 +70,8 @@ def _account_auth_error(exc: Exception) -> AccountAuthError:
 
     Returns:
         The AccountAuthError to raise. For a rejected refresh request only the
-        status code is kept: the response body is not included.
+        status code is kept in the message: the response body is not included.
+        Its OIDC error code (e.g. ``invalid_grant``) is kept in ``error_code``.
     """
     if isinstance(exc, httpx.HTTPStatusError):
         message = (
@@ -79,7 +80,7 @@ def _account_auth_error(exc: Exception) -> AccountAuthError:
         )
     else:
         message = str(exc) or "Failed to obtain an access token for this Kiro account."
-    return AccountAuthError(message)
+    return AccountAuthError(message, error_code=oidc_error_code(exc))
 
 
 class KiroHttpClient:

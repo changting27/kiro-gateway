@@ -256,6 +256,10 @@ def validate_configuration() -> None:
     
     # If no credentials found, show helpful error
     if not has_refresh_token and not has_creds_file and not has_cli_db:
+        if PLATFORM_ENABLED:
+            # Decision 9: the admin adds the first account from the UI
+            logger.warning("Platform: no Kiro account configured yet; add one on the Accounts page")
+            return
         if not env_file.exists():
             # No .env file and no environment variables
             errors.append(
@@ -379,53 +383,90 @@ async def lifespan(app: FastAPI):
             f"for this process only (OS trust store untouched)"
         )
     
-    # --- Platform runtime (team account platform) ---
+    # Everything up to yield runs in one try: on any startup failure the
+    # platform runtime is deactivated and closed and the HTTP client closed.
     platform_runtime = None
-    if PLATFORM_ENABLED:
-        platform_settings = PlatformSettings.from_config()
-        platform_errors = validate_platform_settings(
-            platform_settings, account_system=ACCOUNT_SYSTEM
-        )
-        if platform_errors:
-            for message in platform_errors:
-                logger.error(f"Platform configuration: {message}")
-            await app.state.http_client.aclose()
-            raise RuntimeError("Platform configuration is invalid")
-        platform_runtime = await start_platform(platform_settings)
-    # --- end platform runtime ---
+    started = False
+    try:
+        # --- Platform runtime (team account platform) ---
+        if PLATFORM_ENABLED:
+            platform_settings = PlatformSettings.from_config()
+            platform_errors = validate_platform_settings(
+                platform_settings, account_system=ACCOUNT_SYSTEM
+            )
+            if platform_errors:
+                for message in platform_errors:
+                    logger.error(f"Platform configuration: {message}")
+                raise RuntimeError("Platform configuration is invalid")
+            platform_runtime = await start_platform(platform_settings)
+        # --- end platform runtime ---
 
-    # ==============================================================================
-    # Legacy Fallback: .env → credentials.json
-    # ==============================================================================
-    creds_path = Path(ACCOUNTS_CONFIG_FILE)
-    
-    # Check if we have legacy .env credentials
-    has_refresh_token = bool(REFRESH_TOKEN)
-    has_creds_file = bool(KIRO_CREDS_FILE) and Path(KIRO_CREDS_FILE).expanduser().exists()
-    has_cli_db = bool(KIRO_CLI_DB_FILE) and Path(KIRO_CLI_DB_FILE).expanduser().exists()
-    
-    # Helper function to add optional per-account overrides from .env
-    def _add_env_overrides(entry: dict) -> None:
-        """Add optional per-account overrides from .env (only if set)"""
-        profile_arn = os.getenv("PROFILE_ARN")
-        if profile_arn:
-            entry["profile_arn"] = profile_arn
+        # ==============================================================================
+        # Legacy Fallback: .env → credentials.json
+        # ==============================================================================
+        creds_path = Path(ACCOUNTS_CONFIG_FILE)
+
+        # Check if we have legacy .env credentials
+        has_refresh_token = bool(REFRESH_TOKEN)
+        has_creds_file = bool(KIRO_CREDS_FILE) and Path(KIRO_CREDS_FILE).expanduser().exists()
+        has_cli_db = bool(KIRO_CLI_DB_FILE) and Path(KIRO_CLI_DB_FILE).expanduser().exists()
+
+        # Helper function to add optional per-account overrides from .env
+        def _add_env_overrides(entry: dict) -> None:
+            """Add optional per-account overrides from .env (only if set)"""
+            profile_arn = os.getenv("PROFILE_ARN")
+            if profile_arn:
+                entry["profile_arn"] = profile_arn
         
-        region = os.getenv("KIRO_REGION")
-        if region:
-            entry["region"] = region
+            region = os.getenv("KIRO_REGION")
+            if region:
+                entry["region"] = region
         
-        api_region = os.getenv("KIRO_API_REGION")
-        if api_region:
-            entry["api_region"] = api_region
-    
-    if ACCOUNT_SYSTEM:
-        # Account system enabled: create credentials.json ONCE (migration)
-        if not creds_path.exists():
+            api_region = os.getenv("KIRO_API_REGION")
+            if api_region:
+                entry["api_region"] = api_region
+
+        if ACCOUNT_SYSTEM:
+            # Account system enabled: create credentials.json ONCE (migration)
+            if not creds_path.exists():
+                if has_refresh_token or has_creds_file or has_cli_db:
+                    logger.info("credentials.json not found, creating from .env (one-time migration)")
+                    credentials = []
+
+                    # Priority: SQLite DB > JSON file > environment variables (same as KiroAuthManager)
+                    if has_cli_db:
+                        entry = {
+                            "type": "sqlite",
+                            "path": KIRO_CLI_DB_FILE
+                        }
+                        _add_env_overrides(entry)
+                        credentials.append(entry)
+                    elif has_creds_file:
+                        entry = {
+                            "type": "json",
+                            "path": KIRO_CREDS_FILE
+                        }
+                        _add_env_overrides(entry)
+                        credentials.append(entry)
+                    elif has_refresh_token:
+                        entry = {
+                            "type": "refresh_token",
+                            "refresh_token": REFRESH_TOKEN
+                        }
+                        _add_env_overrides(entry)
+                        credentials.append(entry)
+
+                    # Save credentials.json
+                    with open(creds_path, 'w', encoding='utf-8') as f:
+                        json.dump(credentials, f, indent=2, ensure_ascii=False)
+
+                    logger.info("Created credentials.json from .env (one-time migration)")
+        else:
+            # Legacy mode: ALWAYS recreate credentials.json from .env
             if has_refresh_token or has_creds_file or has_cli_db:
-                logger.info("credentials.json not found, creating from .env (one-time migration)")
+                logger.debug("Legacy mode: recreating credentials.json from .env")
                 credentials = []
-                
+
                 # Priority: SQLite DB > JSON file > environment variables (same as KiroAuthManager)
                 if has_cli_db:
                     entry = {
@@ -449,117 +490,101 @@ async def lifespan(app: FastAPI):
                     _add_env_overrides(entry)
                     credentials.append(entry)
             
-                # Save credentials.json
+                # Save credentials.json (overwrite if exists)
                 with open(creds_path, 'w', encoding='utf-8') as f:
                     json.dump(credentials, f, indent=2, ensure_ascii=False)
-                
-                logger.info("Created credentials.json from .env (one-time migration)")
-    else:
-        # Legacy mode: ALWAYS recreate credentials.json from .env
-        if has_refresh_token or has_creds_file or has_cli_db:
-            logger.debug("Legacy mode: recreating credentials.json from .env")
-            credentials = []
             
-            # Priority: SQLite DB > JSON file > environment variables (same as KiroAuthManager)
-            if has_cli_db:
-                entry = {
-                    "type": "sqlite",
-                    "path": KIRO_CLI_DB_FILE
-                }
-                _add_env_overrides(entry)
-                credentials.append(entry)
-            elif has_creds_file:
-                entry = {
-                    "type": "json",
-                    "path": KIRO_CREDS_FILE
-                }
-                _add_env_overrides(entry)
-                credentials.append(entry)
-            elif has_refresh_token:
-                entry = {
-                    "type": "refresh_token",
-                    "refresh_token": REFRESH_TOKEN
-                }
-                _add_env_overrides(entry)
-                credentials.append(entry)
-            
-            # Save credentials.json (overwrite if exists)
-            with open(creds_path, 'w', encoding='utf-8') as f:
-                json.dump(credentials, f, indent=2, ensure_ascii=False)
-            
-            logger.debug("credentials.json recreated from .env (legacy mode)")
-    
-    # ==============================================================================
-    # Create AccountManager
-    # ==============================================================================
-    app.state.account_manager = AccountManager(
-        credentials_file=ACCOUNTS_CONFIG_FILE,
-        state_file=ACCOUNTS_STATE_FILE
-    )
-    
-    # Load credentials and state
-    await app.state.account_manager.load_credentials()
-    await app.state.account_manager.load_state()
-    
-    # Store account_system flag
-    app.state.account_system = ACCOUNT_SYSTEM
-    
-    # ==============================================================================
-    # Initialize every account (blocking, one at a time)
-    # ==============================================================================
-    all_accounts = list(app.state.account_manager._accounts.keys())
+                logger.debug("credentials.json recreated from .env (legacy mode)")
 
-    if not all_accounts:
-        logger.error("No accounts configured in credentials.json")
-        raise RuntimeError("No accounts configured in credentials.json")
-
-    # Start from the sticky index in state.json so the current account is ready first
-    start_index = app.state.account_manager._current_account_index
-
-    # Initialize all accounts, not just the first working one, so the usage poller
-    # can watch every account, including accounts also used on other machines.
-    # Attempts are sequential with a random pause in between, never concurrent.
-    initialized_count = 0
-
-    for i in range(len(all_accounts)):
-        if i > 0:
-            await _startup_init_pause()
-
-        current_index = (start_index + i) % len(all_accounts)
-        account_id = all_accounts[current_index]
-
-        logger.info(f"Attempting to initialize account: {account_id}")
-
-        success = await app.state.account_manager._initialize_account(account_id)
-
-        if success:
-            logger.info(f"Successfully initialized account: {account_id}")
-            initialized_count += 1
-        else:
-            logger.warning(f"Failed to initialize account: {account_id}")
-
-    if initialized_count == 0:
-        logger.error("Failed to initialize any account. Check your credentials.")
-        raise RuntimeError("Failed to initialize any account")
-
-    logger.info(f"Initialized {initialized_count}/{len(all_accounts)} account(s) at startup")
-    
-    # Save initial state
-    await app.state.account_manager._save_state()
-    
-    # Start background task for periodic state saving
-    save_task = asyncio.create_task(
-        app.state.account_manager.save_state_periodically()
-    )
-    
-    # Start background usage poller (account system only)
-    poll_task = None
-    if ACCOUNT_SYSTEM:
-        poll_task = asyncio.create_task(
-            app.state.account_manager.poll_usage_periodically()
+        # ==============================================================================
+        # Create AccountManager
+        # ==============================================================================
+        app.state.account_manager = AccountManager(
+            credentials_file=ACCOUNTS_CONFIG_FILE,
+            state_file=ACCOUNTS_STATE_FILE
         )
     
-    logger.info("Account system initialized successfully")
+        # Load credentials and state. With the platform on, the account registry
+        # decides the pool (attach_pool) before state.json is applied.
+        await app.state.account_manager.load_credentials()
+        if platform_runtime is not None:
+            await platform_runtime.attach_pool(app.state.account_manager)
+        await app.state.account_manager.load_state()
+
+        # Store account_system flag
+        app.state.account_system = ACCOUNT_SYSTEM
+
+        # ==============================================================================
+        # Initialize every account (blocking, one at a time)
+        # ==============================================================================
+        all_accounts = list(app.state.account_manager._accounts.keys())
+
+        if not all_accounts:
+            if platform_runtime is None:
+                logger.error("No accounts configured in credentials.json")
+                raise RuntimeError("No accounts configured in credentials.json")
+            # Decision 9: the admin can add the first account from the UI
+            logger.warning("No Kiro accounts in the pool yet; add one on the Accounts page")
+
+        # Start from the sticky index in state.json so the current account is ready first
+        start_index = app.state.account_manager._current_account_index
+
+        # Initialize all accounts, not just the first working one, so the usage poller
+        # can watch every account, including accounts also used on other machines.
+        # Attempts are sequential with a random pause in between, never concurrent.
+        initialized_count = 0
+
+        for i in range(len(all_accounts)):
+            if i > 0:
+                await _startup_init_pause()
+
+            current_index = (start_index + i) % len(all_accounts)
+            account_id = all_accounts[current_index]
+
+            logger.info(f"Attempting to initialize account: {account_id}")
+
+            success = await app.state.account_manager._initialize_account(account_id)
+
+            if success:
+                logger.info(f"Successfully initialized account: {account_id}")
+                initialized_count += 1
+            else:
+                logger.warning(f"Failed to initialize account: {account_id}")
+
+        if initialized_count == 0 and all_accounts:
+            if platform_runtime is None:
+                logger.error("Failed to initialize any account. Check your credentials.")
+                raise RuntimeError("Failed to initialize any account")
+            logger.warning(
+                "No Kiro account could be initialized at startup; check them on the Accounts page"
+            )
+
+        logger.info(f"Initialized {initialized_count}/{len(all_accounts)} account(s) at startup")
+    
+        # Save initial state
+        await app.state.account_manager._save_state()
+    
+        # Start background task for periodic state saving
+        save_task = asyncio.create_task(
+            app.state.account_manager.save_state_periodically()
+        )
+    
+        # Start background usage poller (account system only)
+        poll_task = None
+        if ACCOUNT_SYSTEM:
+            poll_task = asyncio.create_task(
+                app.state.account_manager.poll_usage_periodically()
+            )
+
+        logger.info("Account system initialized successfully")
+        started = True
+    finally:
+        if not started:
+            if platform_runtime is not None:
+                set_active_runtime(None)
+                await platform_runtime.close()
+            await app.state.http_client.aclose()
+            logger.info("Startup failed; platform runtime and shared HTTP client closed")
     
     yield
     

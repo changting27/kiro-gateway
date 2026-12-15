@@ -1978,6 +1978,53 @@ class TestAccountAuthErrors:
         assert exc_info.value.__cause__ is error
 
     @pytest.mark.asyncio
+    async def test_account_auth_error_carries_oidc_error_code(self, mock_auth_manager_for_http):
+        """
+        What it does: A rejected refresh with {"error": "invalid_grant"} keeps that code.
+        Purpose: The pool can tell a revoked login (re-authorization) from other failures,
+        while the message stays the same as before.
+        """
+        from kiro.account_errors import AccountAuthError
+
+        error = httpx.HTTPStatusError(
+            "rejected",
+            request=httpx.Request("POST", "https://oidc.example.com/token"),
+            response=httpx.Response(400, json={"error": "invalid_grant"}),
+        )
+        chained = ValueError("Token expired and refresh failed.")
+        chained.__cause__ = error
+        cases = [
+            (error, "Token refresh was rejected (HTTP 400). "
+                    "Log in to this Kiro account again (e.g. 'kiro-cli login')."),
+            (chained, "Token expired and refresh failed."),
+        ]
+
+        for raised, message in cases:
+            mock_auth_manager_for_http.get_access_token = AsyncMock(side_effect=raised)
+            http_client = KiroHttpClient(mock_auth_manager_for_http)
+            with patch.object(http_client, "_get_client", return_value=self._client_returning()):
+                with pytest.raises(AccountAuthError) as exc_info:
+                    await http_client.request_with_retry("POST", "https://api.example.com/x", {})
+            assert str(exc_info.value) == message
+            assert exc_info.value.error_code == "invalid_grant"
+
+    @pytest.mark.asyncio
+    async def test_account_auth_error_without_oidc_code(self, mock_auth_manager_for_http):
+        """
+        What it does: A plain ValueError from get_access_token has no error code.
+        Purpose: Only a parsed OIDC error field sets error_code.
+        """
+        from kiro.account_errors import AccountAuthError
+
+        mock_auth_manager_for_http.get_access_token = AsyncMock(side_effect=ValueError("no token"))
+        http_client = KiroHttpClient(mock_auth_manager_for_http)
+        with patch.object(http_client, "_get_client", return_value=self._client_returning()):
+            with pytest.raises(AccountAuthError) as exc_info:
+                await http_client.request_with_retry("POST", "https://api.example.com/x", {})
+
+        assert exc_info.value.error_code is None
+
+    @pytest.mark.asyncio
     async def test_failed_force_refresh_after_403_becomes_account_auth_error(
         self, mock_auth_manager_for_http
     ):

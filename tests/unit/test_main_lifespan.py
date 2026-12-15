@@ -1153,8 +1153,24 @@ class _PlatformMockAccountManager:
     def __init__(self, credentials_file, state_file):
         self._accounts = {"test": MagicMock()}
         self._current_account_index = 0
+        self.selection_policy = None
 
     async def load_credentials(self):
+        pass
+
+    def account_ids(self):
+        return list(self._accounts)
+
+    def get_account(self, account_id):
+        return self._accounts.get(account_id)
+
+    def get_credentials_entry(self, account_id):
+        return {"type": "refresh_token", "refresh_token": "test-refresh-EXAMPLE"}
+
+    def set_selection_policy(self, policy):
+        self.selection_policy = policy
+
+    def set_auth_failure_listener(self, listener):
         pass
 
     async def load_state(self):
@@ -1229,7 +1245,7 @@ class TestLifespanPlatform:
         Purpose: The runtime is active inside, PROXY_API_KEY resolves to an admin, and
         the runtime is cleared after exit.
         """
-        from kiro.platform.active import get_active_runtime
+        from kiro.platform.active import get_active_runtime, set_active_runtime
 
         self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
         with patch("main.AccountManager", _PlatformMockAccountManager):
@@ -1237,12 +1253,24 @@ class TestLifespanPlatform:
                 mock_client_class.return_value = AsyncMock()
                 from main import lifespan, app
 
-                async with lifespan(app):
-                    runtime = get_active_runtime()
-                    assert runtime is not None
-                    resolved = runtime.members.resolve("test_proxy_key_12345")
-                    assert resolved is not None and resolved.member.role == "admin"
-        assert get_active_runtime() is None
+                runtime = None
+                try:
+                    async with lifespan(app):
+                        runtime = get_active_runtime()
+                        assert runtime is not None
+                        resolved = runtime.members.resolve("test_proxy_key_12345")
+                        assert resolved is not None and resolved.member.role == "admin"
+                        assert [r.pool_id for r in runtime.registry.list_records()] == ["test"]
+                        assert (
+                            app.state.account_manager.selection_policy
+                            == runtime.registry.is_eligible
+                        )
+                    assert get_active_runtime() is None
+                finally:
+                    # A failed assertion inside the lifespan skips its shutdown
+                    if get_active_runtime() is not None:
+                        set_active_runtime(None)
+                        await runtime.close()
 
     @pytest.mark.asyncio
     async def test_platform_off_creates_no_runtime_and_no_data_dir(self, tmp_path, monkeypatch):
@@ -1264,3 +1292,177 @@ class TestLifespanPlatform:
                     assert get_active_runtime() is None
         assert not data_dir.exists()
         assert not sandbox_dir.exists()
+
+    @staticmethod
+    def _capture(level: str = "WARNING"):
+        """Capture loguru messages at ``level`` or above."""
+        from loguru import logger
+
+        messages = []
+        sink_id = logger.add(lambda m: messages.append(str(m)), level=level)
+        return messages, sink_id
+
+    def test_validate_configuration_allows_no_credentials_with_platform(self, tmp_path, monkeypatch):
+        """
+        What it does: validate_configuration() with no credentials.json and no .env source.
+        Purpose: With the platform on, a WARNING says to add an account on the Accounts
+        page; with it off, the configuration error still raises.
+        """
+        import kiro.config
+        import main
+        from loguru import logger
+
+        monkeypatch.setattr(kiro.config, "ACCOUNTS_CONFIG_FILE", str(tmp_path / "credentials.json"))
+        monkeypatch.setattr("main.REFRESH_TOKEN", None)
+        monkeypatch.setattr("main.KIRO_CREDS_FILE", None)
+        monkeypatch.setattr("main.KIRO_CLI_DB_FILE", None)
+        monkeypatch.setattr("main.PLATFORM_ENABLED", True)
+        messages, sink_id = self._capture()
+        try:
+            main.validate_configuration()
+        finally:
+            logger.remove(sink_id)
+        assert any(
+            "WARNING" in m and "no Kiro account configured yet; add one on the Accounts page" in m
+            for m in messages
+        )
+        assert not any("ERROR" in m for m in messages)
+
+        monkeypatch.setattr("main.PLATFORM_ENABLED", False)
+        with pytest.raises(RuntimeError, match="Configuration validation failed"):
+            main.validate_configuration()
+
+    @pytest.mark.asyncio
+    async def test_attach_pool_runs_between_credentials_and_state(self, tmp_path, monkeypatch):
+        """
+        What it does: Records the startup call order with the platform on.
+        Purpose: The registry decides the pool (attach_pool) after credentials load
+        and before state.json is applied and accounts are initialized.
+        """
+        from kiro.platform.runtime import PlatformRuntime
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        calls = []
+
+        class Recording(_PlatformMockAccountManager):
+            async def load_credentials(self):
+                calls.append("load_credentials")
+
+            async def load_state(self):
+                calls.append("load_state")
+
+            async def _initialize_account(self, account_id):
+                calls.append("initialize")
+                return True
+
+        async def attach(runtime, manager):
+            calls.append("attach_pool")
+
+        monkeypatch.setattr(PlatformRuntime, "attach_pool", attach)
+        with patch("main.AccountManager", Recording):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    pass
+        assert calls == ["load_credentials", "attach_pool", "load_state", "initialize"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["empty_pool", "no_account_initialized"])
+    async def test_platform_allows_empty_pool(self, tmp_path, monkeypatch, case):
+        """
+        What it does: Starts with the platform on and no usable account.
+        Purpose: Decision 9: startup logs a WARNING instead of failing, so the
+        admin can add the first account on the Accounts page.
+        """
+        from loguru import logger
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+
+        class NoAccounts(_PlatformMockAccountManager):
+            def __init__(self, credentials_file, state_file):
+                super().__init__(credentials_file, state_file)
+                if case == "empty_pool":
+                    self._accounts = {}
+
+            async def _initialize_account(self, account_id):
+                return False
+
+        messages, sink_id = self._capture()
+        try:
+            with patch("main.AccountManager", NoAccounts):
+                with patch("main.httpx.AsyncClient") as mock_client_class:
+                    mock_client_class.return_value = AsyncMock()
+                    from main import lifespan, app
+
+                    async with lifespan(app):
+                        pass
+        finally:
+            logger.remove(sink_id)
+        expected = (
+            "No Kiro accounts in the pool yet" if case == "empty_pool"
+            else "No Kiro account could be initialized at startup"
+        )
+        assert any("WARNING" in m and expected in m for m in messages)
+        assert not any("ERROR" in m for m in messages)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["load_state", "start_platform"])
+    async def test_startup_failure_closes_platform_and_http_client(self, tmp_path, monkeypatch, failure):
+        """
+        What it does: Startup raises after (or inside) start_platform.
+        Purpose: The runtime is deactivated, its store closed, the shared HTTP
+        client closed, and the original exception propagates.
+        """
+        import main
+        from kiro.platform.active import get_active_runtime
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        started = []
+        real_start = main.start_platform
+
+        async def start(settings):
+            if failure == "start_platform":
+                raise RuntimeError("forced start_platform failure")
+            runtime = await real_start(settings)
+            started.append(runtime)
+            return runtime
+
+        class FailingState(_PlatformMockAccountManager):
+            async def load_state(self):
+                raise RuntimeError("forced load_state failure")
+
+        monkeypatch.setattr(main, "start_platform", start)
+        http_client = AsyncMock()
+        with patch("main.AccountManager", FailingState):
+            with patch("main.httpx.AsyncClient", return_value=http_client):
+                with pytest.raises(RuntimeError, match=f"forced {failure} failure"):
+                    async with main.lifespan(main.app):
+                        pass
+
+        assert get_active_runtime() is None
+        http_client.aclose.assert_awaited_once()
+        if failure == "load_state":
+            assert len(started) == 1
+            assert started[0].store._executor is None  # store closed
+
+    @pytest.mark.asyncio
+    async def test_platform_off_still_requires_an_account(self, tmp_path, monkeypatch):
+        """What it does: platform off, empty pool: startup still fails and closes the HTTP client."""
+        self._patch(monkeypatch, tmp_path, platform=False, account_system=True)
+
+        class NoAccounts(_PlatformMockAccountManager):
+            def __init__(self, credentials_file, state_file):
+                super().__init__(credentials_file, state_file)
+                self._accounts = {}
+
+        http_client = AsyncMock()
+        with patch("main.AccountManager", NoAccounts):
+            with patch("main.httpx.AsyncClient", return_value=http_client):
+                from main import lifespan, app
+
+                with pytest.raises(RuntimeError, match="No accounts configured"):
+                    async with lifespan(app):
+                        pass
+        http_client.aclose.assert_awaited_once()

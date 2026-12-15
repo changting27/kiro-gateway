@@ -15,10 +15,15 @@ Anthropic Messages, streaming and non-streaming where the behaviour applies:
   member's slot is released (Review Focus 1);
 - with the platform off nothing is admitted or written;
 - Anthropic native web search (Path A, which bypasses the shared executor)
-  goes through the same admission and settle.
+  goes through the same admission and settle;
+- with the account registry attached, the per-account rules (pause, share
+  cap, overage disallowed, re-authorization needed) decide which pool account
+  serves a request, an empty or fully ineligible pool answers 503, and settle
+  writes per-account usage.
 """
 
 import asyncio
+import functools
 import math
 import sqlite3
 import time
@@ -26,12 +31,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from fastapi.responses import JSONResponse
 
 import kiro.config
+from kiro.platform.accounts import AccountRecord
 from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.ticket import current_ticket
+from kiro.usage_limits import UsageSnapshot
 
 _SURFACES = [
     (
@@ -441,7 +449,7 @@ def test_native_web_search_exhausted_member_gets_member_429(
 
     with patch("kiro.routes_anthropic.handle_native_web_search", new=handler):
         with patch.object(
-            manager, "get_first_account", wraps=manager.get_first_account
+            manager, "get_first_eligible_account", wraps=manager.get_first_eligible_account
         ) as first_account:
             now = time.time()
             response = test_client.post(
@@ -515,3 +523,291 @@ def test_native_web_search_member_request_is_recorded(
         "SELECT member_id, api, model, stream, status, outcome, credits FROM usage",
     ) == [(member.id, "messages", "claude-sonnet-4-5", int(stream), 200, "completed", 0.0)]
     assert platform_runtime.limiter.in_flight(member.id) == 0
+
+
+# =============================================================================
+# Account registry and the pool selection policy (Task 5)
+# =============================================================================
+
+
+def _attach(test_client, runtime, manager) -> List[AccountRecord]:
+    """
+    Attach the registry on the app's event loop, as the lifespan does.
+
+    Returns:
+        The imported records in pool order (A, B).
+    """
+    test_client.portal.call(runtime.attach_pool, manager)
+    records = runtime.registry.list_records()
+    assert [r.pool_id for r in records] == list(manager._accounts)
+    return records
+
+
+def _call(test_client, method, *args: Any, **kwargs: Any) -> Any:
+    """Run a registry coroutine method on the app's event loop."""
+    return test_client.portal.call(functools.partial(method, *args, **kwargs))
+
+
+def _usage_snapshot(overage_enabled: bool) -> UsageSnapshot:
+    """A usage snapshot with headroom and the given Kiro-side overage flag."""
+    return UsageSnapshot(
+        current_usage=10.0, usage_limit=1000.0, overage_cap=500.0,
+        overage_enabled=overage_enabled, next_reset_at=time.time() + 10 * 86400,
+        user_id_hash=None, fetched_at=time.time(),
+    )
+
+
+def _served_by(manager, account_ids: List[str]) -> List[int]:
+    """Successful request counts of the pool accounts, in pool order."""
+    return [manager._accounts[a].stats.successful_requests for a in account_ids]
+
+
+@pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
+def test_paused_account_is_skipped(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any],
+) -> None:
+    """What it does: account A (first in order) is paused.
+
+    Purpose: the selection policy skips it: one upstream send, served by B.
+    """
+    _, key = _member_key(platform_runtime, run_sync)
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        a, _ = _attach(test_client, platform_runtime, manager)
+        _call(test_client, platform_runtime.registry.set_paused, a.id, True, actor="admin")
+        with mock_kiro_transport(kiro_upstream([b'{"content":"Hello"}'])) as transport:
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+        assert response.status_code == 200, response.text
+        assert transport.send.await_count == 1
+        assert _served_by(manager, account_ids) == [0, 1]
+
+
+@pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
+def test_overage_disallowed_with_kiro_overage_on_uses_other_account(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any],
+) -> None:
+    """What it does: the admin disallows overage on A; Kiro says A's overage is on.
+
+    Purpose: the hard guarantee: A is not used at all; B serves the request.
+    """
+    _, key = _member_key(platform_runtime, run_sync)
+    fetch = AsyncMock(return_value=_usage_snapshot(overage_enabled=True))
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        a, _ = _attach(test_client, platform_runtime, manager)
+        with patch("kiro.account_manager.fetch_usage_limits", fetch):
+            _call(test_client, platform_runtime.registry.set_overage_allowed, a.id, False,
+                  actor="admin")
+        with mock_kiro_transport(kiro_upstream([b'{"content":"Hello"}'])) as transport:
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+        assert response.status_code == 200, response.text
+        assert fetch.await_count == 1
+        assert manager._accounts[account_ids[0]].usage_snapshot.overage_enabled is True
+        assert transport.send.await_count == 1
+        assert _served_by(manager, account_ids) == [0, 1]
+
+
+@pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
+def test_share_cap_reached_skips_account_for_non_owner(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any],
+) -> None:
+    """What it does: A's share cap of 10 credits is used up this month by other members.
+
+    Purpose: a non-owner's request skips A and is served by B.
+    """
+    member, key = _member_key(platform_runtime, run_sync)
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        a, _ = _attach(test_client, platform_runtime, manager)
+        _call(test_client, platform_runtime.registry.set_share_cap, a.id, 10.0, actor="admin")
+        platform_runtime.registry.apply_usage(a.pool_id, period_of(time.time()), member.id, 10.0)
+        with mock_kiro_transport(kiro_upstream([b'{"content":"Hello"}'])) as transport:
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+        assert response.status_code == 200, response.text
+        assert transport.send.await_count == 1
+        assert _served_by(manager, account_ids) == [0, 1]
+
+
+def test_share_cap_does_not_limit_owner(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path,
+) -> None:
+    """What it does: A's share cap is used up, and A's owner sends a request.
+
+    Purpose: the cap only limits other members; the owner is served by A.
+    """
+    endpoint, body = _SURFACES[0]
+    owner, key = _member_key(platform_runtime, run_sync)
+    other = run_sync(platform_runtime.members.create_member(
+        "Bob", allowance_credits=None, concurrency=3, actor="admin"
+    ))
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        a, _ = _attach(test_client, platform_runtime, manager)
+        conn = sqlite3.connect(str(platform_runtime.store.db_path))
+        conn.execute("UPDATE accounts SET owner_member_id = ?, share_cap_credits = 10 WHERE id = ?",
+                     (owner.id, a.id))
+        conn.commit()
+        conn.close()
+        _attach(test_client, platform_runtime, manager)  # reload the registry from the store
+        platform_runtime.registry.apply_usage(a.pool_id, period_of(time.time()), other.id, 10.0)
+        with mock_kiro_transport(kiro_upstream([b'{"content":"Hello"}'])) as transport:
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+        assert response.status_code == 200, response.text
+        assert transport.send.await_count == 1
+        assert _served_by(manager, account_ids) == [1, 0]
+
+
+@pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
+def test_all_accounts_ineligible_returns_503(
+    test_client, platform_runtime, run_sync, two_account_pool, mock_kiro_transport,
+    tmp_path: Path, endpoint: str, body: Dict[str, Any],
+) -> None:
+    """What it does: both pool accounts are paused.
+
+    Purpose: 503 in the surface's envelope and nothing is sent to Kiro; it is
+    not the quota 429, and the member's slot is released.
+    """
+    member, key = _member_key(platform_runtime, run_sync)
+    with two_account_pool(test_client.app, tmp_path) as (manager, _):
+        for record in _attach(test_client, platform_runtime, manager):
+            _call(test_client, platform_runtime.registry.set_paused, record.id, True, actor="admin")
+        with mock_kiro_transport() as transport:
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+    assert response.status_code == 503, response.text
+    assert transport.send.await_count == 0
+    assert "No available accounts for this model." in _message(endpoint, response.json())
+    assert _rows(platform_runtime, "SELECT status, credits FROM usage") == [(503, 0.0)]
+    assert platform_runtime.limiter.in_flight(member.id) == 0
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body"),
+    [_SURFACES[0], _SURFACES[3], _SURFACES[4]],
+    ids=["openai-chat-nonstreaming", "openai-responses-streaming", "anthropic-messages-nonstreaming"],
+)
+def test_empty_pool_returns_503_with_admin_hint(
+    test_client, platform_runtime, run_sync, two_account_pool, mock_kiro_transport,
+    tmp_path: Path, endpoint: str, body: Dict[str, Any],
+) -> None:
+    """What it does: the admin removed every account (the platform allows an empty pool).
+
+    Purpose: 503 in the surface's envelope naming the Accounts page; nothing sent.
+    """
+    _, key = _member_key(platform_runtime, run_sync)
+    with two_account_pool(test_client.app, tmp_path) as (manager, _):
+        for record in _attach(test_client, platform_runtime, manager):
+            _call(test_client, platform_runtime.registry.remove, record.id, actor="admin")
+        assert manager._accounts == {}
+        with mock_kiro_transport() as transport:
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+    assert response.status_code == 503, response.text
+    assert transport.send.await_count == 0
+    assert _message(endpoint, response.json()) == (
+        "No Kiro accounts are in the pool. An admin can add one on the Accounts page."
+    )
+
+
+@pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
+def test_settle_writes_account_usage(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any],
+) -> None:
+    """What it does: B serves a request whose upstream meters 1.5 credits.
+
+    Purpose: one account_usage row for B's registry row, the usage row names B,
+    and the registry's in-memory per-account usage is updated after the commit.
+    """
+    member, key = _member_key(platform_runtime, run_sync)
+    with two_account_pool(test_client.app, tmp_path) as (manager, _):
+        a, b = _attach(test_client, platform_runtime, manager)
+        _call(test_client, platform_runtime.registry.set_paused, a.id, True, actor="admin")
+        upstream = kiro_upstream([b'{"content":"Hello"}', b'{"usage":1.5}'])
+        with mock_kiro_transport(upstream):
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+    assert response.status_code == 200, response.text
+    period = period_of(time.time())
+    assert _rows(platform_runtime, "SELECT account_id, period, member_id, credits FROM account_usage") == [
+        (b.id, period, member.id, 1.5)
+    ]
+    assert _rows(platform_runtime, "SELECT account_id, credits FROM usage") == [(b.id, 1.5)]
+    assert platform_runtime.registry.shared_credits(b.pool_id, period) == 1.5
+    assert platform_runtime.registry.shared_credits(a.pool_id, period) == 0.0
+
+
+@pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
+def test_invalid_grant_marks_account_and_fails_over(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any],
+) -> None:
+    """What it does: A's token refresh is rejected with invalid_grant mid-request.
+
+    Purpose: the request fails over to B, A is flagged "re-authorization
+    needed", and the next request does not try A at all.
+    """
+    _, key = _member_key(platform_runtime, run_sync)
+    rejected = httpx.HTTPStatusError(
+        "refresh rejected",
+        request=httpx.Request("POST", "https://oidc.us-east-1.amazonaws.com/token"),
+        response=httpx.Response(400, json={"error": "invalid_grant"}),
+    )
+
+    async def drain() -> None:
+        while platform_runtime.pending_auth_tasks():
+            await asyncio.sleep(0)
+
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        a, _ = _attach(test_client, platform_runtime, manager)
+        account_a = manager._accounts[account_ids[0]]
+        account_a.auth_manager.get_access_token = AsyncMock(side_effect=rejected)
+        upstreams = [kiro_upstream([b'{"content":"Hello"}']) for _ in range(2)]
+        with mock_kiro_transport(*upstreams) as transport:
+            first = test_client.post(endpoint, headers=_headers(key), json=body)
+            test_client.portal.call(asyncio.wait_for, drain(), TEST_TIMEOUT_SECONDS)
+            second = test_client.post(endpoint, headers=_headers(key), json=body)
+
+        assert first.status_code == 200, first.text
+        assert second.status_code == 200, second.text
+        assert platform_runtime.registry.get(a.id).reauth_needed is True
+        assert account_a.auth_manager.get_access_token.await_count == 1
+        assert transport.send.await_count == 2
+        assert _served_by(manager, account_ids) == [0, 2]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
+def test_native_web_search_skips_paused_first_account(
+    test_client, platform_runtime, run_sync, two_account_pool, tmp_path: Path, stream: bool
+) -> None:
+    """What it does: Ruling R12: native web search (Path A) while A is paused.
+
+    Purpose: Path A picks the first account the selection policy accepts (B);
+    with every account paused it keeps its 503 body.
+    """
+    _, key = _member_key(platform_runtime, run_sync)
+    handler = AsyncMock(return_value=JSONResponse({"ok": True}))
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        a, b = _attach(test_client, platform_runtime, manager)
+        _call(test_client, platform_runtime.registry.set_paused, a.id, True, actor="admin")
+        with patch("kiro.routes_anthropic.handle_native_web_search", new=handler):
+            served = test_client.post(
+                "/v1/messages", headers=_headers(key), json=_native_web_search_body(stream)
+            )
+            _call(test_client, platform_runtime.registry.set_paused, b.id, True, actor="admin")
+            none_left = test_client.post(
+                "/v1/messages", headers=_headers(key), json=_native_web_search_body(stream)
+            )
+
+        assert served.status_code == 200, served.text
+        handler.assert_awaited_once()
+        assert handler.await_args.args[2] is manager._accounts[account_ids[1]].auth_manager
+        assert none_left.status_code == 503, none_left.text
+        assert none_left.json() == {
+            "type": "error",
+            "error": {"type": "api_error", "message": "No initialized accounts available"},
+        }

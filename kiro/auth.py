@@ -1034,7 +1034,7 @@ class KiroAuthManager:
                         raise ValueError(
                             "Token expired and refresh failed. "
                             "Please run 'kiro-cli login' to refresh your credentials."
-                        )
+                        ) from e
                 # Non-SQLite mode or non-400 error - propagate the exception
                 raise
             except Exception:

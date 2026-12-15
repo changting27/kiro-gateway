@@ -236,6 +236,10 @@ def _upstream_error_response(
     return JSONResponse(status_code=client_status, content=error_body)
 
 
+# Returned when the account pool has no accounts (possible with the platform on)
+EMPTY_POOL_MESSAGE = "No Kiro accounts are in the pool. An admin can add one on the Accounts page."
+
+
 def _gateway_error(
     build_client_error: Optional[ClientErrorBuilder],
     status_code: int,
@@ -996,6 +1000,10 @@ async def _execute_with_account_system(
 
     account_manager = request.app.state.account_manager
     all_accounts = list(account_manager._accounts.keys())
+    if not all_accounts:
+        # Platform on (decision 9): the pool may start empty
+        logger.warning(f"No Kiro accounts are in the pool; returning 503 for {endpoint}")
+        return _gateway_error(build_client_error, 503, EMPTY_POOL_MESSAGE)
     max_attempts = len(all_accounts) * 2  # Full circle with margin
 
     last_error_message: Optional[str] = None
@@ -1162,6 +1170,7 @@ async def _execute_with_account_system(
             # refresh token). That is an account failure: penalize it in the
             # Circuit Breaker and try the next account.
             await http_client.close()
+            account_manager.notify_auth_failure(account.id, e.error_code)
             await account_manager.report_failure(
                 account.id,
                 model,

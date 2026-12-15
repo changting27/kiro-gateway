@@ -390,3 +390,103 @@ class TestClassifyErrorNonStringReason:
     def test_non_string_reason_400_is_fatal(self, reason):
         """What it does: classify_error(400, <non-str>) is FATAL, not TypeError."""
         assert classify_error(400, reason) == ErrorType.FATAL
+
+
+def _status_error(response: "httpx.Response") -> "httpx.HTTPStatusError":
+    """Build an HTTPStatusError for a refresh response."""
+    import httpx
+
+    request = httpx.Request("POST", "https://oidc.us-east-1.amazonaws.com/token")
+    response.request = request
+    return httpx.HTTPStatusError("refresh rejected", request=request, response=response)
+
+
+class TestOidcErrorCode:
+    """oidc_error_code() reads the OIDC "error" field from a refresh failure."""
+
+    def test_oidc_error_code_from_status_error(self):
+        """What it does: an HTTPStatusError with {"error": "invalid_grant"} -> "invalid_grant"."""
+        import httpx
+        from kiro.account_errors import oidc_error_code
+
+        error = _status_error(httpx.Response(400, json={"error": "invalid_grant"}))
+
+        assert oidc_error_code(error) == "invalid_grant"
+
+    def test_oidc_error_code_from_chained_value_error(self):
+        """What it does: a ValueError raised from the status error keeps its code.
+
+        Purpose: the SQLite fallback wraps the HTTPStatusError in a ValueError.
+        """
+        import httpx
+        from kiro.account_errors import oidc_error_code
+
+        cause = _status_error(httpx.Response(400, json={"error": "invalid_grant"}))
+        try:
+            raise ValueError("Token expired and refresh failed.") from cause
+        except ValueError as exc:
+            error = exc
+
+        assert oidc_error_code(error) == "invalid_grant"
+
+    def test_oidc_error_code_from_account_auth_error_chain(self):
+        """What it does: AccountAuthError <- ValueError <- HTTPStatusError is two hops.
+
+        Purpose: only exc and exc.__cause__ are checked, so two hops give None.
+        """
+        import httpx
+        from kiro.account_errors import AccountAuthError, oidc_error_code
+
+        cause = _status_error(httpx.Response(400, json={"error": "invalid_grant"}))
+        middle = ValueError("refresh failed")
+        middle.__cause__ = cause
+        outer = AccountAuthError("cannot authenticate")
+        outer.__cause__ = middle
+
+        assert oidc_error_code(middle) == "invalid_grant"
+        assert oidc_error_code(outer) is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"json": {"error": "Invalid Grant!"}},
+            {"json": {"error": 5}},
+            {"json": {}},
+            {"json": ["invalid_grant"]},
+            {"json": {"error": "x" * 65}},
+            {"json": {"error": ""}},
+            {"content": b"<html>not json</html>"},
+            {"content": b"\xff\xfe"},
+        ],
+        ids=["mixed-case", "number", "no-error", "list-body", "too-long", "empty", "html", "bad-utf8"],
+    )
+    def test_oidc_error_code_rejects_odd_values(self, body):
+        """What it does: odd or missing "error" values give None, never an exception."""
+        import httpx
+        from kiro.account_errors import oidc_error_code
+
+        assert oidc_error_code(_status_error(httpx.Response(400, **body))) is None
+
+    def test_oidc_error_code_plain_errors_give_none(self):
+        """What it does: errors without an HTTPStatusError give None."""
+        from kiro.account_errors import oidc_error_code
+
+        assert oidc_error_code(ValueError("Refresh token is not set")) is None
+        assert oidc_error_code(RuntimeError("boom")) is None
+
+    def test_oidc_error_code_unread_stream_gives_none(self):
+        """What it does: a streamed response whose body was never read gives None."""
+        import httpx
+        from kiro.account_errors import oidc_error_code
+
+        unread = httpx.Response(400, stream=httpx.ByteStream(b'{"error": "invalid_grant"}'))
+
+        assert oidc_error_code(_status_error(unread)) is None
+
+    def test_account_auth_error_carries_error_code(self):
+        """What it does: AccountAuthError keeps the code; it defaults to None."""
+        from kiro.account_errors import AccountAuthError
+
+        assert AccountAuthError("m", error_code="invalid_grant").error_code == "invalid_grant"
+        assert AccountAuthError("m").error_code is None
+        assert str(AccountAuthError("message")) == "message"

@@ -44,7 +44,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import httpx
 from loguru import logger
@@ -70,7 +70,7 @@ from kiro.config import (
     DEFAULT_MAX_INPUT_TOKENS,
 )
 from kiro.utils import get_kiro_headers
-from kiro.account_errors import ErrorType
+from kiro.account_errors import ErrorType, oidc_error_code
 from kiro.http_client import KiroHttpClient
 from kiro.usage_limits import UsageLimitsError, UsageSnapshot, fetch_usage_limits
 from kiro.kiro_errors import format_duration as _format_duration
@@ -85,6 +85,10 @@ SCHEDULING_BALANCED = "balanced"
 
 # Upper bound on remembered conversation -> account bindings (balanced mode)
 _MAX_SESSION_BINDINGS = 10000
+
+# Keys an entry passed to AccountManager.add_account() may carry
+_RUNTIME_ENTRY_KEYS = frozenset({"type", "path", "profile_arn", "region", "api_region"})
+_RUNTIME_ENTRY_OPTIONAL_KEYS = ("profile_arn", "region", "api_region")
 
 # Quota states. Independent of the circuit breaker (failures/last_failure_time).
 QUOTA_HEALTHY = "healthy"
@@ -261,6 +265,72 @@ def _identity_key_for_path(path: Path, cred_type: str) -> Optional[str]:
     else:
         identity = None
     return _hash_identity(identity) if identity else None
+
+
+class DuplicateAccountError(ValueError):
+    """Raised by add_account() when the account or its login is already in the pool."""
+
+
+def _refresh_token_account_id(token: str) -> str:
+    """
+    Get the account ID of a refresh_token credentials entry.
+
+    Args:
+        token: The entry's refresh token.
+
+    Returns:
+        "refresh_token_" plus the first 16 hex characters of the token's sha256
+        (deterministic across restarts, unlike hash()).
+    """
+    return f"refresh_token_{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+
+
+def _has_auth_kv_table(path: Path) -> bool:
+    """
+    Check, read-only, whether a file is a SQLite database with an auth_kv table.
+
+    Args:
+        path: Candidate kiro-cli database.
+
+    Returns:
+        True if the file opens as SQLite and has an auth_kv table.
+    """
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    try:
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='auth_kv'"
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return row is not None
+
+
+def _entry_is_for_account(entry: Dict[str, Any], account_id: str) -> bool:
+    """
+    Check whether a credentials entry describes exactly one account.
+
+    Folder entries never match, because they may serve other files.
+
+    Args:
+        entry: credentials.json entry
+        account_id: Account ID
+
+    Returns:
+        True for the account's own file or refresh_token entry
+    """
+    if entry.get("type") == "refresh_token":
+        token = entry.get("refresh_token")
+        return isinstance(token, str) and _refresh_token_account_id(token) == account_id
+    path = entry.get("path")
+    if not isinstance(path, str) or not path:
+        return False
+    expanded = Path(path).expanduser()
+    return not expanded.is_dir() and str(expanded.resolve()) == account_id
 
 
 def _load_credits(value: object) -> float:
@@ -464,6 +534,12 @@ class AccountManager:
         self._current_account_index: int = 0  # GLOBAL sticky index for all models
         # Balanced mode: session key -> (account id, last used epoch seconds)
         self._session_accounts: Dict[str, Tuple[str, float]] = {}
+        # Account ID -> identity key (refresh-token hash), for runtime de-duplication
+        self._identity_by_account: Dict[str, str] = {}
+        # Extra eligibility rule applied by _select_candidate (team platform)
+        self._selection_policy: Optional[Callable[[Account], bool]] = None
+        # Called with (account id, OIDC error code) when credentials fail
+        self._auth_failure_listener: Optional[Callable[[str, Optional[str]], None]] = None
     
     async def load_credentials(self) -> None:
         """
@@ -619,6 +695,7 @@ class AccountManager:
                     f"(same identity as {first_id}, id={identity_key})"
                 )
                 return False
+            self._identity_by_account[account_id] = identity_key
         self._accounts[account_id] = Account(id=account_id)
         return True
     
@@ -635,7 +712,265 @@ class AccountManager:
             The account's init lock
         """
         return self._init_locks.setdefault(account_id, asyncio.Lock())
-    
+
+    # ------------------------------------------------------------------
+    # Runtime pool changes (team account platform)
+    # ------------------------------------------------------------------
+
+    def get_account(self, account_id: str) -> Optional[Account]:
+        """
+        Get an account in the pool.
+
+        Args:
+            account_id: Account ID
+
+        Returns:
+            The account, or None if it is not in the pool
+        """
+        return self._accounts.get(account_id)
+
+    def account_ids(self) -> List[str]:
+        """
+        List the pool's account IDs in selection (config) order.
+
+        Returns:
+            Account IDs
+        """
+        return list(self._accounts.keys())
+
+    def account_with_identity(self, identity_key: str) -> Optional[str]:
+        """
+        Find the pool account that holds a login identity.
+
+        Args:
+            identity_key: 12-char refresh-token hash (see _identity_key_for_path)
+
+        Returns:
+            The account ID, or None if no pool account has that identity
+        """
+        for account_id, key in self._identity_by_account.items():
+            if key == identity_key:
+                return account_id
+        return None
+
+    async def add_account(self, entry: Dict[str, Any]) -> str:
+        """
+        Add a kiro-cli SQLite account to the pool at runtime.
+
+        The entry is kept in memory only; credentials.json is never written.
+        The account starts uninitialized (lazy initialization applies).
+
+        Args:
+            entry: {"type": "sqlite", "path": <file>} plus optional
+                profile_arn, region and api_region strings
+
+        Returns:
+            The account ID: the database's resolved path, as load_credentials() computes it
+
+        Raises:
+            ValueError: For any other entry shape, a missing file, or a file
+                without an auth_kv table
+            DuplicateAccountError: (a ValueError) For an account already in the
+                pool, or a database holding the same login (refresh token) as a
+                pool account
+        """
+        if not isinstance(entry, dict):
+            raise ValueError("Account entry must be an object")
+        unknown = sorted(str(key) for key in entry if key not in _RUNTIME_ENTRY_KEYS)
+        if unknown:
+            raise ValueError(f"Unsupported account entry keys: {', '.join(unknown)}")
+        if entry.get("type") != "sqlite":
+            raise ValueError("Only kiro-cli SQLite accounts (type 'sqlite') can be added at runtime")
+        path = entry.get("path")
+        if not isinstance(path, str) or not path:
+            raise ValueError("Account entry needs a database file path")
+        for key in _RUNTIME_ENTRY_OPTIONAL_KEYS:
+            if entry.get(key) is not None and not isinstance(entry[key], str):
+                raise ValueError(f"Account entry field '{key}' must be text")
+
+        db_path = Path(path).expanduser()
+        if not db_path.is_file():
+            raise ValueError(f"Credentials file not found: {path}")
+        if not _has_auth_kv_table(db_path):
+            raise ValueError(f"Not a kiro-cli database (no auth_kv table): {path}")
+        account_id = str(db_path.resolve())
+        identity_key = _identity_key_for_path(db_path, "sqlite")
+
+        async with self._lock:
+            if account_id in self._accounts:
+                raise DuplicateAccountError(f"Account is already in the pool: {account_id}")
+            if identity_key is not None:
+                other_id = self.account_with_identity(identity_key)
+                if other_id is not None:
+                    raise DuplicateAccountError(
+                        f"Account {account_id} is the same Kiro login as {other_id} "
+                        f"(id={identity_key})"
+                    )
+                self._identity_by_account[account_id] = identity_key
+            self._accounts[account_id] = Account(id=account_id)
+            self._credentials_config.append(dict(entry))
+            self._get_init_lock(account_id)
+            self._dirty = True
+        logger.info(f"Added account {account_id} to the pool")
+        return account_id
+
+    async def remove_account(self, account_id: str) -> bool:
+        """
+        Remove an account from the pool at runtime.
+
+        Requests already holding the Account object finish normally; later
+        reports for its ID are no-ops. Folder entries in the credentials config
+        stay, because they still serve their other files.
+
+        Args:
+            account_id: Account ID
+
+        Returns:
+            True if the account was removed, False if it was not in the pool
+        """
+        async with self._lock:
+            if account_id not in self._accounts:
+                return False
+            ids = list(self._accounts.keys())
+            current_id = ids[self._current_account_index % len(ids)]
+            del self._accounts[account_id]
+            for model_accounts in self._model_to_accounts.values():
+                if account_id in model_accounts.accounts:
+                    model_accounts.accounts = [a for a in model_accounts.accounts if a != account_id]
+            for key in [k for k, (bound, _) in self._session_accounts.items() if bound == account_id]:
+                del self._session_accounts[key]
+            self._init_locks.pop(account_id, None)
+            self._identity_by_account.pop(account_id, None)
+            self._credentials_config = [
+                entry for entry in self._credentials_config
+                if not _entry_is_for_account(entry, account_id)
+            ]
+            remaining = list(self._accounts.keys())
+            self._current_account_index = (
+                remaining.index(current_id) if current_id in self._accounts else 0
+            )
+            self._dirty = True
+        logger.info(f"Removed account {account_id} from the pool")
+        return True
+
+    async def refresh_usage(self, account_id: str) -> Optional[UsageSnapshot]:
+        """
+        Fetch one account's usage limits now and apply them like a poller pass.
+
+        The query runs outside the lock; the result is applied under it unless
+        the account left the pool or its quota state changed meanwhile.
+
+        Args:
+            account_id: Account ID
+
+        Returns:
+            The new snapshot, or None (snapshot unchanged) when the account is
+            unknown or uninitialized, the query failed, or the result was stale
+        """
+        async with self._lock:
+            account = self._accounts.get(account_id)
+            if account is None or account.auth_manager is None:
+                return None
+            auth_manager = account.auth_manager
+            state_before = account.quota_state
+
+        try:
+            snapshot = await fetch_usage_limits(auth_manager)
+        except UsageLimitsError as e:
+            logger.warning(f"Usage query failed for account {account_id}: {e}")
+            return None
+
+        async with self._lock:
+            if self._accounts.get(account_id) is not account:
+                return None
+            if account.quota_state != state_before:
+                logger.debug(
+                    f"Discarding usage result for account {account_id} "
+                    f"(quota state changed from {state_before} to {account.quota_state})"
+                )
+                return None
+            self._apply_poll_result(account, snapshot, time.time())
+        return snapshot
+
+    async def reinitialize_account(self, account_id: str) -> bool:
+        """
+        Drop an account's auth, model cache and resolver and initialize it again.
+
+        Runs under the account's init lock; the network part of initialization
+        runs without self._lock.
+
+        Args:
+            account_id: Account ID
+
+        Returns:
+            True if initialization succeeded, False otherwise (or unknown account)
+        """
+        account = self._accounts.get(account_id)
+        if account is None:
+            return False
+        async with self._get_init_lock(account_id):
+            if self._accounts.get(account_id) is not account:
+                return False
+            # The file may hold a new login now (e.g. after 'kiro-cli login')
+            entry = self.get_credentials_entry(account_id)
+            cred_type = entry.get("type") if entry is not None else None
+            identity_key = (
+                _identity_key_for_path(Path(account_id), cred_type)
+                if cred_type in ("sqlite", "json") else None
+            )
+            async with self._lock:
+                account.auth_manager = None
+                account.model_cache = None
+                account.model_resolver = None
+                account.failures = 0
+                if identity_key is not None:
+                    self._identity_by_account[account_id] = identity_key
+                self._dirty = True
+            return await self._initialize_account(account_id)
+
+    def set_selection_policy(self, policy: Optional[Callable[[Account], bool]]) -> None:
+        """
+        Install an extra eligibility rule for account selection.
+
+        The policy runs inside _select_candidate with self._lock held, so it
+        must be fast, synchronous and must not take the lock. Accounts it
+        rejects are skipped everywhere, including single-account mode and the
+        blocked-probe fallback.
+
+        Args:
+            policy: Returns False for accounts that must not be selected, or None to clear
+        """
+        self._selection_policy = policy
+
+    def set_auth_failure_listener(
+        self, listener: Optional[Callable[[str, Optional[str]], None]]
+    ) -> None:
+        """
+        Install the callback told about accounts whose credentials failed.
+
+        Args:
+            listener: Called with (account id, OIDC error code or None), or None to clear
+        """
+        self._auth_failure_listener = listener
+
+    def notify_auth_failure(self, account_id: str, error_code: Optional[str]) -> None:
+        """
+        Tell the auth-failure listener that an account's credentials failed.
+
+        A listener error is logged and swallowed, so reporting never breaks the caller.
+
+        Args:
+            account_id: Account ID
+            error_code: OIDC error code (e.g. "invalid_grant"), or None
+        """
+        listener = self._auth_failure_listener
+        if listener is None:
+            return
+        try:
+            listener(account_id, error_code)
+        except (RuntimeError, ValueError) as e:
+            logger.warning(f"Account auth-failure listener failed for {account_id}: {e}")
+
     async def load_state(self) -> None:
         """
         Load runtime state from state.json.
@@ -817,7 +1152,10 @@ class AccountManager:
             if index > 0:
                 await asyncio.sleep(_usage_poll_account_pause())
 
-            if self._accounts[account_id].auth_manager is None:
+            pending = self._accounts.get(account_id)
+            if pending is None:
+                continue
+            if pending.auth_manager is None:
                 if not await self._ensure_initialized(account_id):
                     logger.debug(
                         f"Usage poll skipped account {account_id}: initialization failed"
@@ -949,21 +1287,7 @@ class AccountManager:
         
         try:
             # Find credentials config for this account
-            creds_config = None
-            for entry in self._credentials_config:
-                path = entry.get("path", "")
-                expanded_path = Path(path).expanduser()
-                
-                if entry.get("type") == "refresh_token":
-                    # Match by deterministic hash for refresh_token type
-                    token = entry.get('refresh_token', '')
-                    token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
-                    if account_id == f"refresh_token_{token_hash}":
-                        creds_config = entry
-                        break
-                elif str(expanded_path.resolve()) == account_id or (expanded_path.is_dir() and account_id.startswith(str(expanded_path.resolve()) + os.sep)):
-                    creds_config = entry
-                    break
+            creds_config = self.get_credentials_entry(account_id)
             
             if not creds_config:
                 logger.error(f"No credentials config found for account: {account_id}")
@@ -1062,6 +1386,10 @@ class AccountManager:
             available_models = model_resolver.get_available_models()
 
             async with self._lock:
+                if self._accounts.get(account_id) is not account:
+                    # Removed from the pool while initializing: do not resurrect it
+                    logger.info(f"Account {account_id} was removed during initialization")
+                    return False
                 # Update account
                 account.auth_manager = auth_manager
                 account.model_cache = model_cache
@@ -1077,8 +1405,31 @@ class AccountManager:
         
         except Exception as e:
             logger.error(f"Failed to initialize account {account_id}: {describe_exception(e)}")
+            self.notify_auth_failure(account_id, oidc_error_code(e))
             return False
     
+    def get_credentials_entry(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Find the credentials entry an account was loaded from.
+
+        Args:
+            account_id: Account ID (resolved file path or refresh_token_<hash>)
+
+        Returns:
+            The entry (a folder entry for a file found in that folder), or None
+        """
+        for entry in self._credentials_config:
+            path = entry.get("path", "")
+            expanded_path = Path(path).expanduser()
+
+            if entry.get("type") == "refresh_token":
+                # Match by deterministic hash for refresh_token type
+                if account_id == _refresh_token_account_id(entry.get('refresh_token', '')):
+                    return entry
+            elif str(expanded_path.resolve()) == account_id or (expanded_path.is_dir() and account_id.startswith(str(expanded_path.resolve()) + os.sep)):
+                return entry
+        return None
+
     async def _refresh_account_models(self, account_id: str) -> None:
         """
         Refresh model cache for account (TTL refresh).
@@ -1169,7 +1520,9 @@ class AccountManager:
 
             if await self._ensure_initialized(account.id):
                 await self._refresh_models_if_stale(account.id)
-                return account
+                # A concurrent reinitialize_account() that failed leaves no auth
+                if account.auth_manager is not None:
+                    return account
 
             # Single account: report unavailable, no Circuit Breaker bookkeeping
             if single:
@@ -1195,9 +1548,11 @@ class AccountManager:
             session_key: Conversation key, or None
 
         Returns:
-            All account IDs, each exactly once
+            All account IDs, each exactly once ([] for an empty pool)
         """
         all_account_ids = list(self._accounts.keys())
+        if not all_account_ids:
+            return []
         if kiro_config.ACCOUNT_SCHEDULING != SCHEDULING_BALANCED:
             start = self._current_account_index % len(all_account_ids)
             return all_account_ids[start:] + all_account_ids[:start]
@@ -1303,6 +1658,9 @@ class AccountManager:
             # Skip if already tried in current failover loop
             if (exclude_accounts and account_id in exclude_accounts) or account_id in failed:
                 return None
+            # The selection policy (e.g. paused by an admin) still applies
+            if not self._policy_accepts(self._accounts[account_id]):
+                return None
             # Always return single account (ignore cooldown/failures)
             # No model validation - let Kiro API decide (gateway, not gatekeeper)
             return self._accounts[account_id], False, True
@@ -1314,6 +1672,10 @@ class AccountManager:
 
             # Skip accounts already tried in current failover loop or failed to initialize
             if (exclude_accounts and account_id in exclude_accounts) or account_id in failed:
+                continue
+
+            # Skip accounts the selection policy rejects (before any state change)
+            if not self._policy_accepts(account):
                 continue
 
             # Quota state (independent of the Circuit Breaker)
@@ -1364,6 +1726,7 @@ class AccountManager:
                 and not (exclude_accounts and account.id in exclude_accounts)
                 and account.id not in failed
                 and not self._is_probe_busy(account, now)
+                and self._policy_accepts(account)
             ),
             key=lambda account: account.last_probe_at,
         )
@@ -1373,6 +1736,19 @@ class AccountManager:
 
         # All accounts unavailable
         return None
+
+    def _policy_accepts(self, account: Account) -> bool:
+        """
+        Apply the selection policy (call with self._lock held; does not take it).
+
+        Args:
+            account: Candidate account
+
+        Returns:
+            True when no policy is set or the policy accepts the account
+        """
+        policy = self._selection_policy
+        return policy is None or policy(account)
 
     async def _ensure_initialized(self, account_id: str) -> bool:
         """
@@ -1386,8 +1762,11 @@ class AccountManager:
 
         Returns:
             True if the account is initialized, False if initialization failed
+            or the account is no longer in the pool
         """
-        account = self._accounts[account_id]
+        account = self._accounts.get(account_id)
+        if account is None:
+            return False
         async with self._get_init_lock(account_id):
             if account.auth_manager is not None:
                 return True
@@ -1403,7 +1782,9 @@ class AccountManager:
         Args:
             account_id: Account ID to check
         """
-        account = self._accounts[account_id]
+        account = self._accounts.get(account_id)
+        if account is None:
+            return
         async with self._get_init_lock(account_id):
             if account.models_cached_at <= 0:
                 return
@@ -1760,6 +2141,21 @@ class AccountManager:
                 return account
         raise RuntimeError("No initialized accounts available")
     
+    def get_first_eligible_account(self) -> Optional[Account]:
+        """
+        Get the first initialized account the selection policy accepts.
+
+        Used by paths without failover (Anthropic native web search). With no
+        policy this is get_first_account() returning None instead of raising.
+
+        Returns:
+            The account, or None if no initialized account is eligible
+        """
+        for account in self._accounts.values():
+            if account.auth_manager is not None and self._policy_accepts(account):
+                return account
+        return None
+
     def get_all_available_models(self) -> List[str]:
         """
         Collect unique models from all initialized accounts.

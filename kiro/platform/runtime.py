@@ -7,16 +7,18 @@ No service created here may hold a loop-bound object (asyncio.Lock, Event or
 Task) after create(); those are created lazily on the running loop.
 """
 
+import asyncio
 import datetime
 import math
 import sqlite3
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Optional
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Set
 
 from loguru import logger
 
 from kiro.observability import get_request_id
+from kiro.platform.accounts import AccountRegistry
 from kiro.platform.active import get_active_runtime, set_active_runtime
 from kiro.platform.allowance import ConcurrencyLimiter, Ledger, format_credits, record_debit
 from kiro.platform.api_auth import current_api_caller
@@ -26,6 +28,9 @@ from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.settings import PlatformSettings
 from kiro.platform.store import PlatformStore, PlatformStoreError
 from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_tracking_available
+
+if TYPE_CHECKING:
+    from kiro.account_manager import AccountManager
 
 __all__ = [
     "PlatformRuntime",
@@ -43,6 +48,9 @@ _API_LABELS: Dict[str, str] = {
 }
 
 TRACKING_UNAVAILABLE_MESSAGE = "Platform request tracking is unavailable."
+
+# OIDC error code that means the account's login was revoked or expired
+REAUTH_ERROR_CODE = "invalid_grant"
 
 
 @dataclass(frozen=True)
@@ -63,7 +71,11 @@ class Rejection:
 
 @dataclass
 class PlatformRuntime:
-    """The platform services of one process."""
+    """
+    The platform services of one process.
+
+    ``registry`` is None until attach_pool() connects the account pool.
+    """
 
     settings: PlatformSettings
     store: PlatformStore
@@ -72,6 +84,10 @@ class PlatformRuntime:
     ledger: Ledger
     limiter: ConcurrencyLimiter
     clock: Callable[[], float] = field(default=time.time)
+    registry: Optional[AccountRegistry] = None
+    # mark_reauth_needed tasks started by the auth-failure listener, until done
+    _auth_tasks: Set["asyncio.Task[None]"] = field(default_factory=set, repr=False)
+    _closed: bool = field(default=False, repr=False)
 
     @classmethod
     async def create(
@@ -109,8 +125,71 @@ class PlatformRuntime:
             clock=clock,
         )
 
+    async def attach_pool(self, manager: "AccountManager") -> None:
+        """
+        Connect the account pool: build the registry, sync it with the manager,
+        and install the selection policy and the auth-failure listener.
+
+        Args:
+            manager: The AccountManager, after load_credentials().
+        """
+        registry = await AccountRegistry.create(self.store, manager, self.clock)
+        await registry.sync()
+        self.registry = registry
+        manager.set_selection_policy(registry.is_eligible)
+        manager.set_auth_failure_listener(self._on_auth_failure)
+        logger.info(f"Account registry attached ({len(registry.list_records())} account(s))")
+
+    def _on_auth_failure(self, pool_id: str, error_code: Optional[str]) -> None:
+        """
+        Auth-failure listener: an invalid_grant marks the account as needing
+        re-authorization, in a task on the running loop.
+
+        Args:
+            pool_id: Pool account whose credentials failed.
+            error_code: OIDC error code, or None.
+
+        Raises:
+            RuntimeError: When called outside a running event loop (the
+                manager logs and swallows it).
+        """
+        registry = self.registry
+        if error_code != REAUTH_ERROR_CODE or registry is None or self._closed:
+            return
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(registry.mark_reauth_needed(pool_id))
+        self._auth_tasks.add(task)
+        task.add_done_callback(self._auth_task_done)
+
+    def _auth_task_done(self, task: "asyncio.Task[None]") -> None:
+        """
+        Forget a finished listener task and log its failure, if any.
+
+        Args:
+            task: The finished task.
+        """
+        self._auth_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(f"Could not mark an account as needing re-authorization: {error}")
+
+    def pending_auth_tasks(self) -> int:
+        """
+        Returns:
+            Listener tasks that have not finished yet.
+        """
+        return len(self._auth_tasks)
+
     async def close(self) -> None:
-        """Close the store."""
+        """Cancel pending listener tasks and close the store. Safe to call twice."""
+        self._closed = True
+        tasks = list(self._auth_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.store.close()
 
     def admit(self, *, model: str, stream: bool, endpoint: str) -> Optional[Rejection]:
@@ -197,8 +276,9 @@ class PlatformRuntime:
 
         One transaction adds the credits to the ledger and to account_usage
         (for pool accounts known to the registry), writes one usage row and
-        stamps the key's last use. Afterwards the in-memory ledger is debited
-        and the slot released, also when the store write failed.
+        stamps the key's last use. After the commit the registry's in-memory
+        per-account usage is updated. Afterwards the in-memory ledger is
+        debited and the slot released, also when the store write failed.
 
         Args:
             ticket: The request's ticket.
@@ -258,6 +338,10 @@ class PlatformRuntime:
             )
         else:
             self.members.note_key_used(ticket.key_id, now)
+            if self.registry is not None:
+                for pool_id, credits in ticket.credits_by_account.items():
+                    if pool_id is not None:
+                        self.registry.apply_usage(pool_id, ticket.period, ticket.member_id, credits)
         finally:
             self.ledger.apply_debit(ticket.member_id, ticket.period, total)
             if ticket.slot_held:

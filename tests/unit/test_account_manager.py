@@ -3849,3 +3849,467 @@ class TestInitializeAccountTokenRefreshNetwork:
         assert len(failures) == 1
         assert failures[0].endswith("ConnectError <- SSLEOFError: EOF occurred in violation of protocol")
         assert "test_token" not in "\n".join(m for _, m in records)
+
+
+# ==================================================================================================
+# Runtime account changes (team account platform)
+# ==================================================================================================
+
+
+async def _sqlite_pool(tmp_path: Path, count: int) -> tuple:
+    """
+    Load a manager with ``count`` kiro-cli databases (distinct refresh tokens).
+
+    Args:
+        tmp_path: pytest temporary directory.
+        count: Number of accounts.
+
+    Returns:
+        (manager, account ids in load order, database paths).
+    """
+    paths = [
+        _make_kiro_db(tmp_path / f"pool{i}.sqlite3", refresh_token=f"rt-pool-{i}")
+        for i in range(count)
+    ]
+    manager = await _load(tmp_path, [{"type": "sqlite", "path": str(p)} for p in paths])
+    return manager, [str(p.resolve()) for p in paths], paths
+
+
+class TestRuntimeAccountChanges:
+    """add_account / remove_account / refresh_usage / reinitialize_account and the selection policy."""
+
+    @pytest.mark.asyncio
+    async def test_add_account_registers_sqlite_entry(self, tmp_path):
+        """
+        What it does: Adds a kiro-cli database to a loaded pool at runtime.
+        Purpose: The id is the resolved path (as load_credentials computes it),
+        the account gets an init lock, and credentials.json is never written.
+        """
+        manager, _, _ = await _sqlite_pool(tmp_path, 1)
+        creds_before = (tmp_path / "credentials.json").read_bytes()
+        (tmp_path / "sub").mkdir()
+        new_db = _make_kiro_db(tmp_path / "sub" / ".." / "added.sqlite3", refresh_token="rt-added")
+        entry = {
+            "type": "sqlite",
+            "path": str(new_db),
+            "profile_arn": "arn:aws:codewhisperer:us-east-1:111122223333:profile/EXAMPLE",
+            "region": "us-east-1",
+            "api_region": "us-east-1",
+        }
+
+        account_id = await manager.add_account(entry)
+
+        assert account_id == str((tmp_path / "added.sqlite3").resolve())
+        assert account_id in manager._accounts
+        assert manager.get_account(account_id) is manager._accounts[account_id]
+        assert account_id in manager._init_locks
+        assert manager.get_credentials_entry(account_id) == entry
+        assert manager._dirty is True
+        assert (tmp_path / "credentials.json").read_bytes() == creds_before
+        assert not (tmp_path / "state.json").exists()
+
+    @pytest.mark.asyncio
+    async def test_add_account_rejects_bad_entries(self, tmp_path):
+        """
+        What it does: Tries every invalid entry kind.
+        Purpose: Each raises ValueError and leaves the pool unchanged.
+        """
+        manager, ids, paths = await _sqlite_pool(tmp_path, 1)
+        text_file = tmp_path / "notes.txt"
+        text_file.write_text("not a database")
+        no_auth_kv = tmp_path / "other.sqlite3"
+        conn = sqlite3.connect(str(no_auth_kv))
+        try:
+            conn.execute("CREATE TABLE something (x TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+        same_token = _make_kiro_db(tmp_path / "copy.sqlite3", refresh_token="rt-pool-0")
+        valid = _make_kiro_db(tmp_path / "valid.sqlite3", refresh_token="rt-valid")
+        bad_entries = [
+            {"type": "sqlite", "path": str(tmp_path / "missing.sqlite3")},
+            {"type": "sqlite", "path": str(text_file)},
+            {"type": "sqlite", "path": str(no_auth_kv)},
+            {"type": "sqlite", "path": str(tmp_path)},
+            {"type": "json", "path": str(valid)},
+            {"type": "refresh_token", "refresh_token": "rt-x"},
+            {"type": "sqlite"},
+            {"type": "sqlite", "path": 5},
+            {"type": "sqlite", "path": str(valid), "enabled": False},
+            {"type": "sqlite", "path": str(valid), "region": 7},
+            {"type": "sqlite", "path": str(paths[0])},
+            {"type": "sqlite", "path": str(same_token)},
+        ]
+
+        for entry in bad_entries:
+            with pytest.raises(ValueError):
+                await manager.add_account(entry)
+
+        assert list(manager._accounts) == ids
+        assert len(manager._credentials_config) == 1
+        with pytest.raises(ValueError):
+            await manager.add_account(["sqlite", str(valid)])  # type: ignore[arg-type]
+
+    @pytest.mark.asyncio
+    async def test_add_account_rejects_second_identity_added_at_runtime(self, tmp_path):
+        """
+        What it does: Adds a DB, then a copy of it under another name.
+        Purpose: Identities added at runtime are de-duplicated too.
+        """
+        manager, _, _ = await _sqlite_pool(tmp_path, 1)
+        first = _make_kiro_db(tmp_path / "first.sqlite3", refresh_token="rt-new")
+        copy = _make_kiro_db(tmp_path / "copy.sqlite3", refresh_token="rt-new")
+
+        await manager.add_account({"type": "sqlite", "path": str(first)})
+        with pytest.raises(ValueError, match="same Kiro login"):
+            await manager.add_account({"type": "sqlite", "path": str(copy)})
+
+    @pytest.mark.asyncio
+    async def test_remove_account_cleans_indexes(self, tmp_path):
+        """
+        What it does: Removes the middle of three accounts.
+        Purpose: Model lists, session bindings, init locks, identity index and the
+        config entry forget it, and the sticky current account stays the same.
+        """
+        manager, ids, paths = await _sqlite_pool(tmp_path, 3)
+        a, b, c = ids
+        manager._model_to_accounts["m"] = ModelAccountList(accounts=[a, b, c])
+        manager._model_to_accounts["only-b"] = ModelAccountList(accounts=[b])
+        manager._session_accounts = {"s:b": (b, time.time()), "s:a": (a, time.time())}
+        manager._current_account_index = 2  # c
+        manager._dirty = False
+
+        assert await manager.remove_account(b) is True
+
+        assert list(manager._accounts) == [a, c]
+        assert manager._model_to_accounts["m"].accounts == [a, c]
+        assert manager._model_to_accounts["only-b"].accounts == []
+        assert manager._session_accounts == {"s:a": manager._session_accounts["s:a"]}
+        assert b not in manager._init_locks
+        assert manager.get_credentials_entry(b) is None
+        assert manager.get_account(b) is None
+        assert list(manager._accounts)[manager._current_account_index] == c
+        assert manager._dirty is True
+        # The identity is free again: the same DB can be added back
+        assert await manager.add_account({"type": "sqlite", "path": str(paths[1])}) == b
+        assert await manager.remove_account("unknown") is False
+
+    @pytest.mark.asyncio
+    async def test_remove_current_account_resets_index(self, tmp_path):
+        """
+        What it does: Removes the sticky current account.
+        Purpose: The index falls back to 0 instead of pointing past the end.
+        """
+        manager, ids, _ = await _sqlite_pool(tmp_path, 2)
+        manager._current_account_index = 1
+
+        await manager.remove_account(ids[1])
+
+        assert manager._current_account_index == 0
+
+    @pytest.mark.asyncio
+    async def test_remove_folder_account_keeps_folder_entry(self, tmp_path):
+        """
+        What it does: Removes one file of a folder entry.
+        Purpose: The folder entry still serves its other files.
+        """
+        folder = tmp_path / "accounts"
+        folder.mkdir()
+        first = _make_kiro_db(folder / "a.sqlite3", refresh_token="rt-a")
+        second = _make_kiro_db(folder / "b.sqlite3", refresh_token="rt-b")
+        manager = await _load(tmp_path, [{"type": "sqlite", "path": str(folder)}])
+
+        await manager.remove_account(str(first.resolve()))
+
+        assert list(manager._accounts) == [str(second.resolve())]
+        assert manager.get_credentials_entry(str(second.resolve()))["path"] == str(folder)
+
+    @pytest.mark.asyncio
+    async def test_report_calls_for_removed_account_are_noops(self, tmp_path):
+        """
+        What it does: Calls every report method for an account removed mid-request.
+        Purpose: In-flight requests finish without KeyError (Review Focus 3).
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        await manager.remove_account("acc0")
+
+        await manager.report_success("acc0", "m", session_key="s:x")
+        await manager.report_failure("acc0", "m", ErrorType.RECOVERABLE, 429, None)
+        await manager.report_failure("acc0", "m", ErrorType.RECOVERABLE, 400, None, is_quota_exceeded=True)
+        await manager.handle_quota_exceeded("acc0")
+        manager.record_credits("acc0", 1.0)
+        manager.notify_auth_failure("acc0", "invalid_grant")
+
+        assert list(manager._accounts) == ["acc1"]
+        assert all(bound != "acc0" for bound, _ in manager._session_accounts.values())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scheduling", ["sticky", "balanced"])
+    async def test_empty_pool_selection_returns_none(self, tmp_path, monkeypatch, scheduling):
+        """
+        What it does: Removes every account, then asks for one.
+        Purpose: An empty pool returns None instead of dividing by zero.
+        """
+        monkeypatch.setattr("kiro.config.ACCOUNT_SCHEDULING", scheduling)
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._current_account_index = 1
+        for account_id in ("acc0", "acc1"):
+            await manager.remove_account(account_id)
+
+        assert manager._candidate_order("s:x") == []
+        assert await manager.get_next_account("m") is None
+        assert await manager.get_next_account("m", session_key="s:x") is None
+        assert manager.get_first_eligible_account() is None
+
+    @pytest.mark.asyncio
+    async def test_selection_policy_applies_everywhere(self, tmp_path):
+        """
+        What it does: Installs policies that reject some accounts.
+        Purpose: The multi-account loop, the single-account branch and the
+        blocked-probe fallback all skip rejected accounts.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        manager.set_selection_policy(lambda account: account.id != "acc0")
+        assert (await manager.get_next_account("m")).id == "acc1"
+
+        manager.set_selection_policy(None)
+        assert (await manager.get_next_account("m")).id == "acc0"
+
+        single = _make_quota_manager(tmp_path, 1)
+        single.set_selection_policy(lambda account: False)
+        assert await single.get_next_account("m") is None
+
+        blocked = _make_quota_manager(tmp_path, 2)
+        now = time.time()
+        for account_id, last_probe in (("acc0", now - 20), ("acc1", now - 10)):
+            account = blocked._accounts[account_id]
+            account.quota_state = QUOTA_BLOCKED
+            account.last_probe_at = last_probe  # probe interval not passed
+        blocked.set_selection_policy(lambda account: account.id != "acc0")
+        picked = await blocked.get_next_account("m")
+        assert picked.id == "acc1"
+        assert blocked._accounts["acc0"].probe_in_flight is False
+        blocked._accounts["acc1"].probe_in_flight = False
+        blocked.set_selection_policy(lambda account: False)
+        assert await blocked.get_next_account("m") is None
+        assert blocked._accounts["acc0"].probe_in_flight is False
+        assert blocked._accounts["acc1"].probe_in_flight is False
+
+    @pytest.mark.asyncio
+    async def test_selection_policy_runs_under_lock_without_taking_it(self, tmp_path):
+        """
+        What it does: Records the lock state while the policy runs.
+        Purpose: The policy is called inside _select_candidate with the lock held.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        seen = []
+
+        def policy(account: Account) -> bool:
+            seen.append((account.id, manager._lock.locked()))
+            return True
+
+        manager.set_selection_policy(policy)
+        await manager.get_next_account("m")
+
+        assert seen == [("acc0", True)]
+
+    @pytest.mark.asyncio
+    async def test_get_first_eligible_account(self, tmp_path):
+        """
+        What it does: Asks for the first initialized account the policy accepts.
+        Purpose: Native web search (Path A) honours the selection policy.
+        """
+        manager = _make_quota_manager(tmp_path, 3)
+        manager._accounts["acc0"].auth_manager = None
+
+        assert manager.get_first_eligible_account().id == "acc1"
+        manager.set_selection_policy(lambda account: account.id != "acc1")
+        assert manager.get_first_eligible_account().id == "acc2"
+        manager.set_selection_policy(lambda account: False)
+        assert manager.get_first_eligible_account() is None
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_applies_snapshot_and_survives_failure(self, tmp_path):
+        """
+        What it does: Refreshes one account's usage with a patched fetch.
+        Purpose: A snapshot is stored; a failed query keeps the old one; unknown
+        and uninitialized accounts are skipped without a query.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        manager._accounts["acc1"].auth_manager = None
+        snapshot = _future_snapshot(10, 1000)
+        fetch = AsyncMock(return_value=snapshot)
+
+        with patch("kiro.account_manager.fetch_usage_limits", fetch):
+            assert await manager.refresh_usage("acc0") is snapshot
+        assert manager._accounts["acc0"].usage_snapshot is snapshot
+        fetch.assert_awaited_once_with(manager._accounts["acc0"].auth_manager)
+
+        failing = AsyncMock(side_effect=UsageLimitsError("HTTP 403"))
+        with patch("kiro.account_manager.fetch_usage_limits", failing):
+            assert await manager.refresh_usage("acc0") is None
+            assert await manager.refresh_usage("acc1") is None
+            assert await manager.refresh_usage("missing") is None
+        assert manager._accounts["acc0"].usage_snapshot is snapshot
+        assert failing.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_runs_fetch_outside_lock(self, tmp_path):
+        """
+        What it does: Records the lock state during the usage query.
+        Purpose: No network I/O under self._lock.
+        """
+        manager = _make_quota_manager(tmp_path, 1)
+        held = []
+
+        async def fetch(auth_manager):
+            held.append(manager._lock.locked())
+            return _future_snapshot(1, 10)
+
+        with patch("kiro.account_manager.fetch_usage_limits", side_effect=fetch):
+            await manager.refresh_usage("acc0")
+
+        assert held == [False]
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_for_account_removed_during_query(self, tmp_path):
+        """
+        What it does: The account is removed while its usage query runs.
+        Purpose: The result is dropped instead of raising KeyError.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+
+        async def fetch(auth_manager):
+            await manager.remove_account("acc0")
+            return _future_snapshot(1, 10)
+
+        with patch("kiro.account_manager.fetch_usage_limits", side_effect=fetch):
+            assert await manager.refresh_usage("acc0") is None
+
+    @pytest.mark.asyncio
+    async def test_reinitialize_account_runs_initialize_again(self, tmp_path):
+        """
+        What it does: Reinitializes an initialized account with failures.
+        Purpose: Auth, cache and resolver are cleared and failures reset before
+        _initialize_account runs again, under the account's init lock.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        account = manager._accounts["acc0"]
+        account.model_cache = MagicMock()
+        account.model_resolver = MagicMock()
+        account.failures = 3
+        seen = []
+
+        async def fake_init(account_id: str) -> bool:
+            seen.append((
+                account_id, account.auth_manager, account.model_cache, account.model_resolver,
+                account.failures, manager._init_locks[account_id].locked(),
+            ))
+            account.auth_manager = MagicMock()
+            return True
+
+        with patch.object(manager, "_initialize_account", side_effect=fake_init):
+            assert await manager.reinitialize_account("acc0") is True
+            assert await manager.reinitialize_account("missing") is False
+
+        assert seen == [("acc0", None, None, None, 0, True)]
+        assert account.auth_manager is not None
+
+    @pytest.mark.asyncio
+    async def test_initialize_failure_notifies_listener_with_error_code(self, tmp_path):
+        """
+        What it does: Initialization fails because the refresh returns invalid_grant.
+        Purpose: The auth-failure listener receives the account id and OIDC code;
+        a listener error is logged and swallowed.
+        """
+        test_json = tmp_path / "expired.json"
+        test_json.write_text(json.dumps({
+            "refreshToken": "revoked-token",
+            "accessToken": "old_access",
+            "expiresAt": "2000-01-01T00:00:00.000Z",
+            "region": "us-east-1",
+        }))
+        manager = await _load(tmp_path, [{"type": "json", "path": str(test_json)}])
+        account_id = str(test_json.resolve())
+        request = httpx.Request("POST", "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken")
+
+        def refresh_client(*args, **kwargs):
+            client = AsyncMock()
+            client.__aenter__ = AsyncMock(return_value=client)
+            client.__aexit__ = AsyncMock(return_value=None)
+            client.post = AsyncMock(
+                return_value=httpx.Response(400, json={"error": "invalid_grant"}, request=request)
+            )
+            return client
+
+        calls = []
+        manager.set_auth_failure_listener(lambda pool_id, code: calls.append((pool_id, code)))
+        with patch("kiro.auth.httpx.AsyncClient", side_effect=refresh_client):
+            assert await manager._initialize_account(account_id) is False
+        assert calls == [(account_id, "invalid_grant")]
+
+        def broken(pool_id, code):
+            raise RuntimeError("no running event loop")
+
+        manager.set_auth_failure_listener(broken)
+        with _capture_logs() as logs, patch("kiro.auth.httpx.AsyncClient", side_effect=refresh_client):
+            assert await manager._initialize_account(account_id) is False
+        assert any(level == "WARNING" and "auth-failure listener" in m for level, m in logs)
+
+        manager.set_auth_failure_listener(None)
+        manager.notify_auth_failure(account_id, "invalid_grant")  # no listener: no-op
+
+    @pytest.mark.asyncio
+    async def test_account_removed_during_initialization_is_discarded(self, tmp_path, mock_list_models_response):
+        """
+        What it does: The account is removed while its initialization runs.
+        Purpose: Initialization does not resurrect it in the model index.
+        """
+        manager, ids, _ = await _sqlite_pool(tmp_path, 2)
+        target = ids[0]
+
+        async def token():
+            await manager.remove_account(target)
+            return "access"
+
+        auth_manager = MagicMock()
+        auth_manager.get_access_token = AsyncMock(side_effect=token)
+        auth_manager.profile_arn = None
+        auth_manager.models_host = "https://q.us-east-1.amazonaws.com"
+        models_client = AsyncMock()
+        response = Mock(status_code=200)
+        response.json.return_value = mock_list_models_response
+        models_client.request_with_retry = AsyncMock(return_value=response)
+
+        with patch("kiro.account_manager.KiroAuthManager", return_value=auth_manager), \
+                patch("kiro.account_manager.KiroHttpClient", return_value=models_client):
+            assert await manager._initialize_account(target) is False
+
+        assert all(target not in mal.accounts for mal in manager._model_to_accounts.values())
+        assert target not in manager._accounts
+
+    @pytest.mark.asyncio
+    async def test_reinitialize_account_refreshes_identity(self, tmp_path):
+        """
+        What it does: The account's file gets a new login (kiro-cli re-login), then it is reinitialized.
+        Purpose: De-duplication uses the new login, so a copy of the new DB is refused
+        and the old login is free again.
+        """
+        manager, ids, paths = await _sqlite_pool(tmp_path, 1)
+        conn = sqlite3.connect(str(paths[0]))
+        conn.execute(
+            "UPDATE auth_kv SET value = ? WHERE key = 'kirocli:social:token'",
+            (json.dumps({"access_token": "access", "refresh_token": "rt-relogin"}),),
+        )
+        conn.commit()
+        conn.close()
+        copy = _make_kiro_db(tmp_path / "copy.sqlite3", refresh_token="rt-relogin")
+        old_login = _make_kiro_db(tmp_path / "old.sqlite3", refresh_token="rt-pool-0")
+
+        with patch.object(manager, "_initialize_account", AsyncMock(return_value=True)):
+            await manager.reinitialize_account(ids[0])
+
+        with pytest.raises(ValueError, match="same Kiro login"):
+            await manager.add_account({"type": "sqlite", "path": str(copy)})
+        assert await manager.add_account({"type": "sqlite", "path": str(old_login)})
+        assert manager.account_with_identity(_expected_key("rt-relogin")) == ids[0]

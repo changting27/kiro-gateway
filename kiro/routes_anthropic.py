@@ -388,9 +388,10 @@ async def messages(
                 )
                 if rejected is not None:
                     return rejected
-                # Get auth_manager from first available account (no failover needed for early return)
-                account = request.app.state.account_manager.get_first_account()
-                if not account.auth_manager:
+                # Get auth_manager from the first initialized account the pool's
+                # selection policy accepts (no failover needed for early return)
+                account = request.app.state.account_manager.get_first_eligible_account()
+                if account is None or not account.auth_manager:
                     logger.error("No initialized accounts available for native web_search")
                     return JSONResponse(
                         status_code=503,
