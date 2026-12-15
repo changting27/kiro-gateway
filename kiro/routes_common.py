@@ -77,7 +77,7 @@ from kiro.account_errors import (
     ACCOUNT_AUTH_FAILURE_STATUS,
     AccountAuthError,
 )
-from kiro.observability import OUTCOME_CLIENT_DISCONNECTED, enrich_current_metrics
+from kiro.observability import OUTCOME_CLIENT_DISCONNECTED, OUTCOME_ERROR, enrich_current_metrics
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.web_search import WebSearchSession, inject_web_search_tool
 from kiro.account_scheduling import bind_credit_sink
@@ -575,7 +575,13 @@ def _make_stream_wrapper(
             # UpstreamStreamError (upstream closed mid-response) subclasses
             # Exception directly, so it must be listed explicitly.
             streaming_error = e
-            # Best-effort terminal marker so the client stops waiting.
+            # The response has already started, so the terminal frame is the only
+            # way to report the failure. The error is not re-raised: an exception
+            # escaping the ASGI app after the response started makes the server
+            # drop the connection without the final chunk, and the client then
+            # sees a truncated body instead of this frame. The request is
+            # recorded as an error here because the middleware no longer sees it.
+            enrich_current_metrics(outcome=OUTCOME_ERROR)
             try:
                 if stream_error_chunk is None:
                     yield "data: [DONE]\n\n"
@@ -583,7 +589,6 @@ def _make_stream_wrapper(
                     yield stream_error_chunk(e)
             except (GeneratorExit, RuntimeError):
                 pass
-            raise
         finally:
             # Shielded: after a disconnect the task is cancelled, and an unshielded
             # await would abort the cleanup and leak the per-request client.

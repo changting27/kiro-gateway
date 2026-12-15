@@ -282,24 +282,26 @@ class TestStreamWrapperOutcome:
     @pytest.mark.asyncio
     async def test_upstream_error_is_not_a_client_disconnect(self):
         """
-        What it does: An upstream failure emits the terminal frame and re-raises.
-        Purpose: Errors must stay errors, not be mislabelled as disconnects.
+        What it does: An upstream failure emits the terminal frame, ends the
+                      stream without raising, and records the request as an error.
+        Purpose: Errors must stay errors, not be mislabelled as disconnects; and
+                 an exception escaping after the response started would make the
+                 server cut the body before the terminal frame is delivered.
         """
         metrics = _metrics()
         token = obs._current_metrics.set(metrics)
         http_client = Mock(close=AsyncMock())
         received: List[str] = []
         try:
-            with pytest.raises(UpstreamStreamError):
-                async for chunk in self._wrapper(
-                    _Source(["a", UpstreamStreamError("gone")]), http_client
-                ):
-                    received.append(chunk)
+            async for chunk in self._wrapper(
+                _Source(["a", UpstreamStreamError("gone")]), http_client
+            ):
+                received.append(chunk)
         finally:
             obs._current_metrics.reset(token)
 
         assert received == ["a", "data: [DONE]\n\n"]
-        assert metrics.outcome is None
+        assert metrics.outcome == obs.OUTCOME_ERROR
         http_client.close.assert_awaited_once()
 
     @pytest.mark.asyncio

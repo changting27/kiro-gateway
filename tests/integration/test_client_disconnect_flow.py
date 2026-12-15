@@ -13,7 +13,11 @@ Covered on OpenAI Chat, OpenAI Responses and Anthropic Messages:
 - non-streaming: a client disconnect cancels the upstream collection, closes
   the upstream response and is recorded as ``client_disconnected``;
 - streaming: while Kiro sends nothing the client can see, keepalive frames
-  are emitted (``event: ping`` for Anthropic, an SSE comment for OpenAI).
+  are emitted (``event: ping`` for Anthropic, an SSE comment for OpenAI);
+- streaming: when Kiro closes the connection mid-response, the client gets the
+  surface's terminal error frame, the response ends cleanly (no exception
+  escapes the ASGI app, so the server does not cut the chunked body), and the
+  request is still recorded as an error.
 """
 
 import asyncio
@@ -77,6 +81,21 @@ class _Upstream:
             await asyncio.sleep(self.stall)
             yield b'{"content":" world"}'
         yield b'{"usage":1.0}'
+
+
+class _CutUpstream(_Upstream):
+    """Mock Kiro response that closes the connection after the first chunk."""
+
+    def __init__(self) -> None:
+        super().__init__(stall=0)
+
+    async def _iter_bytes(self) -> AsyncIterator[bytes]:
+        """Yield one content chunk, then fail like a dropped upstream connection."""
+        yield b'{"content":"Hello"}'
+        self.first_chunk_sent.set()
+        raise httpx.RemoteProtocolError(
+            "peer closed connection without sending complete message body"
+        )
 
 
 @contextmanager
@@ -302,3 +321,47 @@ def test_streaming_keepalive_disabled_sends_none(
     assert call.status == 200
     assert ": keepalive" not in call.text
     assert "event: ping" not in call.text
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "terminal_frame"),
+    [
+        (*SURFACES[0], "data: [DONE]\n\n"),
+        (*SURFACES[1], "data: [DONE]\n\n"),
+        (*SURFACES[2], "event: error\n"),
+    ],
+    ids=SURFACE_IDS,
+)
+def test_streaming_upstream_cut_ends_response_cleanly(
+    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any], terminal_frame: str
+) -> None:
+    """What it does: a mid-stream upstream disconnect ends the client stream cleanly.
+
+    Purpose: the stream wrapper re-raised after sending its terminal frame. An
+    exception escaping the ASGI app after the response started makes uvicorn log
+    "Exception in ASGI application" and drop the connection without the final
+    chunk, so clients saw a truncated chunked body instead of the error frame.
+    """
+    upstream = _CutUpstream()
+    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+    escaped: List[BaseException] = []
+
+    async def scenario() -> None:
+        try:
+            await asyncio.wait_for(
+                test_client.app(call.scope, call.receive, call.send), TEST_TIMEOUT_SECONDS
+            )
+        except Exception as error:  # the assertion below reports what escaped
+            escaped.append(error)
+
+    with _mock_kiro(upstream), _recorded_metrics() as records:
+        _run(test_client, scenario)
+
+    body_messages = [m for m in call.messages if m["type"] == "http.response.body"]
+    assert escaped == []
+    assert call.status == 200
+    assert "Hello" in call.text
+    assert terminal_frame in call.text
+    assert body_messages and body_messages[-1].get("more_body", False) is False
+    assert [r.outcome for r in records] == ["error"]
+    upstream.response.aclose.assert_awaited()
