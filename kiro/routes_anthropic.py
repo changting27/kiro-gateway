@@ -52,7 +52,7 @@ from kiro.streaming_anthropic import (
 from kiro.observability import enrich_current_metrics
 from kiro.platform.api_auth import authenticate_api_key, bearer_token, set_api_caller
 from kiro.http_client import KiroHttpClient
-from kiro.routes_common import StreamKeepalive, execute_kiro_request
+from kiro.routes_common import StreamKeepalive, admit_member_request, execute_kiro_request
 from kiro.account_scheduling import derive_session_key
 from kiro.tokenizer import estimate_request_tokens
 from kiro.web_search import WebSearchSession
@@ -377,7 +377,17 @@ async def messages(
         for tool in request_data.tools:
             tool_type = getattr(tool, "type", None)
             if tool_type and tool_type.startswith("web_search"):
-                # Path A: Early return, direct MCP call
+                # Path A: Early return, direct MCP call. Member admission
+                # (slot, allowance, ticket) runs first, exactly as in the
+                # shared executor; PlatformMiddleware settles the request.
+                rejected = admit_member_request(
+                    model=request_data.model,
+                    stream=request_data.stream,
+                    endpoint="/v1/messages",
+                    build_client_error=_anthropic_client_error,
+                )
+                if rejected is not None:
+                    return rejected
                 # Get auth_manager from first available account (no failover needed for early return)
                 account = request.app.state.account_manager.get_first_account()
                 if not account.auth_manager:

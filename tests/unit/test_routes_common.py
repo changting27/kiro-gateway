@@ -609,3 +609,50 @@ class TestCreditSinks:
         manager = Mock()
         _record_account_credits(manager, "acc-a", 2.0)
         manager.record_credits.assert_called_once_with("acc-a", 2.0)
+
+
+class TestAdmitMemberRequest:
+    """The one admission entry point shared by every generation path."""
+
+    def test_no_runtime_admits(self):
+        """
+        What it does: Calls the helper with the platform off (no runtime).
+        Purpose: Platform off never rejects and never touches a runtime.
+        """
+        from kiro.routes_common import admit_member_request
+
+        with patch("kiro.routes_common.get_active_runtime", return_value=None):
+            assert admit_member_request(
+                model="m", stream=False, endpoint="/v1/messages"
+            ) is None
+
+    def test_rejection_uses_the_surface_envelope(self):
+        """
+        What it does: Lets the runtime reject, with and without a builder.
+        Purpose: The helper passes the request facts to admit() and shapes the
+        rejection exactly like the executor (builder body, or HTTPException).
+        """
+        import json
+
+        from fastapi import HTTPException
+
+        from kiro.platform.runtime import Rejection
+        from kiro.routes_anthropic import _anthropic_client_error
+        from kiro.routes_common import admit_member_request
+
+        runtime = Mock()
+        runtime.admit.return_value = Rejection(429, "used up", 60)
+        with patch("kiro.routes_common.get_active_runtime", return_value=runtime):
+            response = admit_member_request(
+                model="m", stream=True, endpoint="/v1/messages",
+                build_client_error=_anthropic_client_error,
+            )
+            with pytest.raises(HTTPException) as caught:
+                admit_member_request(model="m", stream=False, endpoint="/v1/chat/completions")
+
+        runtime.admit.assert_any_call(model="m", stream=True, endpoint="/v1/messages")
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "60"
+        assert json.loads(response.body)["error"]["type"] == "rate_limit_error"
+        assert caught.value.status_code == 429
+        assert caught.value.headers == {"Retry-After": "60"}

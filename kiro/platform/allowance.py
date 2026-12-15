@@ -63,6 +63,21 @@ def positive_credits(value: Any) -> Optional[float]:
     return credits
 
 
+def format_credits(value: float) -> str:
+    """
+    Format a credit amount for messages shown to people.
+
+    Args:
+        value: Credit amount.
+
+    Returns:
+        The amount rounded to at most 2 decimals with trailing zeros trimmed,
+        never in exponent form (10 -> "10", 0.333 -> "0.33").
+    """
+    text = f"{value:.2f}".rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
 def record_debit(conn: sqlite3.Connection, member_id: int, period: str, credits: float) -> None:
     """
     Add used credits to a member's ledger row, inside the caller's transaction.

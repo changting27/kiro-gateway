@@ -10,7 +10,13 @@ import sqlite3
 import pytest
 import pytest_asyncio
 
-from kiro.platform.allowance import Balance, ConcurrencyLimiter, Ledger, record_debit
+from kiro.platform.allowance import (
+    Balance,
+    ConcurrencyLimiter,
+    Ledger,
+    format_credits,
+    record_debit,
+)
 from kiro.platform.audit import list_audit
 from kiro.platform.errors import PlatformInputError
 from kiro.platform.members import Member, MemberService
@@ -94,6 +100,34 @@ class TestPeriods:
         """
         assert next_reset_at(DEC_01) > DEC_01
         assert next_reset_at(DEC_01 + 0.5) == JAN_01
+
+
+class TestFormatCredits:
+    """Credit amounts in messages."""
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [(10, "10"), (1.5, "1.5"), (1234567.25, "1234567.25"), (0.333, "0.33")],
+    )
+    def test_format_credits_examples(self, value, expected) -> None:
+        """
+        What it does: Formats the ruling's four examples.
+        Purpose: At most 2 decimals, trailing zeros trimmed, never an exponent.
+        """
+        assert format_credits(value) == expected
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [(0.0, "0"), (0.001, "0"), (-0.001, "0"), (100.0, "100"), (1e20, "100000000000000000000")],
+    )
+    def test_format_credits_edges(self, value, expected) -> None:
+        """
+        What it does: Formats zero, amounts that round to zero, round hundreds and 1e20.
+        Purpose: Integer zeros are kept, "-0" never appears and huge values stay plain.
+        """
+        text = format_credits(value)
+        assert text == expected
+        assert "e" not in text
 
 
 class TestBalance:

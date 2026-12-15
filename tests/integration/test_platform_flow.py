@@ -13,7 +13,9 @@ Anthropic Messages, streaming and non-streaming where the behaviour applies:
 - a member at the concurrency limit gets a 429 with ``Retry-After: 1``;
 - a client that leaves a stream is still charged what Kiro metered, and the
   member's slot is released (Review Focus 1);
-- with the platform off nothing is admitted or written.
+- with the platform off nothing is admitted or written;
+- Anthropic native web search (Path A, which bypasses the shared executor)
+  goes through the same admission and settle.
 """
 
 import asyncio
@@ -22,11 +24,14 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi.responses import JSONResponse
 
 import kiro.config
 from kiro.platform.periods import next_reset_at, period_of
+from kiro.platform.ticket import current_ticket
 
 _SURFACES = [
     (
@@ -396,4 +401,117 @@ def test_non_generation_endpoints_skip_admission(
     assert models.status_code == 200, models.text
     assert tokens.status_code == 200, tokens.text
     assert _rows(platform_runtime, "SELECT id FROM usage") == []
+    assert platform_runtime.limiter.in_flight(member.id) == 0
+
+
+_NATIVE_WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 8}
+
+
+def _native_web_search_body(stream: bool) -> Dict[str, Any]:
+    """
+    Args:
+        stream: Whether the client asks for streaming.
+
+    Returns:
+        An Anthropic Messages body that takes native web search (Path A).
+    """
+    return {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": "Search for kiro gateway"}],
+        "tools": [_NATIVE_WEB_SEARCH_TOOL],
+        "stream": stream,
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
+def test_native_web_search_exhausted_member_gets_member_429(
+    test_client, platform_runtime, run_sync, stream: bool
+) -> None:
+    """What it does: a member with no allowance left sends a native web search request.
+
+    Purpose: Ruling R11: Path A is admitted like every other generation
+    request: the member 429 in the Anthropic envelope, before the account
+    lookup and before any MCP call.
+    """
+    member, key = _member_key(platform_runtime, run_sync, allowance=10.0)
+    platform_runtime.ledger.apply_debit(member.id, period_of(time.time()), 10.0)
+    manager = test_client.app.state.account_manager
+    handler = AsyncMock(return_value=JSONResponse({"ok": True}))
+
+    with patch("kiro.routes_anthropic.handle_native_web_search", new=handler):
+        with patch.object(
+            manager, "get_first_account", wraps=manager.get_first_account
+        ) as first_account:
+            now = time.time()
+            response = test_client.post(
+                "/v1/messages", headers=_headers(key), json=_native_web_search_body(stream)
+            )
+
+    assert response.status_code == 429, response.text
+    handler.assert_not_awaited()
+    first_account.assert_not_called()
+    payload = response.json()
+    assert payload["error"]["type"] == "rate_limit_error"
+    assert "Monthly credit allowance used up (10/10 credits)" in _message("/v1/messages", payload)
+    assert abs(int(response.headers["Retry-After"]) - math.ceil(next_reset_at(now) - now)) <= 2
+    assert _rows(platform_runtime, "SELECT id FROM usage") == []
+    assert platform_runtime.limiter.in_flight(member.id) == 0
+
+
+def test_native_web_search_concurrency_limit_returns_429(
+    test_client, platform_runtime, run_sync
+) -> None:
+    """What it does: a native web search request while the member's only slot is held.
+
+    Purpose: Path A shares the concurrency check: 429 with Retry-After 1.
+    """
+    member, key = _member_key(platform_runtime, run_sync, concurrency=1)
+    assert platform_runtime.limiter.try_acquire(member.id, 1)
+    handler = AsyncMock(return_value=JSONResponse({"ok": True}))
+    try:
+        with patch("kiro.routes_anthropic.handle_native_web_search", new=handler):
+            response = test_client.post(
+                "/v1/messages", headers=_headers(key), json=_native_web_search_body(False)
+            )
+    finally:
+        platform_runtime.limiter.release(member.id)
+
+    assert response.status_code == 429, response.text
+    assert response.headers["Retry-After"] == "1"
+    assert response.json()["error"]["type"] == "rate_limit_error"
+    handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
+def test_native_web_search_member_request_is_recorded(
+    test_client, platform_runtime, run_sync, stream: bool
+) -> None:
+    """What it does: an allowed member sends a native web search request.
+
+    Purpose: Ruling R11: the request holds a slot and a ticket while the MCP
+    call runs, writes one usage row when it ends and frees the slot.
+    """
+    member, key = _member_key(platform_runtime, run_sync)
+    seen: List[Tuple[int, bool]] = []
+
+    async def handle(*args: Any, **kwargs: Any) -> JSONResponse:
+        ticket = current_ticket()
+        seen.append((platform_runtime.limiter.in_flight(member.id), ticket is not None))
+        return JSONResponse({"ok": True})
+
+    handler = AsyncMock(side_effect=handle)
+    with patch("kiro.routes_anthropic.handle_native_web_search", new=handler):
+        response = test_client.post(
+            "/v1/messages", headers=_headers(key), json=_native_web_search_body(stream)
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+    handler.assert_awaited_once()
+    assert seen == [(1, True)]
+    assert _rows(
+        platform_runtime,
+        "SELECT member_id, api, model, stream, status, outcome, credits FROM usage",
+    ) == [(member.id, "messages", "claude-sonnet-4-5", int(stream), 200, "completed", 0.0)]
     assert platform_runtime.limiter.in_flight(member.id) == 0

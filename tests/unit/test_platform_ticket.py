@@ -394,6 +394,20 @@ class TestAdmit:
             rejection = platform_runtime.admit(model="m", stream=False, endpoint="/v1/responses")
         assert "(12.75/12.5 credits)" in rejection.message
 
+    async def test_admit_exhausted_message_formats_large_amounts(self, platform_runtime) -> None:
+        """
+        What it does: Uses up a million-credit allowance with a fractional extra.
+        Purpose: Ruling R13: amounts show at most 2 decimals and never an exponent.
+        """
+        member, key_id = await _member_with_key(platform_runtime, allowance=1000000.0)
+        await platform_runtime.ledger.add_extra(member.id, 0.333, actor="admin")
+        platform_runtime.ledger.apply_debit(member.id, period_of(time.time()), 1234567.25)
+        set_api_caller(ApiCaller(member=member, key_id=key_id))
+        with ticket_holder():
+            rejection = platform_runtime.admit(model="m", stream=False, endpoint="/v1/messages")
+        assert "(1234567.25/1000000.33 credits)" in rejection.message
+        assert "e+" not in rejection.message
+
     async def test_admit_uses_the_current_member_record(self, platform_runtime) -> None:
         """
         What it does: Raises a member's allowance after the key was resolved.

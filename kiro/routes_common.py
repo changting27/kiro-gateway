@@ -303,6 +303,44 @@ def _admission_error(
     )
 
 
+def admit_member_request(
+    *,
+    model: str,
+    stream: bool,
+    endpoint: str,
+    build_client_error: Optional[ClientErrorBuilder] = None,
+) -> Optional[JSONResponse]:
+    """
+    Run platform admission for a generation request.
+
+    The single entry point for every path that sends a member's request to
+    Kiro (``execute_kiro_request`` and Anthropic native web search), so the
+    concurrency slot, allowance check and ticket are the same everywhere. A
+    no-op while the platform is off or for a request without a member.
+
+    Args:
+        model: Client-requested model.
+        stream: Whether the client asked for streaming.
+        endpoint: Request path, e.g. ``/v1/messages``.
+        build_client_error: Endpoint-specific error body builder, or ``None``.
+
+    Returns:
+        ``None`` when the request may proceed (a ticket is bound for members),
+        else the rejection response in the surface's error envelope.
+
+    Raises:
+        HTTPException: For a rejection when ``build_client_error`` is ``None``
+            (OpenAI behaviour).
+    """
+    runtime = get_active_runtime()
+    if runtime is None:
+        return None
+    rejection = runtime.admit(model=model, stream=stream, endpoint=endpoint)
+    if rejection is None:
+        return None
+    return _admission_error(rejection, build_client_error)
+
+
 def _record_account_credits(account_manager: Any, account_id: str, credits: float) -> None:
     """
     Credit sink for the account-system path: one metered amount reaches the
@@ -892,11 +930,11 @@ async def execute_kiro_request(
             ``build_client_error`` is ``None``, for 400 (bad request shape),
             availability failures and internal errors.
     """
-    runtime = get_active_runtime()
-    if runtime is not None:
-        rejection = runtime.admit(model=model, stream=stream, endpoint=endpoint)
-        if rejection is not None:
-            return _admission_error(rejection, build_client_error)
+    rejected = admit_member_request(
+        model=model, stream=stream, endpoint=endpoint, build_client_error=build_client_error
+    )
+    if rejected is not None:
+        return rejected
 
     if request.app.state.account_system:
         return await _execute_with_account_system(

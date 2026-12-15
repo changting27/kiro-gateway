@@ -18,7 +18,7 @@ from loguru import logger
 
 from kiro.observability import get_request_id
 from kiro.platform.active import get_active_runtime, set_active_runtime
-from kiro.platform.allowance import ConcurrencyLimiter, Ledger, record_debit
+from kiro.platform.allowance import ConcurrencyLimiter, Ledger, format_credits, record_debit
 from kiro.platform.api_auth import current_api_caller
 from kiro.platform.invites import InviteService
 from kiro.platform.members import MemberService, mark_key_used
@@ -157,18 +157,19 @@ class PlatformRuntime:
         if self.ledger.is_exhausted(member):
             self.limiter.release(member.id)
             balance = self.ledger.balance(member)
-            limit = (balance.allowance or 0.0) + balance.extra
+            used = format_credits(balance.used)
+            limit = format_credits((balance.allowance or 0.0) + balance.extra)
             reset_at = next_reset_at(now)
             reset_day = datetime.datetime.fromtimestamp(
                 reset_at, datetime.timezone.utc
             ).strftime("%Y-%m-%d")
             logger.info(
                 f"Member '{member.name}' has used its monthly allowance "
-                f"({balance.used:g}/{limit:g} credits); returning 429"
+                f"({used}/{limit} credits); returning 429"
             )
             return Rejection(
                 429,
-                f"Monthly credit allowance used up ({balance.used:g}/{limit:g} credits). "
+                f"Monthly credit allowance used up ({used}/{limit} credits). "
                 f"It resets on {reset_day} 00:00 UTC.",
                 max(1, math.ceil(reset_at - now)),
             )
