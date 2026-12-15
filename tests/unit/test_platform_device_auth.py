@@ -1,0 +1,1451 @@
+# -*- coding: utf-8 -*-
+
+"""
+Unit tests for kiro.platform.device_auth: the AWS OIDC device-code client,
+the kiro-cli database writer and the device-flow manager.
+
+The OIDC endpoint is a scripted fake ``post`` callable returning real
+httpx.Response objects (the session-wide network block replaces
+httpx.AsyncClient). A real AccountManager and registry run on tmp files with
+account initialization and usage queries stubbed. Sleeps and the clock are
+fake, so no test waits for real time.
+"""
+
+import asyncio
+import contextlib
+import datetime
+import json
+import os
+import sqlite3
+import stat
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
+from unittest.mock import MagicMock, patch
+
+import httpx
+import pytest
+import pytest_asyncio
+from loguru import logger
+
+from kiro.account_manager import AccountManager, _identity_key_for_path
+from kiro.auth import AuthType, KiroAuthManager
+from kiro.platform.accounts import read_registration_expiry
+from kiro.platform.audit import list_audit
+from kiro.platform.device_auth import (
+    CLIENT_NAME,
+    DEVICE_GRANT_TYPE,
+    FINISHED_FLOW_TTL_SECONDS,
+    MAX_PENDING_FLOWS,
+    OIDC_SCOPES,
+    SLOW_DOWN_STEP_SECONDS,
+    AuthorizationPending,
+    ClientRegistration,
+    DeviceAuthError,
+    DeviceAuthorization,
+    DeviceFlow,
+    DeviceFlowManager,
+    OidcClient,
+    SlowDown,
+    TokenSet,
+    write_kiro_cli_db,
+)
+from kiro.platform.errors import PlatformInputError
+from kiro.platform.runtime import PlatformRuntime
+from kiro.platform.settings import PlatformSettings
+from kiro.usage_limits import UsageLimitsError
+
+START = 1796342400.0  # 2026-12-04 00:00 UTC
+REGISTRATION_EXPIRY = 1803859200  # 2027-03-01 00:00 UTC
+REGION = "us-east-1"
+START_URL = "https://example-org.awsapps.com/start"
+PROFILE_ARN = "arn:aws:codewhisperer:us-east-1:111122223333:profile/EXAMPLE"
+CLIENT_ID = "client-EXAMPLE"
+CLIENT_SECRET = "client-secret-EXAMPLE-0001"
+DEVICE_CODE = "device-code-EXAMPLE-0001"
+USER_CODE = "ABCD-EFGH"
+VERIFICATION_URI = "https://device.sso.us-east-1.amazonaws.com/"
+VERIFICATION_URI_COMPLETE = f"{VERIFICATION_URI}?user_code={USER_CODE}"
+ACCESS_TOKEN = "access-token-EXAMPLE-0001"
+REFRESH_TOKEN = "refresh-token-EXAMPLE-0001"
+DEVICE_EXPIRES_IN = 600
+TOKEN_EXPIRES_IN = 3600
+PUBLIC_KEYS = {
+    "id", "state", "user_code", "verification_uri", "verification_uri_complete",
+    "expires_at", "error",
+}
+
+
+def _response(url: str, status: int, payload: Any = None, *, content: Optional[bytes] = None) -> httpx.Response:
+    """
+    Build a real httpx.Response for a POST to ``url``.
+
+    Args:
+        url: Request URL.
+        status: HTTP status.
+        payload: JSON body (ignored when ``content`` is given).
+        content: Raw body bytes.
+
+    Returns:
+        The response.
+    """
+    request = httpx.Request("POST", url)
+    if content is not None:
+        return httpx.Response(status, content=content, request=request)
+    return httpx.Response(status, json=payload, request=request)
+
+
+class _Clock:
+    """A settable time source."""
+
+    def __init__(self, now: float) -> None:
+        """
+        Args:
+            now: Initial Unix time.
+        """
+        self.now = now
+
+    def __call__(self) -> float:
+        """
+        Returns:
+            The current fake time.
+        """
+        return self.now
+
+
+class _Sleeper:
+    """Fake asyncio.sleep: records each delay and advances the clock by it."""
+
+    def __init__(self, clock: _Clock) -> None:
+        """
+        Args:
+            clock: Clock advanced by every sleep.
+        """
+        self.clock = clock
+        self.delays: List[float] = []
+
+    async def __call__(self, delay: float) -> None:
+        """
+        Args:
+            delay: Requested delay in seconds.
+        """
+        self.delays.append(delay)
+        self.clock.now += delay
+        await asyncio.sleep(0)
+
+
+async def _sleep_forever(delay: float) -> None:
+    """
+    A sleep that only ends by cancellation (for pending-flow tests).
+
+    Args:
+        delay: Ignored.
+    """
+    await asyncio.get_running_loop().create_future()
+
+
+class _FakeOidc:
+    """
+    A scripted AWS OIDC endpoint behind the injected ``post`` callable.
+
+    ``token_script`` lists what each CreateToken call returns: "pending",
+    "slow_down", "success", "network", "server_error", or any other string,
+    which is returned as a 400 with that OIDC ``error``. When the script is
+    used up, CreateToken keeps answering "pending".
+    """
+
+    def __init__(self, token_script: Optional[List[str]] = None, *, clock: Optional[_Clock] = None) -> None:
+        """
+        Args:
+            token_script: CreateToken outcomes, in order.
+            clock: Clock read at each CreateToken call (for expiry tests).
+        """
+        self.token_script = list(token_script or [])
+        self.clock = clock
+        self.calls: List[Tuple[str, Dict[str, Any]]] = []
+        self.token_times: List[float] = []
+        self.logins = 0
+        self.register_payload: Dict[str, Any] = {
+            "clientId": CLIENT_ID,
+            "clientSecret": CLIENT_SECRET,
+            "clientSecretExpiresAt": REGISTRATION_EXPIRY,
+        }
+        self.device_payload: Dict[str, Any] = {
+            "deviceCode": DEVICE_CODE,
+            "userCode": USER_CODE,
+            "verificationUri": VERIFICATION_URI,
+            "verificationUriComplete": VERIFICATION_URI_COMPLETE,
+            "expiresIn": DEVICE_EXPIRES_IN,
+            "interval": 5,
+        }
+
+    def urls(self, suffix: str) -> List[str]:
+        """
+        Args:
+            suffix: Endpoint path, e.g. "/token".
+
+        Returns:
+            The URLs called that end with ``suffix``.
+        """
+        return [url for url, _ in self.calls if url.endswith(suffix)]
+
+    async def post(self, url: str, body: Dict[str, Any]) -> httpx.Response:
+        """
+        The injected PostJson callable.
+
+        Args:
+            url: Endpoint URL.
+            body: JSON body.
+
+        Returns:
+            The scripted response.
+
+        Raises:
+            httpx.ConnectError: For a scripted "network" outcome.
+        """
+        self.calls.append((url, dict(body)))
+        await asyncio.sleep(0)  # yield like a real request, so concurrent starts interleave
+        if url.endswith("/client/register"):
+            return _response(url, 200, self.register_payload)
+        if url.endswith("/device_authorization"):
+            return _response(url, 200, self.device_payload)
+        if self.clock is not None:
+            self.token_times.append(self.clock())
+        step = self.token_script.pop(0) if self.token_script else "pending"
+        if step == "pending":
+            return _response(url, 400, {"error": "authorization_pending"})
+        if step == "slow_down":
+            return _response(url, 400, {"error": "slow_down"})
+        if step == "network":
+            raise httpx.ConnectError("connection failed (test)", request=httpx.Request("POST", url))
+        if step == "server_error":
+            return _response(url, 503, content=b"unavailable")
+        if step == "success":
+            self.logins += 1
+            return _response(url, 200, {
+                "accessToken": f"{ACCESS_TOKEN}-{self.logins}",
+                "refreshToken": f"{REFRESH_TOKEN}-{self.logins}",
+                "expiresIn": TOKEN_EXPIRES_IN,
+                "tokenType": "Bearer",
+            })
+        return _response(url, 400, {"error": step, "error_description": "scripted (test)"})
+
+
+def _registration() -> ClientRegistration:
+    """A fictional client registration."""
+    return ClientRegistration(
+        client_id=CLIENT_ID, client_secret=CLIENT_SECRET, expires_at=float(REGISTRATION_EXPIRY)
+    )
+
+
+def _tokens(refresh_token: str = REFRESH_TOKEN, access_token: str = ACCESS_TOKEN) -> TokenSet:
+    """A fictional token set."""
+    return TokenSet(access_token=access_token, refresh_token=refresh_token, expires_at=START + TOKEN_EXPIRES_IN)
+
+
+def _write_db(path: Path, refresh_token: str = REFRESH_TOKEN, access_token: str = ACCESS_TOKEN) -> None:
+    """Write a kiro-cli database with the fictional registration and tokens."""
+    write_kiro_cli_db(
+        path, registration=_registration(), tokens=_tokens(refresh_token, access_token),
+        region=REGION, start_url=START_URL, profile_arn=PROFILE_ARN,
+    )
+
+
+@contextlib.contextmanager
+def _capture_logs() -> Iterator[List[Tuple[str, str]]]:
+    """Capture loguru records as (level, message)."""
+    records: List[Tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda m: records.append((m.record["level"].name, m.record["message"])), level="DEBUG"
+    )
+    try:
+        yield records
+    finally:
+        logger.remove(sink_id)
+
+
+def _client(fake: _FakeOidc, clock: Optional[_Clock] = None) -> OidcClient:
+    """An OidcClient on the fake endpoint."""
+    return OidcClient(REGION, post=fake.post, clock=clock or _Clock(START))
+
+
+def _token_outcome(
+    status: int, payload: Any = None, content: Optional[bytes] = None
+) -> Callable[[str, Dict[str, Any]], Awaitable[httpx.Response]]:
+    """A post callable that answers every call with one response."""
+
+    async def post(url: str, body: Dict[str, Any]) -> httpx.Response:
+        return _response(url, status, payload, content=content)
+
+    return post
+
+
+async def _transport_error(url: str, body: Dict[str, Any]) -> httpx.Response:
+    """A post callable whose connection always fails."""
+    raise httpx.ReadError("connection reset (test)", request=httpx.Request("POST", url))
+
+
+class TestOidcClient:
+    """OidcClient: request bodies, response parsing and error mapping."""
+
+    @pytest.mark.asyncio
+    async def test_register_sends_scopes_and_parses_expiry(self) -> None:
+        """
+        What it does: RegisterClient goes to /client/register with the public-client body.
+        Purpose: the scopes are the spec's three; the expiry is clientSecretExpiresAt as given.
+        """
+        fake = _FakeOidc()
+
+        registration = await _client(fake).register_client()
+
+        ((url, body),) = fake.calls
+        assert url == f"https://oidc.{REGION}.amazonaws.com/client/register"
+        assert body == {
+            "clientName": CLIENT_NAME,
+            "clientType": "public",
+            "scopes": ["codewhisperer:completions", "codewhisperer:analysis", "codewhisperer:conversations"],
+        }
+        assert list(OIDC_SCOPES) == body["scopes"]
+        assert (registration.client_id, registration.client_secret) == (CLIENT_ID, CLIENT_SECRET)
+        assert registration.expires_at == REGISTRATION_EXPIRY
+
+    @pytest.mark.asyncio
+    async def test_device_authorization_fields(self) -> None:
+        """
+        What it does: StartDeviceAuthorization sends the client and start URL and parses the answer.
+        Purpose: a missing verificationUriComplete gives None and a missing interval gives 5.
+        """
+        fake = _FakeOidc()
+        clock = _Clock(START)
+        client = _client(fake, clock)
+
+        full = await client.start_device_authorization(_registration(), START_URL)
+        del fake.device_payload["verificationUriComplete"]
+        del fake.device_payload["interval"]
+        fake.device_payload["expiresIn"] = 900.5
+        bare = await client.start_device_authorization(_registration(), START_URL)
+
+        url, body = fake.calls[0]
+        assert url == f"https://oidc.{REGION}.amazonaws.com/device_authorization"
+        assert body == {"clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET, "startUrl": START_URL}
+        assert (full.device_code, full.user_code) == (DEVICE_CODE, USER_CODE)
+        assert full.verification_uri == VERIFICATION_URI
+        assert full.verification_uri_complete == VERIFICATION_URI_COMPLETE
+        assert (full.expires_at, full.interval) == (START + DEVICE_EXPIRES_IN, 5)
+        assert (bare.verification_uri_complete, bare.interval, bare.expires_at) == (None, 5, START + 900.5)
+
+    @pytest.mark.asyncio
+    async def test_create_token_success(self) -> None:
+        """What it does: CreateToken sends the device grant and computes expires_at from expiresIn."""
+        fake = _FakeOidc(["success"])
+        clock = _Clock(START)
+
+        tokens = await _client(fake, clock).create_token(_registration(), DEVICE_CODE)
+
+        ((url, body),) = fake.calls
+        assert url == f"https://oidc.{REGION}.amazonaws.com/token"
+        assert body == {
+            "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET,
+            "grantType": DEVICE_GRANT_TYPE, "deviceCode": DEVICE_CODE,
+        }
+        assert DEVICE_GRANT_TYPE == "urn:ietf:params:oauth:grant-type:device_code"
+        assert (tokens.access_token, tokens.refresh_token) == (f"{ACCESS_TOKEN}-1", f"{REFRESH_TOKEN}-1")
+        assert tokens.expires_at == START + TOKEN_EXPIRES_IN
+
+    @pytest.mark.parametrize(
+        ("post", "expected", "code"),
+        [
+            (_token_outcome(400, {"error": "authorization_pending"}), AuthorizationPending, None),
+            (_token_outcome(400, {"error": "slow_down"}), SlowDown, None),
+            (_token_outcome(400, {"error": "access_denied"}), DeviceAuthError, "access_denied"),
+            (_token_outcome(400, {"error": "expired_token"}), DeviceAuthError, "expired_token"),
+            (_token_outcome(400, {"error": "invalid_grant"}), DeviceAuthError, "invalid_grant"),
+            (_token_outcome(500, {"error": "internal"}), DeviceAuthError, "server_error"),
+            (_token_outcome(503, content=b"<html>busy</html>"), DeviceAuthError, "server_error"),
+            (_token_outcome(200, content=b"not json"), DeviceAuthError, "invalid_response"),
+            (_token_outcome(200, {"accessToken": ACCESS_TOKEN}), DeviceAuthError, "invalid_response"),
+            (_token_outcome(200, [ACCESS_TOKEN]), DeviceAuthError, "invalid_response"),
+            (_token_outcome(400, {"no_error": True}), DeviceAuthError, "invalid_response"),
+            (_token_outcome(400, {"error": "bad code <script>"}), DeviceAuthError, "invalid_response"),
+            (_transport_error, DeviceAuthError, "network"),
+        ],
+        ids=[
+            "pending", "slow-down", "denied", "expired", "other-error", "5xx-json", "5xx-html",
+            "not-json", "missing-fields", "not-object", "400-no-error", "400-odd-error", "transport",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_create_token_error_mapping(self, post, expected, code) -> None:
+        """
+        What it does: maps every CreateToken failure to its exception.
+        Purpose: pending and slow_down drive the poll loop; everything else carries a code.
+        """
+        client = OidcClient(REGION, post=post, clock=_Clock(START))
+
+        with pytest.raises(expected) as caught:
+            await client.create_token(_registration(), DEVICE_CODE)
+
+        if code is not None:
+            assert caught.value.code == code
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("clientSecretExpiresAt", None),
+            ("clientSecretExpiresAt", True),
+            ("clientSecretExpiresAt", -1),
+            ("clientSecretExpiresAt", "1803859200"),
+            ("clientSecretExpiresAt", 1e300),
+            ("clientId", ""),
+            ("clientSecret", 5),
+        ],
+        ids=[
+            "expiry-missing", "expiry-bool", "expiry-negative", "expiry-text", "expiry-huge",
+            "id-empty", "secret-number",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_register_rejects_bad_fields(self, field, value) -> None:
+        """What it does: a missing, bool, negative, textual or out-of-range field is invalid_response."""
+        fake = _FakeOidc()
+        if value is None:
+            del fake.register_payload[field]
+        else:
+            fake.register_payload[field] = value
+
+        with pytest.raises(DeviceAuthError) as caught:
+            await _client(fake).register_client()
+
+        assert caught.value.code == "invalid_response"
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("expiresIn", None), ("expiresIn", False), ("expiresIn", -5),
+            ("interval", 0), ("interval", True), ("interval", "5"),
+            ("deviceCode", None), ("userCode", ""), ("verificationUri", "javascript:alert(1)"),
+        ],
+        ids=[
+            "expires-missing", "expires-bool", "expires-negative", "interval-zero", "interval-bool",
+            "interval-text", "device-code-missing", "user-code-empty", "uri-not-https",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_device_authorization_rejects_bad_fields(self, field, value) -> None:
+        """What it does: bad device-authorization fields are invalid_response, not a broken flow."""
+        fake = _FakeOidc()
+        if value is None:
+            del fake.device_payload[field]
+        else:
+            fake.device_payload[field] = value
+
+        with pytest.raises(DeviceAuthError) as caught:
+            await _client(fake).start_device_authorization(_registration(), START_URL)
+
+        assert caught.value.code == "invalid_response"
+
+    @pytest.mark.asyncio
+    async def test_non_https_complete_uri_is_dropped(self) -> None:
+        """What it does: a verificationUriComplete that is not https is ignored (the UI shows it as a link)."""
+        fake = _FakeOidc()
+        fake.device_payload["verificationUriComplete"] = "http://device.example.com/?user_code=X"
+
+        authorization = await _client(fake).start_device_authorization(_registration(), START_URL)
+
+        assert authorization.verification_uri_complete is None
+
+    @pytest.mark.parametrize("operation", ["register", "authorize"])
+    @pytest.mark.asyncio
+    async def test_register_and_authorize_error_mapping(self, operation) -> None:
+        """What it does: the first two calls map 4xx errors, 5xx and transport errors like CreateToken."""
+        cases = [
+            (_token_outcome(400, {"error": "invalid_request"}), "invalid_request"),
+            (_token_outcome(400, {"error": "authorization_pending"}), "authorization_pending"),
+            (_token_outcome(502, content=b"bad gateway"), "server_error"),
+            (_token_outcome(200, content=b"{"), "invalid_response"),
+            (_transport_error, "network"),
+        ]
+        for post, code in cases:
+            client = OidcClient(REGION, post=post, clock=_Clock(START))
+            with pytest.raises(DeviceAuthError) as caught:
+                if operation == "register":
+                    await client.register_client()
+                else:
+                    await client.start_device_authorization(_registration(), START_URL)
+            assert caught.value.code == code
+
+    @pytest.mark.asyncio
+    async def test_errors_and_reprs_hide_secrets(self) -> None:
+        """
+        What it does: renders every error and dataclass with str() and repr().
+        Purpose: no client secret, device code, access token or refresh token leaks
+        into a log line, an exception message or a debugger view.
+        """
+        secrets_ = [CLIENT_SECRET, DEVICE_CODE, ACCESS_TOKEN, REFRESH_TOKEN]
+        echo = {"error": "access_denied", "error_description": f"{CLIENT_SECRET} {DEVICE_CODE} {REFRESH_TOKEN}"}
+        errors: List[BaseException] = []
+        for post in (
+            _token_outcome(400, echo),
+            _token_outcome(400, {"error": "authorization_pending", "error_description": DEVICE_CODE}),
+            _token_outcome(400, {"error": "slow_down", "error_description": DEVICE_CODE}),
+            _token_outcome(500, content=f"{CLIENT_SECRET}{DEVICE_CODE}".encode()),
+            _token_outcome(200, content=f"{{{ACCESS_TOKEN}".encode()),
+            _token_outcome(200, {"accessToken": ACCESS_TOKEN, "expiresIn": 1}),
+        ):
+            client = OidcClient(REGION, post=post, clock=_Clock(START))
+            for call in (
+                client.register_client(),
+                client.start_device_authorization(_registration(), START_URL),
+                client.create_token(_registration(), DEVICE_CODE),
+            ):
+                try:
+                    await call
+                except (DeviceAuthError, AuthorizationPending, SlowDown) as e:
+                    errors.append(e)
+
+        flow = DeviceFlow(
+            id="flow-1", purpose="admin_add", actor="admin", owner_member_id=None, account_id=None,
+            name=None, user_code=USER_CODE, verification_uri=VERIFICATION_URI,
+            verification_uri_complete=VERIFICATION_URI_COMPLETE, expires_at=START + 600, interval=5,
+            _invite_token="invite-token-EXAMPLE", _device_code=DEVICE_CODE,
+        )
+        objects: List[Any] = [
+            *errors, _registration(), _tokens(),
+            DeviceAuthorization(
+                DEVICE_CODE, USER_CODE, VERIFICATION_URI, VERIFICATION_URI_COMPLETE, START + 600, 5
+            ),
+            flow,
+        ]
+        assert len(errors) == 18
+        for obj in objects:
+            for text in (str(obj), repr(obj)):
+                for secret in [*secrets_, CLIENT_ID, USER_CODE, "invite-token-EXAMPLE"]:
+                    assert secret not in text, f"{type(obj).__name__} leaks a secret: {text}"
+        public = json.dumps(flow.public_dict())
+        for secret in [*secrets_, CLIENT_ID, "invite-token-EXAMPLE"]:
+            assert secret not in public
+
+
+class TestKiroCliDb:
+    """write_kiro_cli_db(): the file KiroAuthManager and the account pool read."""
+
+    def test_written_db_loads_in_auth_manager(self, tmp_path) -> None:
+        """
+        What it does: writes a database and loads it with KiroAuthManager(sqlite_db=...).
+        Purpose: the layout matches what kiro-cli writes and the gateway reads.
+        """
+        path = tmp_path / "accounts" / "a1" / "data.sqlite3"
+
+        _write_db(path)
+        auth = KiroAuthManager(sqlite_db=str(path))
+
+        assert auth._refresh_token == REFRESH_TOKEN
+        assert auth._access_token == ACCESS_TOKEN
+        assert (auth._client_id, auth._client_secret) == (CLIENT_ID, CLIENT_SECRET)
+        assert auth.auth_type == AuthType.AWS_SSO_OIDC
+        assert auth._sso_region == REGION
+        assert auth.profile_arn == PROFILE_ARN
+        assert auth._scopes == list(OIDC_SCOPES)
+        assert auth._expires_at == datetime.datetime.fromtimestamp(START + TOKEN_EXPIRES_IN, datetime.timezone.utc)
+        assert _identity_key_for_path(path, "sqlite") is not None
+
+    def test_written_rows_match_the_kiro_cli_layout(self, tmp_path) -> None:
+        """What it does: checks the stored JSON field by field (snake_case, ...Z timestamps)."""
+        path = tmp_path / "data.sqlite3"
+
+        _write_db(path)
+
+        conn = sqlite3.connect(str(path))
+        try:
+            kv = dict(conn.execute("SELECT key, value FROM auth_kv"))
+            state = dict(conn.execute("SELECT key, value FROM state"))
+        finally:
+            conn.close()
+        assert json.loads(kv["kirocli:odic:token"]) == {
+            "access_token": ACCESS_TOKEN, "refresh_token": REFRESH_TOKEN,
+            "expires_at": "2026-12-04T01:00:00Z", "region": REGION, "start_url": START_URL,
+            "oauth_flow": "DeviceCode", "scopes": list(OIDC_SCOPES),
+        }
+        assert json.loads(kv["kirocli:odic:device-registration"]) == {
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
+            "client_secret_expires_at": "2027-03-01T00:00:00Z", "region": REGION,
+            "oauth_flow": "DeviceCode", "scopes": list(OIDC_SCOPES),
+        }
+        assert json.loads(state["api.codewhisperer.profile"]) == {"arn": PROFILE_ARN}
+        assert set(kv) == {"kirocli:odic:token", "kirocli:odic:device-registration"}
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    def test_written_db_is_private(self, tmp_path) -> None:
+        """What it does: the new directory is 0700 and the file 0600, whatever the umask."""
+        path = tmp_path / "accounts" / "a1" / "data.sqlite3"
+        old_umask = os.umask(0o022)
+        try:
+            _write_db(path)
+        finally:
+            os.umask(old_umask)
+
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    def test_rewrite_replaces_tokens_and_leaves_no_temp_files(self, tmp_path) -> None:
+        """
+        What it does: writes twice to one path.
+        Purpose: the second login's tokens replace the first (no merge with old rows),
+        and no temp file is left in the directory.
+        """
+        path = tmp_path / "a1" / "data.sqlite3"
+        _write_db(path, "refresh-old", "access-old")
+
+        _write_db(path, "refresh-new", "access-new")
+
+        auth = KiroAuthManager(sqlite_db=str(path))
+        assert (auth._refresh_token, auth._access_token) == ("refresh-new", "access-new")
+        assert sorted(p.name for p in path.parent.iterdir()) == ["data.sqlite3"]
+
+    def test_failed_write_removes_temp_file_and_keeps_old_db(self, tmp_path) -> None:
+        """What it does: a failing os.replace leaves the old file intact and no temp file behind."""
+        path = tmp_path / "a1" / "data.sqlite3"
+        _write_db(path, "refresh-old")
+
+        with patch("kiro.platform.device_auth.os.replace", side_effect=OSError(28, "No space left")):
+            with pytest.raises(OSError):
+                _write_db(path, "refresh-new")
+
+        assert sorted(p.name for p in path.parent.iterdir()) == ["data.sqlite3"]
+        assert KiroAuthManager(sqlite_db=str(path))._refresh_token == "refresh-old"
+
+    def test_registration_expiry_round_trip(self, tmp_path) -> None:
+        """
+        What it does: read_registration_expiry (Task 5) reads back the written expiry.
+        Purpose: whole seconds round-trip exactly; a fraction is dropped (the format has none).
+        """
+        whole = tmp_path / "whole.sqlite3"
+        fraction = tmp_path / "fraction.sqlite3"
+
+        _write_db(whole)
+        write_kiro_cli_db(
+            fraction, registration=ClientRegistration(CLIENT_ID, CLIENT_SECRET, REGISTRATION_EXPIRY + 0.75),
+            tokens=_tokens(), region=REGION, start_url=START_URL, profile_arn=PROFILE_ARN,
+        )
+
+        assert read_registration_expiry(whole) == _registration().expires_at
+        assert read_registration_expiry(fraction) == REGISTRATION_EXPIRY
+
+
+# ---------------------------------------------------------------------------
+# Device flows
+# ---------------------------------------------------------------------------
+
+
+class _HookedSleeper(_Sleeper):
+    """A _Sleeper that runs a coroutine before sleep number ``index`` (0-based)."""
+
+    def __init__(self, clock: _Clock, hooks: Dict[int, Callable[[], Awaitable[Any]]]) -> None:
+        """
+        Args:
+            clock: Clock advanced by every sleep.
+            hooks: Sleep index -> coroutine function to await first.
+        """
+        super().__init__(clock)
+        self.hooks = hooks
+
+    async def __call__(self, delay: float) -> None:
+        """
+        Args:
+            delay: Requested delay in seconds.
+        """
+        hook = self.hooks.get(len(self.delays))
+        if hook is not None:
+            await hook()
+        await super().__call__(delay)
+
+
+class _Network:
+    """Stubbed account initialization and usage queries for one manager."""
+
+    def __init__(self, manager: AccountManager) -> None:
+        """
+        Args:
+            manager: The manager whose network calls are stubbed.
+        """
+        self.manager = manager
+        self.inits: List[str] = []
+
+    async def initialize(self, account_id: str) -> bool:
+        """Stand-in for AccountManager._initialize_account."""
+        self.inits.append(account_id)
+        self.manager.get_account(account_id).auth_manager = MagicMock()
+        return True
+
+    async def fetch(self, auth_manager: Any) -> Any:
+        """Stand-in for fetch_usage_limits."""
+        raise UsageLimitsError("usage query failed (test)")
+
+
+class _FlowEnv:
+    """A runtime with an attached (empty) pool, a fake OIDC endpoint and fake time."""
+
+    def __init__(
+        self,
+        runtime: PlatformRuntime,
+        manager: AccountManager,
+        network: _Network,
+        clock: _Clock,
+        tmp_path: Path,
+    ) -> None:
+        """
+        Args:
+            runtime: Runtime after attach_pool().
+            manager: The account pool.
+            network: Network stubs of the pool.
+            clock: Fake clock shared by everything.
+            tmp_path: Per-test directory.
+        """
+        self.runtime = runtime
+        self.registry = runtime.registry
+        self.manager = manager
+        self.network = network
+        self.clock = clock
+        self.tmp_path = tmp_path
+        self.sleeper = _Sleeper(clock)
+        self.fake = _FakeOidc(clock=clock)
+        self.accounts_dir = runtime.settings.data_dir / "accounts"
+        self.regions: List[str] = []
+        self.created: List[DeviceFlowManager] = []
+
+    def flows(
+        self,
+        *,
+        sleep: Optional[Callable[[float], Awaitable[None]]] = None,
+        settings: Optional[PlatformSettings] = None,
+    ) -> DeviceFlowManager:
+        """A DeviceFlowManager on the fake endpoint (closed by the fixture)."""
+
+        def factory(region: str) -> OidcClient:
+            self.regions.append(region)
+            return OidcClient(region, post=self.fake.post, clock=self.clock)
+
+        manager = DeviceFlowManager(
+            settings or self.runtime.settings, self.registry, self.runtime.invites,
+            oidc_factory=factory, clock=self.clock, sleep=sleep or self.sleeper,
+        )
+        self.created.append(manager)
+        return manager
+
+    async def member(self, name: str) -> int:
+        """Create a member and return its id."""
+        member = await self.runtime.members.create_member(
+            name, allowance_credits=0.0, concurrency=3, actor="admin"
+        )
+        return member.id
+
+    async def actions(self, action: str) -> int:
+        """Count audit rows with one action."""
+        return sum(1 for event in await list_audit(self.runtime.store, limit=1000) if event.action == action)
+
+    def account_dirs(self) -> List[Path]:
+        """Directories under <data_dir>/accounts/ (none when it does not exist)."""
+        if not self.accounts_dir.exists():
+            return []
+        return sorted(self.accounts_dir.iterdir())
+
+
+@pytest_asyncio.fixture
+async def flow_env(tmp_path):
+    """A _FlowEnv; every DeviceFlowManager it made and the runtime are closed afterwards."""
+    clock = _Clock(START)
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text("[]")
+    manager = AccountManager(str(credentials), str(tmp_path / "state.json"))
+    await manager.load_credentials()
+    runtime = await PlatformRuntime.create(PlatformSettings.for_tests(tmp_path / "platform"), clock)
+    try:
+        await runtime.attach_pool(manager)
+        network = _Network(manager)
+        with patch.object(manager, "_initialize_account", side_effect=network.initialize), \
+                patch("kiro.account_manager.fetch_usage_limits", side_effect=network.fetch):
+            env = _FlowEnv(runtime, manager, network, clock, tmp_path)
+            try:
+                yield env
+            finally:
+                for flows in env.created:
+                    await flows.close()
+    finally:
+        await runtime.close()
+
+
+async def _settle(flows: DeviceFlowManager, flow: DeviceFlow) -> DeviceFlow:
+    """
+    Wait until a flow's poll task has finished.
+
+    Args:
+        flows: The manager running the flow.
+        flow: The flow.
+
+    Returns:
+        The flow, in its final state.
+    """
+    task = flows._tasks.get(flow.id)
+    if task is not None:
+        await asyncio.wait_for(asyncio.shield(task), 5.0)
+    return flow
+
+
+def _flow_secrets(invite_token: str = "") -> List[str]:
+    """Values that must never appear in logs or public views."""
+    values = [CLIENT_ID, CLIENT_SECRET, DEVICE_CODE, ACCESS_TOKEN, REFRESH_TOKEN, USER_CODE]
+    return values + ([invite_token] if invite_token else [])
+
+
+class TestDeviceFlows:
+    """DeviceFlowManager: start rules, the poll loop and what success writes."""
+
+    @pytest.mark.asyncio
+    async def test_admin_flow_success_adds_gateway_account(self, flow_env) -> None:
+        """
+        What it does: pending, pending, then success on CreateToken.
+        Purpose: one admin_login, gateway-owned account under <data_dir>/accounts/ with the
+        registration expiry as reauth_due_at, one account.add audit row, and logs that name
+        the flow but never a code, token or client value.
+        """
+        env = flow_env
+        env.fake.token_script = ["pending", "pending", "success"]
+        flows = env.flows()
+
+        with _capture_logs() as logs:
+            flow = await flows.start(purpose="admin_add", actor="admin", name="Team A")
+            assert flow.state == "pending"
+            await _settle(flows, flow)
+
+        assert (flow.state, flow.error, flow.finished_at) == ("succeeded", None, START + 15)
+        assert env.sleeper.delays == [5, 5, 5]
+        assert env.regions == [REGION]
+        assert len(env.fake.urls("/client/register")) == 1
+        assert env.fake.urls("/device_authorization") == [
+            f"https://oidc.{REGION}.amazonaws.com/device_authorization"
+        ]
+        (record,) = env.registry.list_records()
+        assert flow.result_account_id == record.id
+        assert (record.source, record.gateway_owned, record.name) == ("admin_login", True, "Team A")
+        assert record.owner_member_id is None
+        assert record.reauth_due_at == REGISTRATION_EXPIRY
+        db_path = Path(record.db_path)
+        assert db_path.name == "data.sqlite3"
+        assert db_path.parent.parent == env.accounts_dir.resolve()
+        assert len(db_path.parent.name) == 32
+        assert KiroAuthManager(sqlite_db=str(db_path))._refresh_token == f"{REFRESH_TOKEN}-1"
+        assert env.manager.account_ids() == [record.pool_id]
+        assert env.network.inits == [record.pool_id]
+        assert await env.actions("account.add") == 1
+        assert any(flow.id in message and "succeeded" in message for _, message in logs)
+        for _, message in logs:
+            for secret in _flow_secrets():
+                assert secret not in message, message
+
+    @pytest.mark.asyncio
+    async def test_owner_join_consumes_invite_and_sets_owner(self, flow_env) -> None:
+        """
+        What it does: an owner joins with an account invite.
+        Purpose: the invite stays usable while the login is pending and is used up on
+        success; the account is owner_login, owned by the member, audited as account.join.
+        """
+        env = flow_env
+        owner = await env.member("Owner")
+        token = await env.runtime.invites.create("account", owner, actor="admin")
+        seen: List[bool] = []
+
+        async def check_invite() -> None:
+            seen.append(await env.runtime.invites.peek(token, "account") is not None)
+
+        env.fake.token_script = ["pending", "success"]
+        flows = env.flows(sleep=_HookedSleeper(env.clock, {1: check_invite}))
+
+        with _capture_logs() as logs:
+            flow = await flows.start(
+                purpose="owner_join", actor=f"member:{owner}", owner_member_id=owner, invite_token=token
+            )
+            await _settle(flows, flow)
+
+        assert flow.state == "succeeded"
+        assert seen == [True]
+        assert await env.runtime.invites.peek(token, "account") is None
+        (record,) = env.registry.list_records()
+        assert (record.source, record.owner_member_id, record.gateway_owned) == ("owner_login", owner, True)
+        assert await env.actions("account.join") == 1
+        assert await env.actions("account.add") == 0
+        assert all(token not in message for _, message in logs)
+
+    @pytest.mark.asyncio
+    async def test_owner_join_with_used_invite_fails_and_cleans_up(self, flow_env) -> None:
+        """
+        What it does: the invite is used elsewhere while the login is pending.
+        Purpose: the flow fails with invite_used, the written directory is deleted and
+        nothing joins the pool.
+        """
+        env = flow_env
+        owner = await env.member("Owner")
+        token = await env.runtime.invites.create("account", owner, actor="admin")
+
+        async def use_invite() -> None:
+            assert await env.runtime.invites.consume(token, "account") is not None
+
+        env.fake.token_script = ["pending", "success"]
+        flows = env.flows(sleep=_HookedSleeper(env.clock, {1: use_invite}))
+
+        flow = await flows.start(
+            purpose="owner_join", actor=f"member:{owner}", owner_member_id=owner, invite_token=token
+        )
+        await _settle(flows, flow)
+
+        assert (flow.state, flow.error, flow.result_account_id) == ("failed", "invite_used", None)
+        assert env.fake.logins == 1
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == []
+        assert env.manager.account_ids() == []
+
+    @pytest.mark.asyncio
+    async def test_owner_join_start_checks_the_invite(self, flow_env) -> None:
+        """
+        What it does: starts owner joins with a bad token, another member's invite and no token.
+        Purpose: each is refused before any AWS call, and no message contains the token.
+        """
+        env = flow_env
+        owner, other = await env.member("Owner"), await env.member("Other")
+        other_token = await env.runtime.invites.create("account", other, actor="admin")
+        member_token = await env.runtime.invites.create("member", owner, actor="admin")
+        flows = env.flows(sleep=_sleep_forever)
+
+        for token in ("not-a-real-token", member_token, None, other_token):
+            with pytest.raises(PlatformInputError) as caught:
+                await flows.start(
+                    purpose="owner_join", actor=f"member:{owner}", owner_member_id=owner, invite_token=token
+                )
+            if token is not None:
+                assert token not in str(caught.value)
+            if token != other_token:
+                assert str(caught.value) == "invite_invalid"
+
+        assert env.fake.calls == []
+        assert await env.runtime.invites.peek(other_token, "account") is not None
+
+    @pytest.mark.asyncio
+    async def test_slow_down_increases_interval(self, flow_env) -> None:
+        """
+        What it does: slow_down, pending, then success.
+        Purpose: slow_down adds SLOW_DOWN_STEP_SECONDS to the interval for every later poll.
+        """
+        env = flow_env
+        env.fake.token_script = ["slow_down", "pending", "success"]
+        flows = env.flows()
+
+        flow = await flows.start(purpose="admin_add", actor="admin")
+        await _settle(flows, flow)
+
+        assert SLOW_DOWN_STEP_SECONDS == 5
+        assert env.sleeper.delays == [5, 10, 10]
+        assert (flow.state, flow.interval) == ("succeeded", 10)
+
+    @pytest.mark.asyncio
+    async def test_access_denied_fails_without_writing(self, flow_env) -> None:
+        """What it does: the user denies the sign-in; the flow fails and nothing is written."""
+        env = flow_env
+        env.fake.token_script = ["pending", "access_denied"]
+        flows = env.flows()
+
+        flow = await flows.start(purpose="admin_add", actor="admin")
+        await _settle(flows, flow)
+
+        assert (flow.state, flow.error) == ("failed", "access_denied")
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == []
+        assert await env.actions("account.add") == 0
+
+    @pytest.mark.parametrize("code", ["server_error", "invalid_grant", "invalid_client"])
+    @pytest.mark.asyncio
+    async def test_other_poll_errors_fail_with_their_code(self, flow_env, code) -> None:
+        """What it does: a 5xx or another OIDC error ends the flow with that code and writes nothing."""
+        env = flow_env
+        env.fake.token_script = ["pending", code, "success"]
+        flows = env.flows()
+
+        flow = await flows.start(purpose="admin_add", actor="admin")
+        await _settle(flows, flow)
+
+        assert (flow.state, flow.error) == ("failed", code)
+        assert env.fake.logins == 0
+        assert env.account_dirs() == []
+
+    @pytest.mark.parametrize("cause", ["clock", "clock_jump", "server"])
+    @pytest.mark.asyncio
+    async def test_flow_after_expiry_reports_expired_and_writes_nothing(self, flow_env, cause) -> None:
+        """
+        What it does: the device code expires while polling (by the clock, by a clock jump
+        during a sleep, or by AWS answering expired_token).
+        Purpose (Review Focus 5): the flow reports expired, writes no account, and makes no
+        CreateToken call at or after expires_at, even when the next answer would be success.
+        """
+        env = flow_env
+        env.fake.device_payload["expiresIn"] = 30
+        env.fake.token_script = ["pending"] * 5 + ["success"]
+        sleep: Callable[[float], Awaitable[None]] = env.sleeper
+        if cause == "server":
+            env.fake.token_script = ["pending", "expired_token", "success"]
+        elif cause == "clock_jump":
+
+            async def jump() -> None:
+                env.clock.now += 3600
+
+            sleep = _HookedSleeper(env.clock, {2: jump})
+        flows = env.flows(sleep=sleep)
+
+        flow = await flows.start(purpose="admin_add", actor="admin")
+        await _settle(flows, flow)
+
+        assert (flow.state, flow.error) == ("expired", None)
+        assert flow.expires_at == START + 30
+        assert env.fake.logins == 0
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == []
+        assert all(t < flow.expires_at for t in env.fake.token_times)
+        expected_calls = {"clock": 5, "clock_jump": 2, "server": 2}[cause]
+        assert len(env.fake.token_times) == expected_calls
+
+    @pytest.mark.asyncio
+    async def test_network_errors_retry_until_success(self, flow_env) -> None:
+        """
+        What it does: two connection failures, then success.
+        Purpose: a network error logs a WARNING and polling continues at the same interval.
+        """
+        env = flow_env
+        env.fake.token_script = ["network", "network", "success"]
+        flows = env.flows()
+
+        with _capture_logs() as logs:
+            flow = await flows.start(purpose="admin_add", actor="admin")
+            await _settle(flows, flow)
+
+        assert flow.state == "succeeded"
+        assert env.sleeper.delays == [5, 5, 5]
+        warnings = [m for level, m in logs if level == "WARNING" and flow.id in m]
+        assert len(warnings) == 2
+        assert len(env.registry.list_records()) == 1
+
+    @pytest.mark.asyncio
+    async def test_duplicate_login_fails_already_in_pool_and_cleans_up(self, flow_env) -> None:
+        """
+        What it does: the same login (refresh token) joins twice.
+        Purpose: the second flow fails with already_in_pool and deletes only its own directory.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        first = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        env.fake.logins = 0  # the next login gets the same tokens
+        env.fake.token_script = ["success"]
+
+        second = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert first.state == "succeeded"
+        assert (second.state, second.error) == ("failed", "already_in_pool")
+        (record,) = env.registry.list_records()
+        assert env.account_dirs() == [Path(record.db_path).parent]
+        assert Path(record.db_path).is_file()
+
+    @pytest.mark.asyncio
+    async def test_write_failure_fails_the_flow_and_cleans_up(self, flow_env) -> None:
+        """What it does: the database cannot be written; the flow fails and leaves no directory."""
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+
+        with patch("kiro.platform.device_auth.os.replace", side_effect=OSError(28, "No space left")):
+            flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert (flow.state, flow.error) == ("failed", "write_failed")
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == []
+
+    @pytest.mark.asyncio
+    async def test_reauth_replaces_tokens_and_clears_flag(self, flow_env) -> None:
+        """
+        What it does: re-authorizes a gateway-owned account flagged reauth_needed.
+        Purpose: the token file is replaced in place (same path, new login, new registration
+        expiry), the flag clears, the account is reinitialized and account.reauth is audited.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        await env.registry.mark_reauth_needed(record.pool_id)
+        env.network.inits.clear()
+        env.fake.register_payload["clientSecretExpiresAt"] = REGISTRATION_EXPIRY + 86400
+        env.fake.token_script = ["pending", "success"]
+
+        flow = await _settle(flows, await flows.start(purpose="reauth", actor="admin", account_id=record.id))
+
+        assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+        updated = env.registry.get(record.id)
+        assert (updated.reauth_needed, updated.reauth_due_at) == (False, REGISTRATION_EXPIRY + 86400)
+        assert updated.db_path == record.db_path
+        assert KiroAuthManager(sqlite_db=record.db_path)._refresh_token == f"{REFRESH_TOKEN}-2"
+        assert env.network.inits == [record.pool_id]
+        assert await env.actions("account.reauth") == 1
+        assert sorted(p.name for p in Path(record.db_path).parent.iterdir()) == ["data.sqlite3"]
+        assert len(env.fake.urls("/client/register")) == 2
+
+    @pytest.mark.asyncio
+    async def test_reauth_of_removed_account_fails_and_writes_nothing(self, flow_env) -> None:
+        """What it does: the account is removed while its re-authorization is pending."""
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        account_id = joined.result_account_id
+
+        async def remove() -> None:
+            await env.registry.remove(account_id, actor="admin")
+
+        flows = env.flows(sleep=_HookedSleeper(env.clock, {0: remove}))
+        env.fake.token_script = ["success"]
+        flow = await _settle(flows, await flows.start(purpose="reauth", actor="admin", account_id=account_id))
+
+        assert (flow.state, flow.error) == ("failed", "account_removed")
+        assert env.account_dirs() == []
+
+    @pytest.mark.asyncio
+    async def test_reauth_rejected_for_admin_path_account(self, flow_env) -> None:
+        """What it does: an admin-path account (a kiro-cli DB the admin owns) cannot be re-authorized here."""
+        env = flow_env
+        path_db = env.tmp_path / "admin-db" / "data.sqlite3"
+        _write_db(path_db, "refresh-admin-path")
+        record = await env.registry.add_admin_path(str(path_db), name=None, actor="admin")
+        flows = env.flows(sleep=_sleep_forever)
+
+        with pytest.raises(PlatformInputError):
+            await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+        with pytest.raises(PlatformInputError):
+            await flows.start(purpose="reauth", actor="admin", account_id=9999)
+        with pytest.raises(PlatformInputError):
+            await flows.start(purpose="reauth", actor="admin")
+
+        assert env.fake.calls == []
+
+    @pytest.mark.parametrize("missing", ["sso_start_url", "sso_region", "profile_arn"])
+    @pytest.mark.asyncio
+    async def test_start_requires_configuration(self, flow_env, missing) -> None:
+        """What it does: any missing device-login setting refuses every purpose before an AWS call."""
+        env = flow_env
+        settings = PlatformSettings.for_tests(env.runtime.settings.data_dir, **{missing: ""})
+        flows = env.flows(settings=settings, sleep=_sleep_forever)
+
+        with pytest.raises(PlatformInputError) as caught:
+            await flows.start(purpose="admin_add", actor="admin")
+
+        assert str(caught.value) == (
+            "Device login is not configured: set PLATFORM_SSO_START_URL, "
+            "PLATFORM_SSO_REGION and PLATFORM_PROFILE_ARN."
+        )
+        assert env.fake.calls == []
+
+    @pytest.mark.asyncio
+    async def test_start_rejects_bad_arguments(self, flow_env) -> None:
+        """What it does: an unknown purpose, a missing owner or a bad name is refused before an AWS call."""
+        env = flow_env
+        flows = env.flows(sleep=_sleep_forever)
+
+        for kwargs in (
+            {"purpose": "steal", "actor": "admin"},
+            {"purpose": "owner_join", "actor": "admin", "invite_token": "x"},
+            {"purpose": "admin_add", "actor": "admin", "name": "x" * 65},
+            {"purpose": "admin_add", "actor": "admin", "name": 5},
+        ):
+            with pytest.raises(PlatformInputError):
+                await flows.start(**kwargs)
+
+        assert env.fake.calls == []
+
+    @pytest.mark.asyncio
+    async def test_start_propagates_aws_errors_without_keeping_a_flow(self, flow_env) -> None:
+        """What it does: RegisterClient fails; start() raises DeviceAuthError and the slot is free again."""
+        env = flow_env
+        flows = env.flows(sleep=_sleep_forever)
+        env.fake.register_payload = {"unexpected": True}
+
+        with pytest.raises(DeviceAuthError) as caught:
+            await flows.start(purpose="admin_add", actor="admin")
+        env.fake.register_payload = _FakeOidc().register_payload
+        flow = await flows.start(purpose="admin_add", actor="admin")
+
+        assert caught.value.code == "invalid_response"
+        assert flow.state == "pending"
+        assert list(flows._tasks) == [flow.id]
+
+    @pytest.mark.asyncio
+    async def test_pending_flow_limits(self, flow_env) -> None:
+        """
+        What it does: starts flows until each rule refuses one.
+        Purpose: one pending admin_add per actor, one owner_join per owner, one reauth per
+        account, at most MAX_PENDING_FLOWS in all; concurrent starts cannot both pass.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        seed = env.flows()
+        joined = await _settle(seed, await seed.start(purpose="admin_add", actor="seed"))
+        owner = await env.member("Owner")
+        tokens = [await env.runtime.invites.create("account", owner, actor="admin")]
+        flows = env.flows(sleep=_sleep_forever)
+
+        results = await asyncio.gather(
+            flows.start(purpose="admin_add", actor="admin"),
+            flows.start(purpose="admin_add", actor="admin"),
+            return_exceptions=True,
+        )
+        assert sorted(type(r).__name__ for r in results) == ["DeviceFlow", "PlatformInputError"]
+        join = {"purpose": "owner_join", "actor": f"member:{owner}", "owner_member_id": owner}
+        await flows.start(**join, invite_token=tokens[0])
+        with pytest.raises(PlatformInputError):
+            await flows.start(**join, invite_token=tokens[0])
+        await flows.start(purpose="reauth", actor="admin", account_id=joined.result_account_id)
+        with pytest.raises(PlatformInputError):
+            await flows.start(purpose="reauth", actor=f"member:{owner}", account_id=joined.result_account_id)
+        for index in range(MAX_PENDING_FLOWS - 3):
+            await flows.start(purpose="admin_add", actor=f"admin-{index}")
+        with pytest.raises(PlatformInputError):
+            await flows.start(purpose="admin_add", actor="one-too-many")
+
+        pending = [task for task in flows._tasks.values() if not task.done()]
+        assert MAX_PENDING_FLOWS == 10
+        assert len(pending) == MAX_PENDING_FLOWS
+        first_admin = next(r for r in results if isinstance(r, DeviceFlow))
+        assert await flows.cancel(first_admin.id) is True
+        assert (await flows.start(purpose="admin_add", actor="admin")).state == "pending"
+
+    @pytest.mark.asyncio
+    async def test_cancel_stops_one_flow(self, flow_env) -> None:
+        """What it does: cancel() ends one pending flow; unknown and finished flows return False."""
+        env = flow_env
+        flows = env.flows(sleep=_sleep_forever)
+        first = await flows.start(purpose="admin_add", actor="a")
+        second = await flows.start(purpose="admin_add", actor="b")
+        task = flows._tasks[first.id]
+
+        assert await flows.cancel(first.id) is True
+        assert task.cancelled()
+        assert await flows.cancel(first.id) is False
+        assert await flows.cancel("no-such-flow") is False
+
+        assert (first.state, first.finished_at) == ("cancelled", START)
+        assert flows._tasks.get(first.id) is None
+        assert second.state == "pending"
+        assert flows.get(first.id) is first
+
+    @pytest.mark.asyncio
+    async def test_finished_flows_are_dropped_after_ttl(self, flow_env) -> None:
+        """What it does: get() keeps a finished flow for FINISHED_FLOW_TTL_SECONDS, then forgets it."""
+        env = flow_env
+        env.fake.token_script = ["access_denied"]
+        flows = env.flows()
+        flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        pending = await env.flows(sleep=_sleep_forever).start(purpose="admin_add", actor="other")
+
+        env.clock.now = flow.finished_at + FINISHED_FLOW_TTL_SECONDS - 1
+        kept = flows.get(flow.id)
+        env.clock.now = flow.finished_at + FINISHED_FLOW_TTL_SECONDS
+
+        assert kept is flow
+        assert flows.get(flow.id) is None
+        assert flows.get("unknown") is None
+        assert pending.state == "pending"
+
+    @pytest.mark.asyncio
+    async def test_close_cancels_poll_tasks(self, flow_env, caplog) -> None:
+        """
+        What it does: closes a manager with three pending flows, twice.
+        Purpose: every poll task is done afterwards, the flows read cancelled, later
+        starts are refused, and no "Task was destroyed but it is pending" is reported.
+        """
+        env = flow_env
+        sleeping: List[float] = []
+
+        async def sleep_until_cancelled(delay: float) -> None:
+            sleeping.append(delay)
+            await _sleep_forever(delay)
+
+        flows = env.flows(sleep=sleep_until_cancelled)
+        started = [await flows.start(purpose="admin_add", actor=f"admin-{i}") for i in range(3)]
+        tasks = list(flows._tasks.values())
+        while len(sleeping) < 3:
+            await asyncio.sleep(0)
+
+        await asyncio.wait_for(flows.close(), 5.0)
+        await asyncio.wait_for(flows.close(), 5.0)
+
+        assert len(tasks) == 3 and all(task.done() for task in tasks)
+        assert all(task.cancelled() for task in tasks)
+        assert [flow.state for flow in started] == ["cancelled"] * 3
+        calls = len(env.fake.calls)
+        with pytest.raises(PlatformInputError):
+            await flows.start(purpose="admin_add", actor="late")
+        assert len(env.fake.calls) == calls
+        del tasks
+        import gc
+
+        gc.collect()
+        assert "Task was destroyed" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_close_waits_for_a_flow_that_is_writing_its_account(self, flow_env) -> None:
+        """
+        What it does: close() and cancel() arrive while a signed-in flow adds its account.
+        Purpose: the account is never left half added: cancel() refuses, close() waits,
+        and the flow ends succeeded with its account in the pool.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        entered, release = asyncio.Event(), asyncio.Event()
+        real_add = env.registry.add_gateway_account
+
+        async def slow_add(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            await release.wait()
+            return await real_add(*args, **kwargs)
+
+        with patch.object(env.registry, "add_gateway_account", side_effect=slow_add):
+            flow = await flows.start(purpose="admin_add", actor="admin")
+            await asyncio.wait_for(entered.wait(), 5.0)
+            refused = await flows.cancel(flow.id)
+            closing = asyncio.ensure_future(flows.close())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            closed_early = closing.done()
+            release.set()
+            await asyncio.wait_for(closing, 5.0)
+
+        assert (refused, closed_early) == (False, False)
+        assert flow.state == "succeeded"
+        assert [r.id for r in env.registry.list_records()] == [flow.result_account_id]
+
+    @pytest.mark.asyncio
+    async def test_public_dict_has_no_secrets(self, flow_env) -> None:
+        """What it does: public_dict() has exactly the seven public keys and no secret value."""
+        env = flow_env
+        owner = await env.member("Owner")
+        token = await env.runtime.invites.create("account", owner, actor="admin")
+        flows = env.flows(sleep=_sleep_forever)
+
+        flow = await flows.start(
+            purpose="owner_join", actor=f"member:{owner}", owner_member_id=owner, invite_token=token
+        )
+        public = flow.public_dict()
+
+        assert set(public) == PUBLIC_KEYS
+        assert public == {
+            "id": flow.id, "state": "pending", "user_code": USER_CODE,
+            "verification_uri": VERIFICATION_URI, "verification_uri_complete": VERIFICATION_URI_COMPLETE,
+            "expires_at": START + DEVICE_EXPIRES_IN, "error": None,
+        }
+        text = json.dumps(public) + repr(flow) + str(flow)
+        for secret in (CLIENT_ID, CLIENT_SECRET, DEVICE_CODE, token):
+            assert secret not in text
+        assert USER_CODE not in repr(flow)
+
+
+class TestDefaultPost:
+    """OidcClient without an injected post: one httpx.AsyncClient per call."""
+
+    @pytest.mark.asyncio
+    async def test_default_post_uses_one_client_per_call(self) -> None:
+        """What it does: each call opens a client with timeout 30 and SSL_VERIFY and posts JSON."""
+        from kiro.config import SSL_VERIFY
+
+        opened: List[Dict[str, Any]] = []
+        posts: List[Tuple[str, Dict[str, Any]]] = []
+        fake = _FakeOidc(["success"])
+
+        class _Client:
+            def __init__(self, **kwargs: Any) -> None:
+                opened.append(kwargs)
+
+            async def __aenter__(self) -> "_Client":
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+            async def post(self, url: str, *, json: Dict[str, Any], headers: Dict[str, str]) -> httpx.Response:
+                posts.append((url, headers))
+                return await fake.post(url, json)
+
+        with patch("kiro.platform.device_auth.httpx.AsyncClient", _Client):
+            client = OidcClient(REGION, clock=_Clock(START))
+            registration = await client.register_client()
+            await client.create_token(registration, DEVICE_CODE)
+
+        assert opened == [{"timeout": 30, "verify": SSL_VERIFY}] * 2
+        assert [headers for _, headers in posts] == [{"Content-Type": "application/json"}] * 2
+        assert fake.calls[1][1]["deviceCode"] == DEVICE_CODE
+
+    @pytest.mark.asyncio
+    async def test_default_post_maps_transport_errors(self) -> None:
+        """What it does: a connection failure in the default post becomes code network."""
+
+        class _Client:
+            def __init__(self, **kwargs: Any) -> None:
+                pass
+
+            async def __aenter__(self) -> "_Client":
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+            async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+                raise httpx.ConnectTimeout("timed out (test)", request=httpx.Request("POST", url))
+
+        with patch("kiro.platform.device_auth.httpx.AsyncClient", _Client):
+            with pytest.raises(DeviceAuthError) as caught:
+                await OidcClient(REGION).register_client()
+
+        assert caught.value.code == "network"
+
+
+class TestRuntimeDeviceFlows:
+    """PlatformRuntime.device_flows: built by attach_pool(), closed before the store."""
+
+    @pytest.mark.asyncio
+    async def test_attach_pool_builds_device_flows_and_close_closes_them_first(self, tmp_path) -> None:
+        """
+        What it does: attaches an empty pool, then closes the runtime twice.
+        Purpose: device_flows exists only after attach_pool; close() closes it before the store.
+        """
+        credentials = tmp_path / "credentials.json"
+        credentials.write_text("[]")
+        manager = AccountManager(str(credentials), str(tmp_path / "state.json"))
+        await manager.load_credentials()
+        runtime = await PlatformRuntime.create(PlatformSettings.for_tests(tmp_path / "platform"))
+        order: List[str] = []
+        try:
+            assert runtime.device_flows is None
+            await runtime.attach_pool(manager)
+            flows = runtime.device_flows
+            assert isinstance(flows, DeviceFlowManager)
+            assert flows._registry is runtime.registry and flows._invites is runtime.invites
+            real_flows_close, real_store_close = flows.close, runtime.store.close
+
+            async def flows_close() -> None:
+                order.append("flows")
+                await real_flows_close()
+
+            async def store_close() -> None:
+                order.append("store")
+                await real_store_close()
+
+            with patch.object(flows, "close", side_effect=flows_close), \
+                    patch.object(runtime.store, "close", side_effect=store_close):
+                await runtime.close()
+                await runtime.close()
+        finally:
+            await runtime.close()
+
+        assert order[:2] == ["flows", "store"]

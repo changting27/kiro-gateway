@@ -22,6 +22,7 @@ from kiro.platform.accounts import AccountRegistry
 from kiro.platform.active import get_active_runtime, set_active_runtime
 from kiro.platform.allowance import ConcurrencyLimiter, Ledger, format_credits, record_debit
 from kiro.platform.api_auth import current_api_caller
+from kiro.platform.device_auth import DeviceFlowManager
 from kiro.platform.invites import InviteService
 from kiro.platform.members import MemberService, mark_key_used
 from kiro.platform.periods import next_reset_at, period_of
@@ -74,7 +75,8 @@ class PlatformRuntime:
     """
     The platform services of one process.
 
-    ``registry`` is None until attach_pool() connects the account pool.
+    ``registry`` and ``device_flows`` are None until attach_pool() connects
+    the account pool.
     """
 
     settings: PlatformSettings
@@ -85,6 +87,7 @@ class PlatformRuntime:
     limiter: ConcurrencyLimiter
     clock: Callable[[], float] = field(default=time.time)
     registry: Optional[AccountRegistry] = None
+    device_flows: Optional[DeviceFlowManager] = None
     # mark_reauth_needed tasks started by the auth-failure listener, until done
     _auth_tasks: Set["asyncio.Task[None]"] = field(default_factory=set, repr=False)
     _closed: bool = field(default=False, repr=False)
@@ -128,7 +131,8 @@ class PlatformRuntime:
     async def attach_pool(self, manager: "AccountManager") -> None:
         """
         Connect the account pool: build the registry, sync it with the manager,
-        and install the selection policy and the auth-failure listener.
+        install the selection policy and the auth-failure listener, and build
+        the device-flow manager (it starts no task until a flow starts).
 
         Args:
             manager: The AccountManager, after load_credentials().
@@ -136,6 +140,9 @@ class PlatformRuntime:
         registry = await AccountRegistry.create(self.store, manager, self.clock)
         await registry.sync()
         self.registry = registry
+        self.device_flows = DeviceFlowManager(
+            self.settings, registry, self.invites, clock=self.clock
+        )
         manager.set_selection_policy(registry.is_eligible)
         manager.set_auth_failure_listener(self._on_auth_failure)
         logger.info(f"Account registry attached ({len(registry.list_records())} account(s))")
@@ -183,8 +190,13 @@ class PlatformRuntime:
         return len(self._auth_tasks)
 
     async def close(self) -> None:
-        """Cancel pending listener tasks and close the store. Safe to call twice."""
+        """
+        Close the device flows, cancel pending listener tasks and close the
+        store. Safe to call twice.
+        """
         self._closed = True
+        if self.device_flows is not None:
+            await self.device_flows.close()
         tasks = list(self._auth_tasks)
         for task in tasks:
             task.cancel()
