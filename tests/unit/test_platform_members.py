@@ -1,0 +1,312 @@
+# -*- coding: utf-8 -*-
+
+"""
+Unit tests for kiro.platform.members and kiro.platform.audit.
+"""
+
+import sqlite3
+
+import pytest
+import pytest_asyncio
+
+from kiro.platform.audit import list_audit
+from kiro.platform.errors import PlatformInputError
+from kiro.platform.members import UNSET, MemberService
+from kiro.platform.store import PlatformStore
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def store(tmp_path):
+    """An open store on tmp_path, closed after the test."""
+    opened = PlatformStore(tmp_path / "data" / "platform.db")
+    await opened.open()
+    yield opened
+    await opened.close()
+
+
+@pytest_asyncio.fixture
+async def service(store):
+    """A MemberService on the open store."""
+    return await MemberService.create(store)
+
+
+async def _member(service: MemberService, name: str = "Alice"):
+    """Create a plain member."""
+    return await service.create_member(
+        name, allowance_credits=100.0, concurrency=3, actor="admin"
+    )
+
+
+class TestKeysSuccess:
+    """Issuing and resolving keys."""
+
+    async def test_issue_key_format_and_resolve(self, service) -> None:
+        """
+        What it does: Issues a key.
+        Purpose: Prefix, length and last4 match the spec and the key resolves.
+        """
+        member = await _member(service)
+        key = await service.issue_key(member.id, actor="admin")
+        assert key.startswith("sk-kg-")
+        assert len(key) == 49
+        assert service.resolve(key).member.id == member.id
+        assert service.key_info(member.id).last4 == key[-4:]
+
+    async def test_db_stores_only_hash(self, service, store) -> None:
+        """
+        What it does: Reads every member_keys column.
+        Purpose: The plaintext key is never stored.
+        """
+        member = await _member(service)
+        key = await service.issue_key(member.id, actor="admin")
+
+        def dump(conn: sqlite3.Connection):
+            return [tuple(r) for r in conn.execute("SELECT * FROM member_keys")]
+
+        rows = await store.run(dump)
+        assert rows
+        assert not any(key in str(value) for row in rows for value in row)
+
+    async def test_issue_key_revokes_previous(self, service) -> None:
+        """
+        What it does: Issues two keys for one member.
+        Purpose: Only the newest resolves.
+        """
+        member = await _member(service)
+        first = await service.issue_key(member.id, actor="admin")
+        second = await service.issue_key(member.id, actor="admin")
+        assert service.resolve(first) is None
+        assert service.resolve(second) is not None
+
+    async def test_pepper_persists_across_reopen(self, tmp_path) -> None:
+        """
+        What it does: Reopens the store and builds a new service.
+        Purpose: Keys issued earlier still resolve (same pepper).
+        """
+        path = tmp_path / "data" / "platform.db"
+        first = PlatformStore(path)
+        await first.open()
+        try:
+            svc = await MemberService.create(first)
+            member = await _member(svc)
+            key = await svc.issue_key(member.id, actor="admin")
+        finally:
+            await first.close()
+        second = PlatformStore(path)
+        await second.open()
+        try:
+            svc2 = await MemberService.create(second)
+            assert svc2.resolve(key).member.id == member.id
+        finally:
+            await second.close()
+
+
+class TestKeysErrors:
+    """Rejected keys."""
+
+    @pytest.mark.parametrize(
+        "bad", ["", " ", "x" * 257, "sk-kg-unknown", "ключ", "\ud800", None, 123]
+    )
+    async def test_resolve_rejects_bad_input(self, service, bad) -> None:
+        """
+        What it does: Resolves malformed values.
+        Purpose: Always None, never an exception.
+        """
+        assert service.resolve(bad) is None
+
+    async def test_disabled_member_key_rejected(self, service) -> None:
+        """
+        What it does: Disables and re-enables a member.
+        Purpose: The key follows the member's state.
+        """
+        member = await _member(service)
+        key = await service.issue_key(member.id, actor="admin")
+        await service.set_disabled(member.id, True, actor="admin")
+        assert service.resolve(key) is None
+        await service.set_disabled(member.id, False, actor="admin")
+        assert service.resolve(key) is not None
+
+    async def test_revoke_keys(self, service) -> None:
+        """
+        What it does: Revokes a member's keys.
+        Purpose: Returns the count and the key stops resolving.
+        """
+        member = await _member(service)
+        key = await service.issue_key(member.id, actor="admin")
+        assert await service.revoke_keys(member.id, actor="admin") == 1
+        assert service.resolve(key) is None
+        assert service.key_info(member.id) is None
+
+    async def test_issue_key_for_missing_member(self, service) -> None:
+        """
+        What it does: Issues a key for an unknown id.
+        Purpose: PlatformInputError, nothing stored.
+        """
+        with pytest.raises(PlatformInputError):
+            await service.issue_key(999, actor="admin")
+
+
+class TestMembersErrors:
+    """Field validation."""
+
+    @pytest.mark.parametrize(
+        "name,allowance,concurrency",
+        [
+            ("", 1.0, 3),
+            ("   ", 1.0, 3),
+            ("n" * 65, 1.0, 3),
+            ("ALICE", 1.0, 3),
+            ("Bob", -1, 3),
+            ("Bob", float("nan"), 3),
+            ("Bob", float("inf"), 3),
+            ("Bob", True, 3),
+            ("Bob", 1.0, 0),
+            ("Bob", 1.0, 65),
+            ("Bob", 1.0, True),
+        ],
+    )
+    async def test_invalid_member_fields(self, service, name, allowance, concurrency) -> None:
+        """
+        What it does: Creates members with bad fields.
+        Purpose: Each raises PlatformInputError.
+        """
+        await _member(service, "Alice")
+        with pytest.raises(PlatformInputError):
+            await service.create_member(
+                name, allowance_credits=allowance, concurrency=concurrency, actor="admin"
+            )
+
+    async def test_invalid_role(self, service) -> None:
+        """
+        What it does: Creates a member with an unknown role.
+        Purpose: PlatformInputError.
+        """
+        with pytest.raises(PlatformInputError):
+            await service.create_member(
+                "Bob", role="root", allowance_credits=None, concurrency=1, actor="admin"
+            )
+
+    async def test_duplicate_name_includes_disabled(self, service) -> None:
+        """
+        What it does: Reuses the name of a disabled member.
+        Purpose: Still rejected.
+        """
+        member = await _member(service, "Alice")
+        await service.set_disabled(member.id, True, actor="admin")
+        with pytest.raises(PlatformInputError):
+            await _member(service, "alice")
+
+    async def test_rename_to_taken_name_fails_and_keeps_state(self, service) -> None:
+        """
+        What it does: Renames a member to another member's name.
+        Purpose: Rejected; the in-memory member is unchanged.
+        """
+        await _member(service, "Alice")
+        bob = await _member(service, "Bob")
+        with pytest.raises(PlatformInputError):
+            await service.update_member(bob.id, name="alice", actor="admin")
+        assert service.get(bob.id).name == "Bob"
+
+    async def test_update_missing_member(self, service) -> None:
+        """
+        What it does: Updates an unknown id.
+        Purpose: PlatformInputError.
+        """
+        with pytest.raises(PlatformInputError):
+            await service.update_member(42, name="X", actor="admin")
+
+
+class TestMembersSuccess:
+    """Updates and persistence."""
+
+    async def test_update_member_allowance_to_unlimited(self, service) -> None:
+        """
+        What it does: Sets the allowance to None, then leaves it UNSET.
+        Purpose: None means unlimited; UNSET keeps the value.
+        """
+        member = await _member(service)
+        updated = await service.update_member(
+            member.id, allowance_credits=None, actor="admin"
+        )
+        assert updated.allowance_credits is None
+        kept = await service.update_member(
+            member.id, concurrency=5, allowance_credits=UNSET, actor="admin"
+        )
+        assert kept.allowance_credits is None
+        assert kept.concurrency == 5
+        assert service.get(member.id) == kept
+
+    async def test_members_reload_after_reopen(self, tmp_path) -> None:
+        """
+        What it does: Creates a member, reopens, lists members.
+        Purpose: Members survive a restart.
+        """
+        path = tmp_path / "data" / "platform.db"
+        first = PlatformStore(path)
+        await first.open()
+        try:
+            await _member(await MemberService.create(first), "  Alice  ")
+        finally:
+            await first.close()
+        second = PlatformStore(path)
+        await second.open()
+        try:
+            names = [m.name for m in (await MemberService.create(second)).list_members()]
+        finally:
+            await second.close()
+        assert names == ["Alice"]
+
+
+class TestBootstrap:
+    """Bootstrap admin from PROXY_API_KEY."""
+
+    async def test_bootstrap_imports_proxy_key_once(self, service) -> None:
+        """
+        What it does: Runs the bootstrap twice.
+        Purpose: First creates an unlimited admin whose key resolves; second does nothing.
+        """
+        first = await service.ensure_bootstrap_admin("my-proxy-password", 3)
+        assert first.role == "admin"
+        assert first.allowance_credits is None
+        assert service.resolve("my-proxy-password").member.id == first.id
+        assert await service.ensure_bootstrap_admin("my-proxy-password", 3) is None
+        assert len(service.list_members()) == 1
+
+
+class TestAudit:
+    """Audit rows."""
+
+    async def test_changes_write_audit_rows_without_secrets(self, service, store) -> None:
+        """
+        What it does: Creates, updates, issues and revokes.
+        Purpose: Rows exist and no detail holds the key.
+        """
+        member = await _member(service)
+        await service.update_member(member.id, name="Alicia", actor="admin")
+        key = await service.issue_key(member.id, actor="admin")
+        await service.revoke_keys(member.id, actor="admin")
+
+        events = await list_audit(store)
+        assert [e.action for e in events] == [
+            "key.revoke", "key.issue", "member.update", "member.create"
+        ]
+        assert events[1].detail == {"last4": key[-4:]}
+        assert events[2].detail == {"name": "Alicia"}
+
+        def raw(conn: sqlite3.Connection):
+            return [r[0] for r in conn.execute("SELECT detail_json FROM audit")]
+
+        assert not any(key in (d or "") for d in await store.run(raw))
+
+    async def test_list_audit_paging(self, service, store) -> None:
+        """
+        What it does: Pages the audit list with before_id.
+        Purpose: Newest first; before_id excludes newer rows.
+        """
+        member = await _member(service)
+        await service.set_disabled(member.id, True, actor="admin")
+        all_events = await list_audit(store, limit=10)
+        older = await list_audit(store, limit=10, before_id=all_events[0].id)
+        assert [e.action for e in older] == ["member.create"]

@@ -1,0 +1,174 @@
+# -*- coding: utf-8 -*-
+
+"""
+Unit tests for kiro.platform.invites.
+"""
+
+import asyncio
+import sqlite3
+
+import pytest
+import pytest_asyncio
+
+from kiro.platform.errors import PlatformInputError
+from kiro.platform.invites import INVITE_TTL_SECONDS, InviteService, redeem_member_invite
+from kiro.platform.members import MemberService
+from kiro.platform.store import PlatformStore
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def store(tmp_path):
+    """An open store on tmp_path, closed after the test."""
+    opened = PlatformStore(tmp_path / "data" / "platform.db")
+    await opened.open()
+    yield opened
+    await opened.close()
+
+
+@pytest_asyncio.fixture
+async def setup(store):
+    """(clock list, invites, members, member) with a movable clock."""
+    now = [1_000_000.0]
+    clock = lambda: now[0]  # noqa: E731
+    members = await MemberService.create(store, clock)
+    member = await members.create_member(
+        "Alice", allowance_credits=None, concurrency=3, actor="admin"
+    )
+    return now, InviteService(store, clock), members, member
+
+
+async def test_consume_once(setup) -> None:
+    """
+    What it does: Consumes a token twice.
+    Purpose: Only the first call succeeds.
+    """
+    _, invites, _, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+    first = await invites.consume(token, "member")
+    assert first.target_member_id == member.id
+    assert first.created_by == "admin"
+    assert await invites.consume(token, "member") is None
+
+
+async def test_expired_invite_rejected(setup) -> None:
+    """
+    What it does: Moves the clock past expiry.
+    Purpose: peek and consume return None.
+    """
+    now, invites, _, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+    invite = await invites.peek(token, "member")
+    assert invite.expires_at == now[0] + INVITE_TTL_SECONDS
+    now[0] = invite.expires_at + 1
+    assert await invites.peek(token, "member") is None
+    assert await invites.consume(token, "member") is None
+
+
+async def test_kind_mismatch_rejected(setup) -> None:
+    """
+    What it does: Consumes a member invite as an account invite.
+    Purpose: None, and the invite still works as a member invite.
+    """
+    _, invites, _, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+    assert await invites.consume(token, "account") is None
+    assert await invites.consume(token, "member") is not None
+
+
+async def test_new_invite_invalidates_older_unused_one(setup) -> None:
+    """
+    What it does: Creates two invites of one kind for one member.
+    Purpose: Only the newest works; another kind is unaffected.
+    """
+    _, invites, _, member = setup
+    other_kind = await invites.create("account", member.id, actor="admin")
+    old = await invites.create("member", member.id, actor="admin")
+    new = await invites.create("member", member.id, actor="admin")
+    assert await invites.consume(old, "member") is None
+    assert await invites.consume(new, "member") is not None
+    assert await invites.consume(other_kind, "account") is not None
+
+
+async def test_db_stores_only_token_hash(setup, store) -> None:
+    """
+    What it does: Reads every invites column.
+    Purpose: The plaintext token is not stored.
+    """
+    _, invites, _, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+
+    def dump(conn: sqlite3.Connection):
+        return [tuple(r) for r in conn.execute("SELECT * FROM invites")]
+
+    rows = await store.run(dump)
+    assert rows
+    assert not any(token in str(v) for row in rows for v in row)
+
+
+@pytest.mark.parametrize("bad", ["", "x" * 300, "\ud800", None, 5])
+async def test_bad_tokens_return_none(setup, bad) -> None:
+    """
+    What it does: Peeks and consumes malformed tokens.
+    Purpose: None, no exception.
+    """
+    _, invites, _, _ = setup
+    assert await invites.peek(bad, "member") is None
+    assert await invites.consume(bad, "member") is None
+
+
+async def test_create_validates_kind_and_member(setup) -> None:
+    """
+    What it does: Creates invites with a bad kind or unknown member.
+    Purpose: PlatformInputError.
+    """
+    _, invites, _, member = setup
+    with pytest.raises(PlatformInputError):
+        await invites.create("other", member.id, actor="admin")
+    with pytest.raises(PlatformInputError):
+        await invites.create("member", 999, actor="admin")
+
+
+async def test_redeem_issues_key(setup) -> None:
+    """
+    What it does: Redeems a member invite.
+    Purpose: Returns the member and a working key.
+    """
+    _, invites, members, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+    redeemed_member, key = await redeem_member_invite(invites, members, token)
+    assert redeemed_member.id == member.id
+    assert members.resolve(key).member.id == member.id
+    assert await redeem_member_invite(invites, members, token) is None
+
+
+async def test_concurrent_redeem_issues_one_key(setup) -> None:
+    """
+    What it does: Redeems one token twice at the same time.
+    Purpose: Exactly one result, and the member has one active key.
+    """
+    _, invites, members, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+    results = await asyncio.gather(
+        redeem_member_invite(invites, members, token),
+        redeem_member_invite(invites, members, token),
+    )
+    won = [r for r in results if r is not None]
+    assert len(won) == 1
+    assert members.resolve(won[0][1]) is not None
+    assert members.key_info(member.id) is not None
+
+
+async def test_redeem_for_disabled_member_returns_none(setup) -> None:
+    """
+    What it does: Redeems an invite for a disabled member.
+    Purpose: None, no key, and the invite is still usable after enabling.
+    """
+    _, invites, members, member = setup
+    token = await invites.create("member", member.id, actor="admin")
+    await members.set_disabled(member.id, True, actor="admin")
+    assert await redeem_member_invite(invites, members, token) is None
+    assert members.key_info(member.id) is None
+    await members.set_disabled(member.id, False, actor="admin")
+    assert await redeem_member_invite(invites, members, token) is not None
