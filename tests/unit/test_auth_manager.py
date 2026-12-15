@@ -4224,6 +4224,95 @@ class TestAPIRegionAutoDetectionJSON:
         assert "us-east-1" not in manager._api_host
 
 
+class TestAPIRegionFromJSONProfileArnErrors:
+    """JSON credentials: the profile ARN decides the API region, not the SSO region."""
+
+    @staticmethod
+    def _write(tmp_path, data):
+        path = tmp_path / "kiro-auth-token.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return str(path)
+
+    def test_sso_region_does_not_override_profile_arn_region(self, tmp_path, monkeypatch):
+        """
+        What it does: Loads a Kiro IDE token whose SSO region differs from the ARN region.
+        Purpose: "region" in the token file is where the SSO instance lives. Using it
+                 for the API host sent every request to a runtime host that does not
+                 exist (for example runtime.ap-southeast-1.kiro.dev).
+        """
+        # Arrange
+        monkeypatch.delenv("KIRO_API_REGION", raising=False)
+        creds = self._write(tmp_path, {
+            "accessToken": "a", "refreshToken": "r", "expiresAt": "2099-01-01T00:00:00Z",
+            "region": "ap-southeast-1",
+            "profileArn": "arn:aws:codewhisperer:us-east-1:000000000000:profile/EXAMPLE",
+        })
+
+        # Act
+        manager = KiroAuthManager(creds_file=creds)
+
+        # Assert
+        assert manager.api_host == "https://runtime.us-east-1.kiro.dev"
+        assert manager._detected_api_region == "us-east-1"
+        assert manager._sso_region == "ap-southeast-1"
+        assert "ap-southeast-1" in manager._refresh_url
+
+    def test_eu_profile_arn_selects_eu_api_host(self, tmp_path, monkeypatch):
+        """What it does: an eu-central-1 profile ARN selects the eu-central-1 API host."""
+        monkeypatch.delenv("KIRO_API_REGION", raising=False)
+        creds = self._write(tmp_path, {
+            "accessToken": "a", "refreshToken": "r", "expiresAt": "2099-01-01T00:00:00Z",
+            "region": "us-east-1",
+            "profileArn": "arn:aws:codewhisperer:eu-central-1:000000000000:profile/EXAMPLE",
+        })
+
+        manager = KiroAuthManager(creds_file=creds)
+
+        assert manager.api_host == "https://runtime.eu-central-1.kiro.dev"
+
+    def test_without_profile_arn_the_sso_region_fallback_is_unchanged(self, tmp_path, monkeypatch):
+        """What it does: a token without profileArn still falls back to its region."""
+        monkeypatch.delenv("KIRO_API_REGION", raising=False)
+        creds = self._write(tmp_path, {
+            "accessToken": "a", "refreshToken": "r", "expiresAt": "2099-01-01T00:00:00Z",
+            "region": "eu-central-1",
+        })
+
+        manager = KiroAuthManager(creds_file=creds)
+
+        assert manager.api_host == "https://runtime.eu-central-1.kiro.dev"
+
+    @pytest.mark.parametrize("arn", [
+        "arn:aws:codewhisperer:not_a_region:000000000000:profile/X",
+        "arn:aws:codewhisperer",
+        "",
+    ])
+    def test_unusable_profile_arn_falls_back_to_the_sso_region(self, tmp_path, monkeypatch, arn):
+        """What it does: an ARN without a valid region does not change the old fallback."""
+        monkeypatch.delenv("KIRO_API_REGION", raising=False)
+        creds = self._write(tmp_path, {
+            "accessToken": "a", "refreshToken": "r", "expiresAt": "2099-01-01T00:00:00Z",
+            "region": "eu-central-1", "profileArn": arn,
+        })
+
+        manager = KiroAuthManager(creds_file=creds)
+
+        assert manager.api_host == "https://runtime.eu-central-1.kiro.dev"
+
+    def test_env_override_still_wins_over_profile_arn(self, tmp_path, monkeypatch):
+        """What it does: KIRO_API_REGION keeps priority over the ARN region."""
+        monkeypatch.setenv("KIRO_API_REGION", "eu-central-1")
+        creds = self._write(tmp_path, {
+            "accessToken": "a", "refreshToken": "r", "expiresAt": "2099-01-01T00:00:00Z",
+            "region": "ap-southeast-1",
+            "profileArn": "arn:aws:codewhisperer:us-east-1:000000000000:profile/EXAMPLE",
+        })
+
+        manager = KiroAuthManager(creds_file=creds)
+
+        assert manager.api_host == "https://runtime.eu-central-1.kiro.dev"
+
+
 # =============================================================================
 # Tests for API Region Priority Hierarchy
 # =============================================================================

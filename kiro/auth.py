@@ -35,7 +35,7 @@ import sqlite3
 from datetime import datetime, timezone, timedelta
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from loguru import logger
@@ -90,6 +90,33 @@ class AuthType(Enum):
     """
     KIRO_DESKTOP = "kiro_desktop"
     AWS_SSO_OIDC = "aws_sso_oidc"
+
+
+# Region component of a CodeWhisperer profile ARN (arn:aws:codewhisperer:REGION:...).
+_ARN_REGION_PATTERN = re.compile(r"^[a-z]+-[a-z]+-\d+$")
+
+
+def _region_from_profile_arn(arn: Any) -> Optional[str]:
+    """
+    Extract the AWS region from a CodeWhisperer profile ARN.
+
+    The profile ARN names the region that serves the account's Kiro API, which
+    can differ from the region of the SSO instance used for token refresh.
+
+    Args:
+        arn: Profile ARN (``arn:aws:codewhisperer:REGION:ACCOUNT:profile/ID``),
+            or any other value.
+
+    Returns:
+        The region (e.g. ``us-east-1``), or None if the value is not a string or
+        has no valid region component.
+    """
+    if not isinstance(arn, str):
+        return None
+    parts = arn.split(":")
+    if len(parts) >= 4 and _ARN_REGION_PATTERN.match(parts[3]):
+        return parts[3]
+    return None
 
 
 class KiroAuthManager:
@@ -369,16 +396,12 @@ class KiroAuthManager:
                             if not self._profile_arn:
                                 self._profile_arn = arn
                                 logger.debug(f"Profile ARN from state table: {self._profile_arn}")
-                            # ARN format: arn:aws:codewhisperer:REGION:account:profile/id
-                            # Extract region from 4th component (index 3)
-                            parts = arn.split(":")
-                            if len(parts) >= 4 and parts[3]:
-                                # Validate region format (e.g., us-east-1, eu-central-1)
-                                if re.match(r'^[a-z]+-[a-z]+-\d+$', parts[3]):
-                                    self._detected_api_region = parts[3]
-                                    logger.info(f"API region auto-detected from profile ARN: {parts[3]}")
-                                else:
-                                    logger.debug(f"Invalid region format in ARN: {parts[3]}")
+                            arn_region = _region_from_profile_arn(arn)
+                            if arn_region:
+                                self._detected_api_region = arn_region
+                                logger.info(f"API region auto-detected from profile ARN: {arn_region}")
+                            else:
+                                logger.debug("Profile ARN has no valid region component")
                 except sqlite3.Error as e:
                     logger.debug(f"Failed to read state table from SQLite: {e}")
                 except json.JSONDecodeError as e:
@@ -440,9 +463,17 @@ class KiroAuthManager:
             if 'region' in data:
                 # Store as SSO region for OIDC token refresh
                 self._sso_region = data['region']
-                # Also use as detected API region (can be overridden by KIRO_API_REGION env var)
-                self._detected_api_region = data['region']
                 logger.debug(f"Region from JSON credentials: {data['region']}")
+            # API region: the profile ARN names the region serving the Kiro API.
+            # The file's "region" is the SSO instance's region (used for refresh)
+            # and is only a fallback when there is no usable ARN. Either can still
+            # be overridden by KIRO_API_REGION or a per-account api_region.
+            arn_region = _region_from_profile_arn(data.get('profileArn'))
+            if arn_region:
+                self._detected_api_region = arn_region
+                logger.info(f"API region auto-detected from profile ARN: {arn_region}")
+            elif 'region' in data:
+                self._detected_api_region = data['region']
             
             # Load clientIdHash and device registration for Enterprise Kiro IDE
             if 'clientIdHash' in data:
