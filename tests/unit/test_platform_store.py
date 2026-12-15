@@ -196,6 +196,45 @@ class TestPlatformStoreErrors:
 
         await store.close()
 
+    async def test_failed_migration_rolls_back_and_next_open_recovers(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """
+        What it does: Makes the second DDL statement of the migration invalid.
+        Purpose: A half-applied schema is rolled back, so the next open succeeds.
+        """
+        from kiro.platform import store as store_module
+
+        path = tmp_path / "platform.db"
+        broken = [(1, "CREATE TABLE settings (key TEXT); CREATE TABLE nope (")]
+        with monkeypatch.context() as patch:
+            patch.setattr(store_module, "_MIGRATIONS", broken)
+            failing = PlatformStore(path)
+            with pytest.raises(sqlite3.Error):
+                await failing.open()
+
+        raw = sqlite3.connect(str(path))
+        try:
+            tables = raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+            version = raw.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            raw.close()
+        assert tables == []
+        assert version == 0
+
+        healthy = PlatformStore(path)
+        await healthy.open()
+        try:
+            names = await healthy.run(
+                lambda c: {r[0] for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}
+            )
+        finally:
+            await healthy.close()
+        assert _TABLES <= names
+
     async def test_run_rolls_back_on_exception(self, store) -> None:
         """
         What it does: Inserts a row, then raises ValueError in the callback.

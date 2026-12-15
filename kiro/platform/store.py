@@ -31,7 +31,7 @@ import re
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional, TypeVar
+from typing import Callable, List, Optional, Tuple, TypeVar
 
 from loguru import logger
 
@@ -75,6 +75,10 @@ CREATE TABLE audit (id INTEGER PRIMARY KEY, ts REAL NOT NULL, actor TEXT NOT NUL
 CREATE TABLE web_sessions (id_hash TEXT PRIMARY KEY, member_id INTEGER, is_admin INTEGER NOT NULL,
   csrf_token TEXT NOT NULL, created_at REAL NOT NULL, last_seen_at REAL NOT NULL);
 """
+
+# Ordered (target version, DDL script) pairs. Each migration runs in its own
+# explicit transaction, so a failure leaves the database at the previous version.
+_MIGRATIONS: List[Tuple[int, str]] = [(1, _SCHEMA_V1)]
 
 
 class PlatformStoreError(RuntimeError):
@@ -140,12 +144,36 @@ class PlatformStore:
                 f"Platform database schema v{version} was written by a newer gateway "
                 f"version (this one supports v{SCHEMA_VERSION}). Upgrade the gateway."
             )
-        if version == 0:
-            with conn:
-                for statement in _SCHEMA_V1.split(";"):
-                    if statement.strip():
-                        conn.execute(statement)
-                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        for target, script in _MIGRATIONS:
+            if version < target:
+                self._apply_migration(conn, target, script)
+
+    @staticmethod
+    def _apply_migration(conn: sqlite3.Connection, target: int, script: str) -> None:
+        """
+        Apply one migration in a single transaction.
+
+        sqlite3 does not open a transaction before DDL, so BEGIN is explicit;
+        user_version changes inside the same transaction.
+
+        Args:
+            conn: Connection on the worker thread.
+            target: Schema version this migration produces.
+            script: Semicolon-separated DDL statements.
+
+        Raises:
+            sqlite3.Error: If a statement fails; the migration is rolled back.
+        """
+        conn.execute("BEGIN")
+        try:
+            for statement in script.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {int(target)}")
+        except sqlite3.Error:
+            conn.rollback()
+            raise
+        conn.commit()
 
     async def _call(self, fn: Callable[[], T]) -> T:
         """
