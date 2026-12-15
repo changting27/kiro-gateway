@@ -510,3 +510,102 @@ class TestClosingStreamingResponse:
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
 
         assert bodies == [b"a", b"b", b""]
+
+
+class TestAdmissionErrors:
+    """Gateway error shaping for member admission rejections."""
+
+    def test_rate_limited_reaches_builder_only_when_true(self):
+        """
+        What it does: Calls _gateway_error with and without rate_limited.
+        Purpose: A builder written for the old contract (no rate_limited
+        argument) keeps working for every other gateway error.
+        """
+        from kiro.routes_common import _gateway_error
+
+        seen: List[dict] = []
+
+        def old_builder(status_code: int, message: str, *, invalid_request: bool = False) -> dict:
+            seen.append({"invalid_request": invalid_request})
+            return {"message": message}
+
+        response = _gateway_error(old_builder, 503, "Account unavailable")
+        assert response.status_code == 503
+        assert seen == [{"invalid_request": False}]
+
+        builder = Mock(return_value={"message": "m"})
+        _gateway_error(builder, 429, "m", rate_limited=True)
+        builder.assert_called_once_with(429, "m", invalid_request=False, rate_limited=True)
+
+    def test_admission_error_openai_raises_with_retry_after(self):
+        """
+        What it does: Shapes a concurrency rejection without a builder (OpenAI).
+        Purpose: OpenAI clients get {"detail": ...} through HTTPException plus Retry-After.
+        """
+        from fastapi import HTTPException
+
+        from kiro.platform.runtime import Rejection
+        from kiro.routes_common import _admission_error
+
+        with pytest.raises(HTTPException) as caught:
+            _admission_error(Rejection(429, "Too many concurrent requests", 1), None)
+        assert caught.value.status_code == 429
+        assert caught.value.detail == "Too many concurrent requests"
+        assert caught.value.headers == {"Retry-After": "1"}
+
+    def test_admission_error_anthropic_envelope(self):
+        """
+        What it does: Shapes a 429 and the fail-closed 503 with the Anthropic builder.
+        Purpose: Only the member 429 is a rate_limit_error; the 503 stays api_error.
+        """
+        import json
+
+        from kiro.platform.runtime import Rejection
+        from kiro.routes_anthropic import _anthropic_client_error
+        from kiro.routes_common import _admission_error
+
+        limited = _admission_error(Rejection(429, "used up", 3600), _anthropic_client_error)
+        assert limited.status_code == 429
+        assert limited.headers["retry-after"] == "3600"
+        assert json.loads(limited.body) == {
+            "type": "error", "error": {"type": "rate_limit_error", "message": "used up"}
+        }
+
+        unavailable = _admission_error(
+            Rejection(503, "Platform request tracking is unavailable.", 1), _anthropic_client_error
+        )
+        assert unavailable.status_code == 503
+        assert json.loads(unavailable.body)["error"]["type"] == "api_error"
+
+
+class TestCreditSinks:
+    """Where one metered amount goes on each request path."""
+
+    def test_account_sink_feeds_pool_and_ticket(self):
+        """
+        What it does: Feeds the account-system sink one amount inside a ticket holder.
+        Purpose: The account pool estimate and the member ticket both receive it.
+        """
+        from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_holder
+        from kiro.routes_common import _record_account_credits
+
+        manager = Mock()
+        ticket = RequestTicket(
+            member_id=1, member_name="Alice", key_id=1, period="2026-11", started_at=0.0
+        )
+        with ticket_holder():
+            bind_ticket(ticket)
+            _record_account_credits(manager, "acc-a", 1.25)
+        manager.record_credits.assert_called_once_with("acc-a", 1.25)
+        assert ticket.credits_by_account == {"acc-a": 1.25}
+
+    def test_account_sink_without_ticket_still_feeds_pool(self):
+        """
+        What it does: Feeds the sink with no ticket (platform off).
+        Purpose: Account pool metering is unchanged when there is no member.
+        """
+        from kiro.routes_common import _record_account_credits
+
+        manager = Mock()
+        _record_account_credits(manager, "acc-a", 2.0)
+        manager.record_credits.assert_called_once_with("acc-a", 2.0)

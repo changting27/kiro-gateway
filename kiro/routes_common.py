@@ -48,7 +48,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, Tuple
 
 import anyio
 import httpx
@@ -81,12 +81,17 @@ from kiro.observability import OUTCOME_CLIENT_DISCONNECTED, OUTCOME_ERROR, enric
 from kiro.streaming_core import UpstreamStreamError, collect_nonstreaming_with_retry
 from kiro.web_search import WebSearchSession, inject_web_search_tool
 from kiro.account_scheduling import bind_credit_sink
+from kiro.platform.active import get_active_runtime
+from kiro.platform.ticket import record_ticket_credits
 from kiro.utils import generate_conversation_id
 from kiro.kiro_errors import (
     KiroErrorInfo,
     build_all_accounts_unavailable_message,
     parse_upstream_error,
 )
+
+if TYPE_CHECKING:
+    from kiro.platform.runtime import Rejection
 
 # Import debug_logger (optional — may be unavailable in minimal deployments)
 try:
@@ -118,12 +123,13 @@ ResponseCollector = Callable[..., Awaitable[Dict[str, Any]]]
 # sharing the executor's context-limit lookup.
 ErrorResponseBuilder = Callable[[Any, int, int], Tuple[int, Dict[str, Any]]]
 
-# (http_status, message, *, invalid_request) -> client error body for
-# gateway-generated errors (no account, bad payload, internal error, all
-# accounts failed). ``invalid_request`` is True only for a payload-conversion
-# failure; a forwarded upstream status (e.g. a single-account 400 after
-# exhaustion) is not a client request error. When omitted the executor raises
-# HTTPException instead (OpenAI behaviour).
+# (http_status, message, *, invalid_request[, rate_limited]) -> client error
+# body for gateway-generated errors (no account, bad payload, internal error,
+# all accounts failed, member admission). ``invalid_request`` is True only for a
+# payload-conversion failure; a forwarded upstream status (e.g. a single-account
+# 400 after exhaustion) is not a client request error. ``rate_limited=True`` is
+# passed only for a member's own concurrency or allowance 429. When omitted the
+# executor raises HTTPException instead (OpenAI behaviour).
 ClientErrorBuilder = Callable[..., Dict[str, Any]]
 
 # Exception -> terminal SSE text emitted when a stream fails mid-way. When
@@ -236,6 +242,7 @@ def _gateway_error(
     message: str,
     *,
     invalid_request: bool = False,
+    rate_limited: bool = False,
     headers: Optional[Dict[str, str]] = None,
 ) -> JSONResponse:
     """
@@ -248,6 +255,9 @@ def _gateway_error(
         invalid_request: True only when the client request itself could not be
             converted (payload ``ValueError``). The status alone cannot tell
             this apart from a forwarded upstream 400.
+        rate_limited: True for a member's own concurrency or allowance 429;
+            passed to the builder only when True, so builders that predate it
+            keep working.
         headers: Extra response headers (e.g. ``Retry-After``), or ``None``.
 
     Returns:
@@ -258,13 +268,53 @@ def _gateway_error(
     """
     if build_client_error is None:
         raise HTTPException(status_code=status_code, detail=message, headers=headers)
+    extra: Dict[str, bool] = {"rate_limited": True} if rate_limited else {}
     return JSONResponse(
         status_code=status_code,
         content=build_client_error(
-            status_code, message, invalid_request=invalid_request
+            status_code, message, invalid_request=invalid_request, **extra
         ),
         headers=headers,
     )
+
+
+def _admission_error(
+    rejection: "Rejection", build_client_error: Optional[ClientErrorBuilder]
+) -> JSONResponse:
+    """
+    Produce the client response for a member request that was not admitted.
+
+    Args:
+        rejection: Why the platform rejected the request.
+        build_client_error: Endpoint-specific error body builder, or ``None``.
+
+    Returns:
+        A JSONResponse in the surface's error envelope with ``Retry-After``.
+
+    Raises:
+        HTTPException: When ``build_client_error`` is ``None`` (OpenAI behaviour).
+    """
+    return _gateway_error(
+        build_client_error,
+        rejection.status,
+        rejection.message,
+        rate_limited=rejection.status == 429,
+        headers={"Retry-After": str(rejection.retry_after)},
+    )
+
+
+def _record_account_credits(account_manager: Any, account_id: str, credits: float) -> None:
+    """
+    Credit sink for the account-system path: one metered amount reaches the
+    account pool's usage estimate and the member's request ticket.
+
+    Args:
+        account_manager: The AccountManager.
+        account_id: Account that served the response.
+        credits: Validated positive credit amount.
+    """
+    record_ticket_credits(account_id, credits)
+    account_manager.record_credits(account_id, credits)
 
 
 def _monotonic_now() -> float:
@@ -842,6 +892,12 @@ async def execute_kiro_request(
             ``build_client_error`` is ``None``, for 400 (bad request shape),
             availability failures and internal errors.
     """
+    runtime = get_active_runtime()
+    if runtime is not None:
+        rejection = runtime.admit(model=model, stream=stream, endpoint=endpoint)
+        if rejection is not None:
+            return _admission_error(rejection, build_client_error)
+
     if request.app.state.account_system:
         return await _execute_with_account_system(
             request=request,
@@ -942,7 +998,8 @@ async def _execute_with_account_system(
         tried_accounts.add(account.id)
         auth_manager = account.auth_manager
         # Credits metered from this attempt's responses count against this account
-        bind_credit_sink(functools.partial(account_manager.record_credits, account.id))
+        # and the member's request ticket
+        bind_credit_sink(functools.partial(_record_account_credits, account_manager, account.id))
         model_cache = account.model_cache
 
         conversation_id = generate_conversation_id()
@@ -1150,6 +1207,8 @@ async def _execute_legacy(
 
     auth_manager = account.auth_manager
     model_cache = account.model_cache
+    # No account pool here: metered credits only reach the member's request ticket
+    bind_credit_sink(functools.partial(record_ticket_credits, None))
 
     conversation_id = generate_conversation_id()
     profile_arn_for_payload = auth_manager.profile_arn or PROFILE_ARN or ""

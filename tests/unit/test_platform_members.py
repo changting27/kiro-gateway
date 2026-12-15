@@ -147,6 +147,23 @@ class TestKeysErrors:
         with pytest.raises(PlatformInputError):
             await service.issue_key(999, actor="admin")
 
+    async def test_note_key_used_ignores_unknown_and_revoked_keys(self, service) -> None:
+        """
+        What it does: Notes use of the active key, an unknown key and a revoked key.
+        Purpose: Only the active key's in-memory last use changes; nothing raises.
+        """
+        member = await _member(service)
+        await service.issue_key(member.id, actor="admin")
+        old_id = service.key_info(member.id).id
+        await service.issue_key(member.id, actor="admin")
+        active = service.key_info(member.id)
+
+        service.note_key_used(999, 50.0)
+        service.note_key_used(old_id, 60.0)
+        assert service.key_info(member.id) == active
+        service.note_key_used(active.id, 70.0)
+        assert service.key_info(member.id).last_used_at == 70.0
+
 
 class TestMembersErrors:
     """Field validation."""

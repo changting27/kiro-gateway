@@ -357,10 +357,26 @@ class MemberService:
             member_id: Member id.
 
         Returns:
-            Facts about the active key as loaded or issued by this process
-            (last_used_at is not refreshed), or None.
+            Facts about the active key (last_used_at as refreshed by
+            note_key_used), or None.
         """
         return self._key_info.get(member_id)
+
+    def note_key_used(self, key_id: int, ts: float) -> None:
+        """
+        Refresh an active key's in-memory last use after it was written.
+
+        The write itself happens in the caller's transaction (mark_key_used).
+        Unknown and revoked keys are ignored.
+
+        Args:
+            key_id: Key row id.
+            ts: Unix time of use.
+        """
+        for member_id, info in self._key_info.items():
+            if info.id == key_id:
+                self._key_info[member_id] = replace(info, last_used_at=ts)
+                return
 
     @staticmethod
     def _insert_member(

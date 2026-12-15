@@ -60,6 +60,17 @@ class TestPlatformOff:
         monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
         assert authenticate_api_key(key) is None
 
+    def test_platform_off_accepts_long_proxy_key(self, monkeypatch) -> None:
+        """
+        What it does: Configures a 300-character PROXY_API_KEY with the platform off.
+        Purpose: The member-key length cap must not lock out an existing long
+        shared key; platform off behaves as before.
+        """
+        long_key = "k" * 300
+        monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
+        monkeypatch.setattr(kiro.config, "PROXY_API_KEY", long_key)
+        assert authenticate_api_key(long_key) == ApiCaller(member=None, key_id=None)
+        assert authenticate_api_key(long_key[:-1] + "x") is None
 
 class TestPlatformOn:
     """The member-key path."""

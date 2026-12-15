@@ -987,6 +987,24 @@ class TestMessagesErrorFormat:
         assert "type" in detail
         assert "error" in detail
 
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            ({}, "api_error"),
+            ({"invalid_request": True}, "invalid_request_error"),
+            ({"rate_limited": True}, "rate_limit_error"),
+            ({"invalid_request": True, "rate_limited": True}, "invalid_request_error"),
+        ],
+    )
+    def test_client_error_types(self, kwargs, expected):
+        """
+        What it does: Builds gateway error bodies with each flag combination.
+        Purpose: Only a member's own 429 is a rate_limit_error; the default stays api_error.
+        """
+        from kiro.routes_anthropic import _anthropic_client_error
+
+        body = _anthropic_client_error(429, "msg", **kwargs)
+        assert body == {"type": "error", "error": {"type": expected, "message": "msg"}}
 
 # =============================================================================
 # Tests for HTTP client selection (issue #54)

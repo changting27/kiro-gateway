@@ -57,13 +57,16 @@ def authenticate_api_key(presented: Optional[str]) -> Optional[ApiCaller]:
     """
     Check a presented API key. Never raises.
 
+    The length cap applies only with the platform on; with it off, the shared
+    PROXY_API_KEY is compared whatever its length, as before the platform.
+
     Args:
         presented: The key the client sent, or None.
 
     Returns:
         The caller on success, None when the key is missing or invalid.
     """
-    if not presented or len(presented) > MAX_PRESENTED_KEY_LENGTH:
+    if not presented:
         return None
     from kiro import config
 
@@ -77,6 +80,8 @@ def authenticate_api_key(presented: Optional[str]) -> Optional[ApiCaller]:
             return None
         return ApiCaller(member=None, key_id=None) if ok else None
 
+    if len(presented) > MAX_PRESENTED_KEY_LENGTH:
+        return None
     runtime = get_active_runtime()
     if runtime is None:
         return None

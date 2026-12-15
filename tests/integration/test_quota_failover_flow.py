@@ -10,7 +10,6 @@ pool returns 429 with ``Retry-After``, on OpenAI Chat, OpenAI Responses and
 Anthropic Messages in client streaming and non-streaming modes.
 """
 
-import asyncio
 import json
 import time
 from contextlib import contextmanager
@@ -21,7 +20,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 import pytest
 
-from kiro.account_manager import QUOTA_EXHAUSTED, QUOTA_HEALTHY, AccountManager
+from kiro.account_manager import QUOTA_EXHAUSTED, QUOTA_HEALTHY
 from kiro.config import ACCOUNT_QUOTA_RESET_GRACE
 from kiro.http_client import KiroHttpClient
 from kiro.usage_limits import UsageSnapshot
@@ -139,74 +138,6 @@ def _exhausted_snapshot() -> UsageSnapshot:
     )
 
 
-def _mock_auth_manager(name: str) -> Mock:
-    """Build a pre-initialized auth manager double for one pool account.
-
-    Args:
-        name: Short account label used in the fingerprint.
-
-    Returns:
-        Mock exposing the attributes the request path reads.
-    """
-    auth_manager = Mock()
-    auth_manager.profile_arn = f"arn:aws:codewhisperer:us-east-1:123456789:profile/{name}"
-    auth_manager.api_host = "https://q.us-east-1.amazonaws.com"
-    auth_manager.fingerprint = f"fingerprint-{name}"
-    auth_manager.get_access_token = AsyncMock(return_value=f"token-{name}")
-    auth_manager.force_refresh = AsyncMock()
-    return auth_manager
-
-
-@contextmanager
-def _two_account_pool(app, tmp_path: Path) -> Iterator[Tuple[AccountManager, List[str]]]:
-    """Install a real two-account AccountManager on the app for one test.
-
-    Credentials and state live under ``tmp_path``. Each account gets mocked
-    auth and the app's existing model cache and resolver, so no account
-    initialization or network call runs. The previous ``app.state`` values
-    are restored on exit.
-
-    Args:
-        app: FastAPI application under test.
-        tmp_path: Per-test temporary directory.
-
-    Yields:
-        Tuple of the manager and the account IDs in selection order (A, B).
-    """
-    creds_file = tmp_path / "credentials.json"
-    state_file = tmp_path / "state.json"
-    creds_file.write_text(
-        json.dumps(
-            [
-                {"type": "refresh_token", "refresh_token": "quota-test-refresh-a"},
-                {"type": "refresh_token", "refresh_token": "quota-test-refresh-b"},
-            ]
-        )
-    )
-    manager = AccountManager(credentials_file=str(creds_file), state_file=str(state_file))
-
-    previous_manager = app.state.account_manager
-    previous_account_system = app.state.account_system
-    template = next(iter(previous_manager._accounts.values()))
-    try:
-        asyncio.run(manager.load_credentials())
-        account_ids = list(manager._accounts.keys())
-        assert len(account_ids) == 2
-        for account_id, name in zip(account_ids, ("a", "b")):
-            account = manager._accounts[account_id]
-            account.auth_manager = _mock_auth_manager(name)
-            account.model_cache = template.model_cache
-            account.model_resolver = template.model_resolver
-            account.models_cached_at = time.time()
-
-        app.state.account_manager = manager
-        app.state.account_system = True
-        yield manager, account_ids
-    finally:
-        app.state.account_manager = previous_manager
-        app.state.account_system = previous_account_system
-
-
 @contextmanager
 def _scripted_transport(
     statuses: List[int],
@@ -264,6 +195,7 @@ def _scripted_transport(
 @pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
 def test_quota_error_fails_over_on_every_surface(
     test_client,
+    two_account_pool,
     valid_proxy_api_key: str,
     tmp_path: Path,
     endpoint: str,
@@ -274,7 +206,7 @@ def test_quota_error_fails_over_on_every_surface(
     Purpose: Prove every API/mode pair uses the shared executor, which parks
     account A as exhausted after its quota 400 and serves the request from B.
     """
-    with _two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
         account_a = manager._accounts[account_ids[0]]
         account_b = manager._accounts[account_ids[1]]
         with _scripted_transport([400, 200]) as (transport, responses, sleep, fetch):
@@ -309,6 +241,7 @@ def test_quota_error_fails_over_on_every_surface(
 @pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
 def test_pool_exhausted_returns_429_on_every_surface(
     test_client,
+    two_account_pool,
     valid_proxy_api_key: str,
     tmp_path: Path,
     endpoint: str,
@@ -319,7 +252,7 @@ def test_pool_exhausted_returns_429_on_every_surface(
     Purpose: Prove every API/mode pair reports a fully quota-limited pool as
     a rate limit with a recovery time instead of a generic 503 or a raw 400.
     """
-    with _two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
         accounts = [manager._accounts[account_id] for account_id in account_ids]
         with _scripted_transport([400, 400]) as (transport, _responses, sleep, fetch):
             with test_client.stream(

@@ -109,26 +109,37 @@ def _estimate_anthropic_input_tokens(request_data) -> Optional[int]:
 
 
 def _anthropic_client_error(
-    status_code: int, message: str, *, invalid_request: bool = False
+    status_code: int,
+    message: str,
+    *,
+    invalid_request: bool = False,
+    rate_limited: bool = False,
 ) -> Dict[str, Any]:
     """
     Build the Anthropic error body for a gateway-generated error.
 
-    Only a payload-conversion failure is an ``invalid_request_error``. Every
-    other gateway error (no account, internal error, all accounts failed) is an
-    ``api_error``, including a forwarded upstream 400 such as single-account
-    ``INVALID_MODEL_ID`` exhaustion.
+    Only a payload-conversion failure is an ``invalid_request_error``, and only
+    a member's own concurrency or allowance 429 is a ``rate_limit_error``. Every
+    other gateway error (no account, internal error, all accounts failed,
+    including the pool-exhausted 429) is an ``api_error``, including a forwarded
+    upstream 400 such as single-account ``INVALID_MODEL_ID`` exhaustion.
 
     Args:
         status_code: HTTP status the executor will return (not used to pick
             the type; kept for the builder contract).
         message: Human-readable error message.
         invalid_request: True for a payload-conversion failure.
+        rate_limited: True for a member's concurrency or allowance rejection.
 
     Returns:
         Anthropic-format error body.
     """
-    error_type = "invalid_request_error" if invalid_request else "api_error"
+    if invalid_request:
+        error_type = "invalid_request_error"
+    elif rate_limited:
+        error_type = "rate_limit_error"
+    else:
+        error_type = "api_error"
     return {"type": "error", "error": {"type": error_type, "message": message}}
 
 

@@ -93,6 +93,7 @@ from kiro.model_resolver import ModelResolver
 from kiro.account_manager import AccountManager
 from kiro.platform.runtime import set_active_runtime, start_platform
 from kiro.platform.settings import PlatformSettings, validate_platform_settings
+from kiro.platform.ticket import PlatformMiddleware
 from kiro.routes_openai import router as openai_router
 from kiro.routes_anthropic import router as anthropic_router
 from kiro.exceptions import validation_exception_handler
@@ -621,6 +622,15 @@ app.add_middleware(
 # Initializes debug logging BEFORE Pydantic validation
 # This allows capturing validation errors (422) in debug logs
 app.add_middleware(DebugLoggerMiddleware)
+
+
+# --- Platform Middleware ---
+# Runs inside ObservabilityMiddleware (so the request id and metrics record are
+# bound) and outside DebugLoggerMiddleware. It binds the per-request ticket
+# holder and settles every admitted member request: credits, usage row and the
+# member's concurrency slot, also after a client disconnect. A no-op while the
+# platform is off.
+app.add_middleware(PlatformMiddleware)
 
 
 # --- Observability Middleware ---
