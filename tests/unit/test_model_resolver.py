@@ -1738,3 +1738,46 @@ class TestAliasSystemSecurity:
         print(f"Received suggestions: {suggestions}")
         # This is expected behavior - alias name doesn't contain family
         assert len(suggestions) > 0
+
+
+class TestGetModelIdForKiroAliases:
+    """get_model_id_for_kiro resolves aliases, the step every converter relies on."""
+
+    def test_alias_resolves_to_its_target(self):
+        """What it does: an alias name is replaced by the model it points to."""
+        from kiro.model_resolver import get_model_id_for_kiro
+
+        assert get_model_id_for_kiro("claude-auto", {}, {"claude-auto": "auto"}) == "auto"
+
+    def test_alias_target_is_normalized_and_mapped(self):
+        """What it does: the alias target goes through normalization and hidden-model mapping."""
+        from kiro.model_resolver import get_model_id_for_kiro
+
+        aliases = {"my-fast": "claude-haiku-4-5-20251001", "legacy": "claude-3.7-sonnet"}
+        hidden = {"claude-3.7-sonnet": "CLAUDE_3_7_SONNET_20250219_V1_0"}
+        assert get_model_id_for_kiro("my-fast", hidden, aliases) == "claude-haiku-4.5"
+        assert get_model_id_for_kiro("legacy", hidden, aliases) == "CLAUDE_3_7_SONNET_20250219_V1_0"
+
+    def test_names_that_are_not_aliases_are_unchanged(self):
+        """What it does: ordinary names keep the previous behaviour."""
+        from kiro.model_resolver import get_model_id_for_kiro
+
+        assert get_model_id_for_kiro("claude-haiku-4-5-20251001", {}, {"claude-auto": "auto"}) == "claude-haiku-4.5"
+        assert get_model_id_for_kiro("unknown-model", {}, {"claude-auto": "auto"}) == "unknown-model"
+
+    def test_default_aliases_come_from_config(self):
+        """What it does: without an explicit mapping, MODEL_ALIASES from config is used."""
+        from kiro.model_resolver import get_model_id_for_kiro
+
+        assert get_model_id_for_kiro("auto-kiro", {}) == "auto"
+        assert get_model_id_for_kiro("claude-auto", {}) == "auto"
+
+    def test_alias_is_not_followed_twice(self):
+        """What it does: an alias pointing to another alias resolves one step only.
+
+        Purpose: same single-step rule as ModelResolver.resolve, so a cycle cannot loop.
+        """
+        from kiro.model_resolver import get_model_id_for_kiro
+
+        aliases = {"a": "b", "b": "a"}
+        assert get_model_id_for_kiro("a", {}, aliases) == "b"

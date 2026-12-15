@@ -414,9 +414,71 @@ class TestClaudeDesktopAutoAlias:
         assert "claude-auto" in ids
         assert "auto-kiro" in ids
 
-    def test_claude_auto_resolves_to_the_auto_model(self):
-        """What it does: claude-auto is sent to Kiro as the auto model."""
-        from kiro.config import MODEL_ALIASES
 
-        assert MODEL_ALIASES["claude-auto"] == "auto"
-        assert MODEL_ALIASES["auto-kiro"] == "auto"
+_ALIAS_SURFACES = [
+    ("/v1/chat/completions", False), ("/v1/chat/completions", True),
+    ("/v1/responses", False), ("/v1/responses", True),
+    ("/v1/messages", False), ("/v1/messages", True),
+]
+_ALIAS_IDS = ["chat-nonstreaming", "chat-streaming", "responses-nonstreaming",
+              "responses-streaming", "messages-nonstreaming", "messages-streaming"]
+
+
+def _alias_body(endpoint: str, model: str, stream: bool) -> dict:
+    """Minimal request for one surface."""
+    if endpoint == "/v1/chat/completions":
+        return {"model": model, "stream": stream, "messages": [{"role": "user", "content": "Hi"}]}
+    if endpoint == "/v1/responses":
+        return {"model": model, "stream": stream, "input": "Hi"}
+    return {"model": model, "stream": stream, "max_tokens": 16, "messages": [{"role": "user", "content": "Hi"}]}
+
+
+@pytest.mark.parametrize("alias", ["auto-kiro", "claude-auto"])
+@pytest.mark.parametrize(("endpoint", "stream"), _ALIAS_SURFACES, ids=_ALIAS_IDS)
+def test_model_alias_is_resolved_before_the_request_reaches_kiro(
+    test_client, valid_proxy_api_key, endpoint, stream, alias
+):
+    """
+    What it does: A request for an advertised alias reaches Kiro as the real model id.
+    Purpose: /v1/models listed the aliases, but the converters sent the alias name
+             itself as modelId, and Kiro answered HTTP 400 for it.
+    """
+    import json
+    from unittest.mock import AsyncMock, Mock, patch
+
+    import httpx
+
+    from kiro.http_client import KiroHttpClient
+
+    sent = []
+
+    def build_request(method, url, **kwargs):
+        sent.append(json.loads(kwargs["content"]))
+        return Mock()
+
+    def make_response(*_args, **_kwargs):
+        response = AsyncMock(spec=httpx.Response)
+        response.status_code = 200
+        response.aclose = AsyncMock()
+
+        async def iter_bytes():
+            yield b'{"content":"ok"}'
+
+        response.aiter_bytes = iter_bytes
+        return response
+
+    transport = AsyncMock(spec=httpx.AsyncClient)
+    transport.is_closed = False
+    transport.build_request = Mock(side_effect=build_request)
+    transport.send = AsyncMock(side_effect=make_response)
+
+    with patch.object(KiroHttpClient, "_get_client", new=AsyncMock(return_value=transport)):
+        response = test_client.post(
+            endpoint, headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+            json=_alias_body(endpoint, alias, stream),
+        )
+
+    assert response.status_code == 200, response.text
+    assert sent, "no request reached Kiro"
+    current = sent[0]["conversationState"]["currentMessage"]["userInputMessage"]
+    assert current["modelId"] == "auto"
