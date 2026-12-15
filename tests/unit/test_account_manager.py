@@ -3572,6 +3572,48 @@ class TestAccountManagerUsagePoller:
         ]
 
     @pytest.mark.asyncio
+    async def test_poller_with_min_accounts_0_polls_account_added_later(self, tmp_path):
+        """
+        What it does: Ruling R16 (amended): an empty pool at start with min_accounts=0;
+        an account is added at runtime after the first pass.
+        Purpose: The poller starts anyway, the empty pass is a no-op, and the
+        added account is polled on the next pass.
+        """
+        manager = _make_quota_manager(tmp_path, count=0)
+        db = _make_kiro_db(tmp_path / "added.sqlite3", refresh_token="rt-added")
+        snapshot = _snapshot(10.0, 1000.0, QUOTA_NOW + 86400)
+        fetch = AsyncMock(return_value=snapshot)
+        calls = []
+        added = []
+
+        async def fake_sleep(seconds: float) -> None:
+            calls.append(seconds)
+            if seconds != POLL_INTERVAL:
+                return
+            if not added:
+                # Between passes: the admin adds an account (already initialized)
+                assert fetch.await_count == 0
+                account_id = await manager.add_account({"type": "sqlite", "path": str(db)})
+                manager._accounts[account_id].auth_manager = MagicMock()
+                added.append(account_id)
+                return
+            raise asyncio.CancelledError()
+
+        with _at(QUOTA_NOW), patch("kiro.account_manager.fetch_usage_limits", fetch), patch(
+            "kiro.account_manager.ACCOUNT_USAGE_POLL_INTERVAL", POLL_INTERVAL
+        ), patch(
+            "kiro.account_manager._usage_poll_first_delay", return_value=FIRST_POLL_DELAY
+        ), patch(
+            "kiro.account_manager._usage_poll_interval_delay", return_value=POLL_INTERVAL
+        ), patch("kiro.account_manager.asyncio.sleep", side_effect=fake_sleep):
+            with pytest.raises(asyncio.CancelledError):
+                await manager.poll_usage_periodically(min_accounts=0)
+
+        assert calls == [FIRST_POLL_DELAY, POLL_INTERVAL, POLL_INTERVAL]
+        fetch.assert_awaited_once_with(manager._accounts[added[0]].auth_manager)
+        assert manager._accounts[added[0]].usage_snapshot is snapshot
+
+    @pytest.mark.asyncio
     async def test_poll_pass_over_empty_pool_is_noop(self, tmp_path):
         """
         What it does: One poller pass after every account was removed.

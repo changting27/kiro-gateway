@@ -1471,9 +1471,9 @@ class TestLifespanPlatform:
     @pytest.mark.parametrize("platform", [True, False], ids=["platform-on", "platform-off"])
     async def test_usage_poller_min_accounts(self, tmp_path, monkeypatch, platform):
         """
-        What it does: Ruling R16: records how lifespan starts the usage poller.
-        Purpose: With the platform on, a one-account pool is polled too
-        (min_accounts=1); with it off, the call is unchanged (no arguments).
+        What it does: Ruling R16 (amended): records how lifespan starts the usage poller.
+        Purpose: With the platform on, the poller runs for any pool size, even an
+        empty one (min_accounts=0); with it off, the call is unchanged (no arguments).
         """
         self._patch(monkeypatch, tmp_path, platform=platform, account_system=True)
         calls = []
@@ -1491,4 +1491,4 @@ class TestLifespanPlatform:
                 async with lifespan(app):
                     pass
 
-        assert calls == ([{"min_accounts": 1}] if platform else [{}])
+        assert calls == ([{"min_accounts": 0}] if platform else [{}])

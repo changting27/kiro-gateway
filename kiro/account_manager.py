@@ -1117,9 +1117,9 @@ class AccountManager:
 
         Args:
             min_accounts: Fewest accounts at start for the poller to run. The
-                default 2 skips single-account pools; the team platform passes 1
-                because its pool can grow at runtime and the overage rule needs
-                fresh snapshots.
+                default 2 skips single-account pools; the team platform passes 0
+                because its pool can start empty and grow at runtime, and the
+                overage rule needs fresh snapshots.
 
         Raises:
             asyncio.CancelledError: When the task is cancelled (propagated)

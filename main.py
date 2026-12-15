@@ -570,11 +570,12 @@ async def lifespan(app: FastAPI):
         )
     
         # Start background usage poller (account system only). With the platform
-        # on, the pool can grow at runtime, so one account is enough (Ruling R16).
+        # on, the pool can start empty and grow at runtime, so the poller runs for
+        # any pool size (Ruling R16, amended).
         poll_task = None
         if ACCOUNT_SYSTEM:
             poll_coro = (
-                app.state.account_manager.poll_usage_periodically(min_accounts=1)
+                app.state.account_manager.poll_usage_periodically(min_accounts=0)
                 if platform_runtime is not None
                 else app.state.account_manager.poll_usage_periodically()
             )
