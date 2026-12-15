@@ -780,9 +780,10 @@ async def metrics_endpoint() -> Response:
     """
     Expose the in-process metrics in Prometheus text exposition format.
 
-    Unauthenticated by design: the gateway is intended to bind to a local
-    interface and this endpoint exposes only aggregate counters (no request
-    content and no credentials).
+    No check here: the gateway is intended to bind to a local interface and
+    this endpoint exposes only aggregate counters (no request content and no
+    credentials). main.py adds an access dependency that keeps it open while
+    the team platform is off and limits it to the admin while it is on.
 
     Returns:
         A ``text/plain`` response with the Prometheus exposition body.

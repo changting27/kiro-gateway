@@ -24,12 +24,21 @@ Contains functions for handling validation errors and other exceptions
 in a JSON-serialization compatible format.
 """
 
-from typing import Any, List, Dict
+from typing import Any, List, Dict, Sequence
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from loguru import logger
+
+from kiro.platform.active import get_active_runtime
+
+# Paths of the platform JSON APIs, which use the {"error", "message"} shape.
+PLATFORM_API_PREFIX = "/api/"
+
+# Longest field path echoed in a platform validation message; extra field
+# names come from the caller.
+_MAX_FIELD_PATH_LENGTH = 64
 
 
 def sanitize_validation_errors(errors: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -64,6 +73,58 @@ def sanitize_validation_errors(errors: List[Dict[str, Any]]) -> List[Dict[str, A
     return sanitized
 
 
+def _field_path(loc: Sequence[Any]) -> str:
+    """
+    Name the field of a validation error without the "body" prefix.
+
+    Args:
+        loc: The error's location, e.g. ("body", "secret").
+
+    Returns:
+        Dotted field path such as "secret", or "body" for the body itself,
+        cut to _MAX_FIELD_PATH_LENGTH characters.
+    """
+    parts = [str(part) for part in loc]
+    if parts and parts[0] == "body":
+        parts = parts[1:]
+    return (".".join(parts) or "body")[:_MAX_FIELD_PATH_LENGTH]
+
+
+def _platform_validation_response(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """
+    Answer a validation error on a platform API without echoing input.
+
+    The body and the submitted values appear neither in the response nor in
+    the log (a mistyped admin secret must not reach the log), and the debug
+    log is not flushed. With the platform off the route is a plain 404.
+
+    Args:
+        request: The request.
+        exc: The validation error.
+
+    Returns:
+        400 {"error": "invalid_input", "message": "<field>: <reason>"} for the
+        first error, or 404 not_found when the platform is off.
+    """
+    if get_active_runtime() is None:
+        return JSONResponse({"error": "not_found", "message": "Not found."}, status_code=404)
+    errors = exc.errors()
+    summary = ", ".join(
+        f"{_field_path(error.get('loc', ()))} ({error.get('type', 'unknown')})" for error in errors
+    )
+    route = request.scope.get("route")
+    where = f"{request.method} {getattr(route, 'path', PLATFORM_API_PREFIX)}"
+    logger.warning(f"Invalid input to {where}: {summary or 'no details'}")
+    if not errors:
+        message = "body: Invalid request"
+    elif errors[0].get("type") == "json_invalid":
+        message = "body: Invalid JSON"
+    else:
+        first = errors[0]
+        message = f"{_field_path(first.get('loc', ()))}: {first.get('msg', 'Invalid value')}"
+    return JSONResponse({"error": "invalid_input", "message": message}, status_code=400)
+
+
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     """
     Pydantic validation error handler.
@@ -71,14 +132,19 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     Logs error details and returns an informative response.
     Correctly handles bytes objects in errors by converting them to strings.
     Also flushes debug logs for validation errors when DEBUG_MODE is enabled.
+    Platform API paths (PLATFORM_API_PREFIX) get a 400 in the platform error
+    shape instead, without the body or any submitted value.
     
     Args:
         request: FastAPI Request object
         exc: Validation exception from Pydantic
     
     Returns:
-        JSONResponse with error details and status 422
+        JSONResponse with error details and status 422, or the platform
+        response for platform API paths
     """
+    if str(request.url.path).startswith(PLATFORM_API_PREFIX):
+        return _platform_validation_response(request, exc)
     body = await request.body()
     body_str = body.decode("utf-8", errors="replace")
     

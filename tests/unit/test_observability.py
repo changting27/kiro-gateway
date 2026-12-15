@@ -709,3 +709,132 @@ class TestRequestCredits:
         assert "member=alice account=acc" in m.summary_line()
         assert m.to_dict()["member"] == "alice"
         assert "member=" not in _make_metrics().summary_line()
+
+
+# ==================================================================================================
+# /metrics access with the team platform
+# ==================================================================================================
+
+class TestMetricsAccess:
+    """GET /metrics through the application, with the platform off and on."""
+
+    @staticmethod
+    def _member_key(run_sync, runtime) -> str:
+        """Create a member and return its key."""
+
+        async def go() -> str:
+            member = await runtime.members.create_member(
+                "Alice", allowance_credits=10.0, concurrency=2, actor="admin"
+            )
+            return await runtime.members.issue_key(member.id, actor="admin")
+
+        return run_sync(go())
+
+    @staticmethod
+    def _assert_platform_error(response, status: int, code: str) -> None:
+        """The response is the platform error shape with this status and code."""
+        assert response.status_code == status
+        assert response.json()["error"] == code
+        assert set(response.json()) == {"error", "message"}
+
+    def test_platform_off_allows_anonymous(self, test_client):
+        """
+        What it does: GET /metrics without credentials while the platform is off.
+        Purpose: Unchanged behaviour: 200 with the exposition.
+        """
+        response = test_client.get("/metrics")
+
+        assert response.status_code == 200
+        assert "kiro_gateway_requests_total" in response.text
+
+    def test_platform_on_requires_admin(self, test_client, platform_runtime, run_sync):
+        """
+        What it does: GET /metrics anonymously, with a member key and with a wrong bearer.
+        Purpose: 401 login_required in the platform error shape.
+        """
+        key = self._member_key(run_sync, platform_runtime)
+
+        self._assert_platform_error(test_client.get("/metrics"), 401, "login_required")
+        for header in (f"Bearer {key}", "Bearer wrong-admin-secret-0001", "Bearer ", "Basic x"):
+            response = test_client.get("/metrics", headers={"Authorization": header})
+            self._assert_platform_error(response, 401, "login_required")
+
+    def test_platform_on_admin_secret_bearer(self, test_client, platform_runtime):
+        """
+        What it does: GET /metrics with Authorization: Bearer <admin secret>.
+        Purpose: Scrapers authenticate with the admin secret.
+        """
+        response = test_client.get(
+            "/metrics",
+            headers={"Authorization": f"Bearer {platform_runtime.settings.admin_secret}"},
+        )
+
+        assert response.status_code == 200
+        assert "kiro_gateway_requests_total" in response.text
+
+    def test_platform_on_admin_session(self, test_client, platform_runtime):
+        """
+        What it does: Signs in as the admin, then GET /metrics with the cookie.
+        Purpose: The admin session is enough.
+        """
+        login = test_client.post(
+            "/api/login/admin", json={"secret": platform_runtime.settings.admin_secret}
+        )
+        assert login.status_code == 200
+
+        assert test_client.get("/metrics").status_code == 200
+
+    def test_platform_on_member_session_forbidden(self, test_client, platform_runtime, run_sync):
+        """
+        What it does: Signs in as a member, then GET /metrics with the cookie.
+        Purpose: 403 admin_only.
+        """
+        key = self._member_key(run_sync, platform_runtime)
+        assert test_client.post("/api/login/member", json={"key": key}).status_code == 200
+
+        self._assert_platform_error(test_client.get("/metrics"), 403, "admin_only")
+
+    def test_platform_enabled_without_runtime_denies(self, test_client, monkeypatch):
+        """
+        What it does: GET /metrics with PLATFORM_ENABLED on but no active runtime.
+        Purpose: Fails closed (401), never falls back to open access.
+        """
+        import kiro.config
+
+        monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", True)
+
+        self._assert_platform_error(test_client.get("/metrics"), 401, "login_required")
+
+    def test_wrong_bearer_counts_as_failed_login(self, test_client, platform_runtime):
+        """
+        What it does: Sends five wrong admin-secret bearers, then the right one.
+        Purpose: /metrics is no faster oracle for the admin secret than the login page:
+                 the sixth try is 429 with Retry-After, and the login page is throttled too.
+        """
+        from kiro.platform.sessions import LOGIN_FAILURE_LIMIT
+
+        secret = platform_runtime.settings.admin_secret
+        for attempt in range(LOGIN_FAILURE_LIMIT):
+            response = test_client.get(
+                "/metrics", headers={"Authorization": f"Bearer wrong-secret-{attempt}"}
+            )
+            self._assert_platform_error(response, 401, "login_required")
+
+        throttled = test_client.get("/metrics", headers={"Authorization": f"Bearer {secret}"})
+        login = test_client.post("/api/login/admin", json={"secret": secret})
+
+        self._assert_platform_error(throttled, 429, "too_many_attempts")
+        assert int(throttled.headers["retry-after"]) >= 1
+        self._assert_platform_error(login, 429, "too_many_attempts")
+
+    def test_success_clears_failed_bearers(self, test_client, platform_runtime):
+        """
+        What it does: Four wrong bearers, one right one, four more wrong ones, then the right one.
+        Purpose: A correct admin secret clears the IP's failures.
+        """
+        secret = platform_runtime.settings.admin_secret
+        for _ in range(2):
+            for attempt in range(4):
+                test_client.get("/metrics", headers={"Authorization": f"Bearer wrong-{attempt}"})
+            ok = test_client.get("/metrics", headers={"Authorization": f"Bearer {secret}"})
+            assert ok.status_code == 200

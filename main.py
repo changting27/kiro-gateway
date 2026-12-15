@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import Dict, Optional, TextIO
 
 import httpx
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
@@ -91,7 +91,13 @@ from kiro.auth import KiroAuthManager
 from kiro.cache import ModelInfoCache
 from kiro.model_resolver import ModelResolver
 from kiro.account_manager import AccountManager
+from kiro.platform.routes_web import router as platform_web_router
 from kiro.platform.runtime import set_active_runtime, start_platform
+from kiro.platform.sessions import (
+    PlatformApiError,
+    platform_api_error_handler,
+    require_metrics_access,
+)
 from kiro.platform.settings import PlatformSettings, validate_platform_settings
 from kiro.platform.ticket import PlatformMiddleware
 from kiro.routes_openai import router as openai_router
@@ -674,6 +680,9 @@ app.add_middleware(ObservabilityMiddleware)
 # --- Validation Error Handler Registration ---
 app.add_exception_handler(RequestValidationError, validation_exception_handler)
 
+# Platform JSON APIs answer errors as {"error": code, "message": message}.
+app.add_exception_handler(PlatformApiError, platform_api_error_handler)
+
 
 # --- Route Registration ---
 # OpenAI-compatible API: /v1/models, /v1/chat/completions
@@ -682,8 +691,13 @@ app.include_router(openai_router)
 # Anthropic-compatible API: /v1/messages
 app.include_router(anthropic_router)
 
-# Observability: Prometheus metrics exposition at GET /metrics (unauthenticated).
-app.include_router(metrics_router)
+# Team account platform: web sign-in and session endpoints (404 while the
+# platform is off).
+app.include_router(platform_web_router)
+
+# Observability: Prometheus metrics exposition at GET /metrics. Open while the
+# platform is off; with it on, only the admin (session or admin-secret Bearer).
+app.include_router(metrics_router, dependencies=[Depends(require_metrics_access)])
 
 
 # --- Uvicorn log config ---

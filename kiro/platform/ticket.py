@@ -32,7 +32,7 @@ the endpoint would not be visible there.
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import anyio
 from loguru import logger
@@ -45,6 +45,7 @@ from kiro.observability import (
 )
 from kiro.platform.active import get_active_runtime
 from kiro.platform.allowance import positive_credits
+from kiro.platform.sessions import UI_PATH_PREFIXES, security_headers
 
 
 @dataclass
@@ -193,9 +194,26 @@ def _settle_outcome(status: Optional[int], *, cancelled: bool, completed: bool) 
     return outcome_from_status(status)
 
 
+def _with_security_headers(headers: Any) -> List[Tuple[bytes, bytes]]:
+    """
+    Replace any security headers the app set with the platform's values.
+
+    Args:
+        headers: The response's raw (name, value) header pairs.
+
+    Returns:
+        The headers without same-named entries, plus security_headers().
+    """
+    added = security_headers()
+    names = {name for name, _ in added}
+    kept = [(name, value) for name, value in headers or () if name.lower() not in names]
+    return kept + added
+
+
 class PlatformMiddleware:
     """
-    Pure-ASGI middleware that settles every admitted member request.
+    Pure-ASGI middleware that settles every admitted member request and adds
+    the security headers to web UI responses (paths under UI_PATH_PREFIXES).
 
     Install it inside ObservabilityMiddleware, so the request id and metrics
     record are bound when settle runs.
@@ -213,7 +231,8 @@ class PlatformMiddleware:
         Run one request with a ticket holder bound, then settle its ticket.
 
         Settle runs on completion, error, client disconnect and cancellation,
-        shielded so a cancellation cannot skip it.
+        shielded so a cancellation cannot skip it. Responses on UI paths get
+        the security headers; /v1 API responses never do.
 
         Args:
             scope: ASGI scope.
@@ -226,12 +245,16 @@ class PlatformMiddleware:
             return
 
         status: Optional[int] = None
+        ui_path = str(scope.get("path", "")).startswith(UI_PATH_PREFIXES)
 
         async def send_wrapper(message: Dict[str, Any]) -> None:
-            """Remember the first response status."""
+            """Remember the first response status; add UI security headers."""
             nonlocal status
-            if message.get("type") == "http.response.start" and status is None:
-                status = message.get("status")
+            if message.get("type") == "http.response.start":
+                if status is None:
+                    status = message.get("status")
+                if ui_path:
+                    message = {**message, "headers": _with_security_headers(message.get("headers"))}
             await send(message)
 
         cancelled = False

@@ -26,6 +26,7 @@ from kiro.platform.device_auth import DeviceFlowManager
 from kiro.platform.invites import InviteService
 from kiro.platform.members import MemberService, mark_key_used
 from kiro.platform.periods import next_reset_at, period_of
+from kiro.platform.sessions import LoginThrottle, SessionService
 from kiro.platform.settings import PlatformSettings
 from kiro.platform.store import PlatformStore, PlatformStoreError
 from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_tracking_available
@@ -85,6 +86,8 @@ class PlatformRuntime:
     invites: InviteService
     ledger: Ledger
     limiter: ConcurrencyLimiter
+    sessions: SessionService
+    throttle: LoginThrottle
     clock: Callable[[], float] = field(default=time.time)
     registry: Optional[AccountRegistry] = None
     device_flows: Optional[DeviceFlowManager] = None
@@ -125,6 +128,8 @@ class PlatformRuntime:
             invites=invites,
             ledger=ledger,
             limiter=ConcurrencyLimiter(),
+            sessions=SessionService(store, members, clock),
+            throttle=LoginThrottle(clock),
             clock=clock,
         )
 
