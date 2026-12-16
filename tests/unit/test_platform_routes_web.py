@@ -8,7 +8,10 @@ error shape, and the web pages and static files.
 
 import contextlib
 import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple
 from urllib.parse import unquote
@@ -1607,6 +1610,35 @@ class TestPages:
             assert response.headers["x-content-type-options"] == "nosniff"
 
 
+_NODE = shutil.which("node")
+_needs_node = pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
+
+
+def _run_common_js(tmp_path: Path, body: str, tz: str = "UTC") -> Any:
+    """
+    Run an ES module beside copies of common.js and strings.js in Node.js.
+
+    Args:
+        tmp_path: Scratch directory for the copies and the script.
+        body: Module code that imports from "./common.js" and prints one JSON value.
+        tz: Time zone of the script's local dates.
+
+    Returns:
+        The JSON value the script printed.
+    """
+    for name in ("common.js", "strings.js"):
+        shutil.copyfile(_STATIC_DIR / name, tmp_path / name)
+    (tmp_path / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+    script = tmp_path / "probe.js"
+    script.write_text(body, encoding="utf-8")
+    result = subprocess.run(
+        [_NODE, str(script)], capture_output=True, encoding="utf-8", timeout=60,
+        env={**os.environ, "TZ": tz}, cwd=str(tmp_path), check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
 _STRING_PATH_RE = re.compile(r"\bS((?:\.[A-Za-z_][A-Za-z0-9_]*)+)")
 _JOIN_PAGE_SECTIONS = ("join", "flow", "errors", "common")
 
@@ -1776,3 +1808,57 @@ class TestPagesEdgeCases:
 
         for text in _ADMIN_LOGIN_INVITE_COPY:
             assert text in everything, text
+
+
+# Paths a link or a redirect may use, and ones that would leave the origin:
+# "//host" and "/\host" are other hosts, and browsers drop tab and newline
+# from URLs, so "/\t/host" becomes "//host".
+_SAME_ORIGIN_PATHS = ("/me", "/me#accounts", "/admin?tab=1", "/join/abc")
+_OTHER_PATHS = (
+    "//evil.example.com", "/\\evil.example.com", "/\\/evil.example.com",
+    "/\t/evil.example.com", "/\n/evil.example.com", "/x\u0000", "/x\u001f", "/x\u007f",
+    "https://example.com/", "me", "", "data:text/html,x",
+)
+
+
+@_needs_node
+class TestScriptHelpers:
+    """The shared helpers of common.js, run in Node.js."""
+
+    def test_one_same_origin_path_rule(self, tmp_path) -> None:
+        """
+        What it does: Runs samePath, safeNext and safeHref on local and foreign paths.
+        Purpose: One rule decides what a same-origin path is: safeNext returns
+                 only those, and safeHref links only those, fragments and https URLs.
+        """
+        cases = list(_SAME_ORIGIN_PATHS + _OTHER_PATHS) + ["#top"]
+
+        results = _run_common_js(tmp_path, (
+            'import { safeHref, safeNext, samePath } from "./common.js";\n'
+            f"const cases = {json.dumps(cases)};\n"
+            "console.log(JSON.stringify(cases.map((c) => [samePath(c), safeNext(c), safeHref(c)])));\n"
+        ))
+
+        verdicts = dict(zip(cases, results))
+        for path in _SAME_ORIGIN_PATHS:
+            assert verdicts[path] == [True, path, path], path
+        for path in _OTHER_PATHS:
+            assert verdicts[path][:2] == [False, None], repr(path)
+        assert verdicts["https://example.com/"][2] == "https://example.com/"
+        assert verdicts["#top"] == [False, None, "#top"]
+        for path in _OTHER_PATHS:
+            if path != "https://example.com/":
+                assert verdicts[path][2] is None, repr(path)
+
+    def test_join_page_uses_the_shared_rule(self) -> None:
+        """
+        What it does: Reads every script.
+        Purpose: The join page checks the next link with safeNext, and only
+                 common.js's samePath tests for "//" itself.
+        """
+        join = (_STATIC_DIR / "join.js").read_text(encoding="utf-8")
+
+        assert re.search(r"safeNext\(flow\.next\)", join)
+        for path in _STATIC_DIR.glob("*.js"):
+            count = path.read_text(encoding="utf-8").count('startsWith("//")')
+            assert count == (1 if path.name == "common.js" else 0), path.name

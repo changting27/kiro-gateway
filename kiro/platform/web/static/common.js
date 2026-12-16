@@ -38,10 +38,20 @@ export function uid(prefix) {
   return `${prefix}-${uidCounter}`;
 }
 
+/**
+ * The one rule for a same-origin path: it starts with a single "/" and holds
+ * no backslash ("/\\host" is another host) and no control character (browsers
+ * drop tab and newline, so "/\t/host" would become "//host").
+ */
+export function samePath(value) {
+  return typeof value === "string" && value.startsWith("/") && !value.startsWith("//")
+    && !value.includes("\\") && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
 /** Only same-origin paths, fragments and https URLs may become links. */
-function safeHref(value) {
+export function safeHref(value) {
   const text = String(value);
-  if (text.startsWith("#") || (text.startsWith("/") && !text.startsWith("//"))) return text;
+  if (text.startsWith("#") || samePath(text)) return text;
   return /^https:\/\/[^\s]+$/i.test(text) ? text : null;
 }
 
@@ -129,11 +139,9 @@ export function loginUrl(next) {
   return safe ? `/login?next=${encodeURIComponent(safe)}` : "/login";
 }
 
-/** Accept only same-origin paths ("/x", never "//host" or "/\\host"). */
+/** The path itself when it is a same-origin path (samePath), else null. */
 export function safeNext(next) {
-  if (typeof next !== "string" || !next.startsWith("/") || next.startsWith("//")) return null;
-  if (next.includes("\\") || /[\u0000-\u001f]/.test(next)) return null;
-  return next;
+  return samePath(next) ? next : null;
 }
 
 /** On a page that needs a session, a login_required error goes to the login page. */

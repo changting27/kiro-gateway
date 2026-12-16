@@ -3,7 +3,7 @@
 // shows no account name, sharing rules or dates (decision 7).
 import { S } from "./strings.js";
 import {
-  ApiError, api, clear, deviceFlowPanel, el, field, fmt, setCsrfToken,
+  ApiError, api, clear, deviceFlowPanel, el, field, fmt, safeNext, setCsrfToken,
 } from "./common.js";
 
 const PREFIX = "/join/";
@@ -71,7 +71,7 @@ function showWrongMember() {
 }
 
 function showDone(flow) {
-  const next = typeof flow.next === "string" && flow.next.startsWith("/") && !flow.next.startsWith("//") ? flow.next : DEFAULT_NEXT;
+  const next = safeNext(flow.next) || DEFAULT_NEXT;
   card(steps(3), el("div", { class: "check-mark", "aria-hidden": "true" }), title(S.join.step3Title),
     el("p", { class: "lead" }, S.join.step3Text),
     el("a", { class: "btn primary wide", href: next }, S.join.openAccounts));
