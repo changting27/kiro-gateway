@@ -439,9 +439,12 @@ async def _attach_platform_pool(
     platform_runtime: Optional[PlatformRuntime], manager: AccountManager
 ) -> None:
     """
-    With the platform on, let the account registry decide the pool and start maintenance.
+    With the platform on, let the account registry decide the pool, sweep the
+    gateway's accounts directory and start maintenance.
 
-    Runs after load_credentials() and before state.json is applied.
+    Runs after load_credentials() and before state.json is applied. The sweep
+    deletes account directories no live row references and stale temporary
+    token files; no device login can be writing yet.
 
     Args:
         platform_runtime: The active runtime, or None (platform off: nothing happens).
@@ -450,6 +453,8 @@ async def _attach_platform_pool(
     if platform_runtime is None:
         return
     await platform_runtime.attach_pool(manager)
+    if platform_runtime.registry is not None:
+        await platform_runtime.registry.sweep_accounts_dir()
     # Daily maintenance: DB snapshot, usage purge, web-session purge
     platform_runtime.start_maintenance()
 

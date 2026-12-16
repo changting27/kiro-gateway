@@ -1658,6 +1658,76 @@ class TestLifespanPlatform:
         ]
 
     @pytest.mark.asyncio
+    async def test_startup_sweep_runs_after_attach_pool_before_initialization(
+        self, tmp_path, monkeypatch
+    ):
+        """
+        What it does: Starts the platform with a leftover account directory (32 hex
+        characters, no row) under <data_dir>/accounts/, recording the startup order.
+        Purpose: The registry's sweep runs once, after attach_pool and before state.json
+        is applied and accounts are initialized, and the leftover is gone while serving.
+        """
+        from kiro.platform.accounts import AccountRegistry
+        from kiro.platform.runtime import PlatformRuntime
+
+        data_dir = self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        leftover = data_dir / "accounts" / ("0" * 32)
+        leftover.mkdir(parents=True)
+        (leftover / "data.sqlite3").write_bytes(b"left by a removal")
+        calls = []
+        real_attach = PlatformRuntime.attach_pool
+        real_sweep = AccountRegistry.sweep_accounts_dir
+
+        async def attach(runtime, manager):
+            await real_attach(runtime, manager)
+            calls.append("attach_pool")
+
+        async def sweep(registry):
+            calls.append("sweep")
+            return await real_sweep(registry)
+
+        class Recording(_PlatformMockAccountManager):
+            async def load_state(self):
+                calls.append("load_state")
+
+            async def _initialize_account(self, account_id):
+                calls.append("initialize")
+                return True
+
+        monkeypatch.setattr(PlatformRuntime, "attach_pool", attach)
+        monkeypatch.setattr(AccountRegistry, "sweep_accounts_dir", sweep)
+        with patch("main.AccountManager", Recording):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    assert not leftover.exists()
+
+        assert calls == ["attach_pool", "sweep", "load_state", "initialize"]
+
+    @pytest.mark.asyncio
+    async def test_platform_off_runs_no_sweep(self, tmp_path, monkeypatch):
+        """
+        What it does: Starts with the platform off and an accounts directory under the
+        (unused) platform data directory.
+        Purpose: Nothing there is swept: the leftover directory is untouched.
+        """
+        data_dir = self._patch(monkeypatch, tmp_path, platform=False, account_system=True)
+        leftover = data_dir / "accounts" / ("0" * 32)
+        leftover.mkdir(parents=True)
+
+        with patch("main.AccountManager", _PlatformMockAccountManager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    pass
+
+        assert leftover.is_dir()
+
+    @pytest.mark.asyncio
     async def test_maintenance_runs_during_a_real_lifespan(self, tmp_path, monkeypatch):
         """
         What it does: Runs a platform lifespan with the real maintenance task.
