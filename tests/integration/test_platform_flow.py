@@ -30,7 +30,7 @@ import math
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Dict, List, Optional, Tuple, Type
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -42,6 +42,16 @@ from kiro.platform.accounts import AccountRecord
 from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.ticket import current_ticket
 from kiro.usage_limits import UsageSnapshot
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
+
+    from kiro.account_manager import AccountManager
+    from kiro.platform.members import Member
+    from kiro.platform.runtime import PlatformRuntime
+
+# The run_sync fixture: runs a coroutine to completion and returns its result
+RunSync = Callable[[Coroutine[Any, Any, Any]], Any]
 
 _SURFACES = [
     (
@@ -122,10 +132,20 @@ def _headers(api_key: str) -> Dict[str, str]:
 
 
 def _member_key(
-    runtime, run_sync, *, allowance: Optional[float] = 10.0, concurrency: int = 3
-) -> Tuple[Any, str]:
+    runtime: "PlatformRuntime",
+    run_sync: RunSync,
+    *,
+    allowance: Optional[float] = 10.0,
+    concurrency: int = 3,
+) -> Tuple["Member", str]:
     """
-    Create a member and issue its key.
+    Create a member named Alice and issue its key.
+
+    Args:
+        runtime: The active runtime.
+        run_sync: The run_sync fixture.
+        allowance: Monthly allowance, or None for unlimited.
+        concurrency: Concurrency limit.
 
     Returns:
         (member, plaintext key).
@@ -172,6 +192,7 @@ def test_member_request_debits_metered_credits(
     upstream = kiro_upstream([b'{"content":"Hello"}', b'{"usage":1.5}'])
 
     def call() -> Any:
+        """Send the request once against the scripted upstream."""
         with mock_kiro_transport(upstream) as transport:
             response = test_client.post(endpoint, headers=_headers(key), json=body)
         assert transport.send.await_count == 1
@@ -273,6 +294,7 @@ def test_concurrency_limit_returns_429(
     app = test_client.app
 
     async def scenario() -> None:
+        """Hold the only slot, get the 429, free the slot, then succeed."""
         first_task = asyncio.ensure_future(app(calls[0].scope, calls[0].receive, calls[0].send))
         await asyncio.wait_for(first.stalled.wait(), TEST_TIMEOUT_SECONDS)
         await asyncio.wait_for(
@@ -329,6 +351,7 @@ def test_cancelled_stream_debits_metered_credits_and_releases_slot(
     streaming = body["stream"]
 
     async def scenario() -> None:
+        """Wait for the metered stall, then disconnect the client."""
         app_task = asyncio.ensure_future(app(call.scope, call.receive, call.send))
         if streaming:
             await asyncio.wait_for(call.body_received.wait(), TEST_TIMEOUT_SECONDS)
@@ -501,6 +524,7 @@ def test_native_web_search_member_request_is_recorded(
     seen: List[Tuple[int, bool]] = []
 
     async def handle(*args: Any, **kwargs: Any) -> JSONResponse:
+        """Record the slot count and ticket the MCP call runs with."""
         ticket = current_ticket()
         seen.append((platform_runtime.limiter.in_flight(member.id), ticket is not None))
         return JSONResponse({"ok": True})
@@ -582,9 +606,16 @@ def test_native_web_search_stream_holds_the_slot_until_the_body_ends(
 # =============================================================================
 
 
-def _attach(test_client, runtime, manager) -> List[AccountRecord]:
+def _attach(
+    test_client: "TestClient", runtime: "PlatformRuntime", manager: "AccountManager"
+) -> List[AccountRecord]:
     """
     Attach the registry on the app's event loop, as the lifespan does.
+
+    Args:
+        test_client: The running TestClient.
+        runtime: The active runtime.
+        manager: The two-account pool.
 
     Returns:
         The imported records in pool order (A, B).
@@ -595,13 +626,35 @@ def _attach(test_client, runtime, manager) -> List[AccountRecord]:
     return records
 
 
-def _call(test_client, method, *args: Any, **kwargs: Any) -> Any:
-    """Run a registry coroutine method on the app's event loop."""
+def _call(
+    test_client: "TestClient",
+    method: Callable[..., Coroutine[Any, Any, Any]],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """
+    Run a registry coroutine method on the app's event loop.
+
+    Args:
+        test_client: The running TestClient.
+        method: The coroutine function to run.
+        *args: Its positional arguments.
+        **kwargs: Its keyword arguments.
+
+    Returns:
+        What the coroutine returned.
+    """
     return test_client.portal.call(functools.partial(method, *args, **kwargs))
 
 
 def _usage_snapshot(overage_enabled: bool) -> UsageSnapshot:
-    """A usage snapshot with headroom and the given Kiro-side overage flag."""
+    """
+    Args:
+        overage_enabled: Kiro-side overage flag.
+
+    Returns:
+        A usage snapshot with headroom and the given overage flag.
+    """
     return UsageSnapshot(
         current_usage=10.0, usage_limit=1000.0, overage_cap=500.0,
         overage_enabled=overage_enabled, next_reset_at=time.time() + 10 * 86400,
@@ -609,8 +662,15 @@ def _usage_snapshot(overage_enabled: bool) -> UsageSnapshot:
     )
 
 
-def _served_by(manager, account_ids: List[str]) -> List[int]:
-    """Successful request counts of the pool accounts, in pool order."""
+def _served_by(manager: "AccountManager", account_ids: List[str]) -> List[int]:
+    """
+    Args:
+        manager: The pool.
+        account_ids: Account ids in pool order.
+
+    Returns:
+        Successful request counts of the accounts, in that order.
+    """
     return [manager._accounts[a].stats.successful_requests for a in account_ids]
 
 
@@ -811,6 +871,7 @@ def test_invalid_grant_marks_account_and_fails_over(
     )
 
     async def drain() -> None:
+        """Wait until the auth-failure listener's tasks finished."""
         while platform_runtime.pending_auth_tasks():
             await asyncio.sleep(0)
 
@@ -911,8 +972,14 @@ _QUOTA_BODY = (
 _QUOTA_RESET_IN_SECONDS = 7 * 86400
 
 
-def _quota_upstream(kiro_upstream) -> Any:
-    """A Kiro answer with the quota 400."""
+def _quota_upstream(kiro_upstream: Type[Any]) -> Any:
+    """
+    Args:
+        kiro_upstream: The kiro_upstream fixture (the scripted response class).
+
+    Returns:
+        A scripted Kiro answer with the quota 400.
+    """
     upstream = kiro_upstream([])
     upstream.response.status_code = 400
     upstream.response.headers = {"content-type": "application/json"}

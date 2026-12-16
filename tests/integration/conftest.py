@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from kiro.account_manager import AccountManager
 from kiro.http_client import KiroHttpClient
@@ -53,7 +54,7 @@ def _mock_auth_manager(name: str) -> Mock:
 
 
 @contextmanager
-def _two_account_pool(app, tmp_path: Path) -> Iterator[Tuple[AccountManager, List[str]]]:
+def _two_account_pool(app: FastAPI, tmp_path: Path) -> Iterator[Tuple[AccountManager, List[str]]]:
     """Install a real two-account AccountManager on the app for one test.
 
     Credentials and state live under ``tmp_path``. Each account gets mocked
