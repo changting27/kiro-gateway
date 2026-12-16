@@ -26,7 +26,7 @@ from kiro.platform.allowance import ConcurrencyLimiter, Ledger, format_credits, 
 from kiro.platform.api_auth import current_api_caller
 from kiro.platform.device_auth import DeviceFlowManager
 from kiro.platform.invites import InviteService
-from kiro.platform.members import MemberService, mark_key_used
+from kiro.platform.members import MAX_CONCURRENCY, MemberService, mark_key_used
 from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.sessions import LoginThrottle, SessionService
 from kiro.platform.settings import PlatformSettings
@@ -144,9 +144,9 @@ class PlatformRuntime:
         try:
             members = await MemberService.create(store, clock)
             invites = InviteService(store, clock)
-            await members.ensure_bootstrap_admin(
-                settings.proxy_api_key, settings.default_concurrency
-            )
+            # The migrated PROXY_API_KEY often serves several clients at once,
+            # so the bootstrap admin gets the highest limit, not the member default
+            await members.ensure_bootstrap_admin(settings.proxy_api_key, MAX_CONCURRENCY)
             ledger = await Ledger.create(store, clock)
             sessions = SessionService(store, members, clock)
             await sessions.sign_out_admins_on_secret_change(

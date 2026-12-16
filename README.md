@@ -419,7 +419,7 @@ Startup fails with a message when `ACCOUNT_SYSTEM` is off, when the admin secret
 ### First Sign-In
 
 1. Open `http://127.0.0.1:8000/admin` and sign in with `PLATFORM_ADMIN_SECRET`.
-2. Your existing `PROXY_API_KEY` is kept as the admin member's own API key, so current clients keep working.
+2. Your existing `PROXY_API_KEY` is kept as the admin member's own API key, so current clients keep working. The admin member gets the highest concurrency limit, 64; new members start at `PLATFORM_DEFAULT_CONCURRENCY` (default `24`).
 3. A member who signs in with a key gets the member pages only. The admin pages always need the admin secret.
 
 With the platform on, `credentials.json` is imported once, on the first start. After that the platform database is the source of truth: later edits to `credentials.json` are ignored, and the gateway logs an INFO line saying so. Manage accounts on the admin page. The gateway may start with no accounts so you can add the first one there; it logs a WARNING until you do.
@@ -459,7 +459,7 @@ A member's request can be rejected with HTTP 429 for two different reasons, plus
 | 429 message | Cause | `Retry-After` |
 |-------------|-------|---------------|
 | `Monthly credit allowance used up (...)` | The member used the allowance plus any extra credits | Seconds until the next reset |
-| `Too many concurrent requests for this key (limit N)` | The member is at their concurrency limit (default `PLATFORM_DEFAULT_CONCURRENCY=3`) | `1` |
+| `Too many concurrent requests for this key (limit N)` | The member is at their concurrency limit (default `PLATFORM_DEFAULT_CONCURRENCY=24`) | `1` |
 | All accounts quota-limited or unavailable | The pool is out of accounts | Time of the earliest recovery |
 
 The gateway never changes request content; it only admits or rejects.
@@ -476,6 +476,10 @@ Team mode is on when `PLATFORM_TEAM_MODE=true`, when `PLATFORM_ALLOW_PLAIN_HTTP=
 To use the platform on one machine only, with no proxy, set `SERVER_HOST=127.0.0.1` and leave `PLATFORM_ALLOW_PLAIN_HTTP` off.
 
 Debug logging writes request bodies to disk, so in team mode it is off on every start whatever `DEBUG_MODE` says (a WARNING notes that it was ignored). The admin can switch it on in Settings; that lasts until the next restart, and a red banner shows while it is on.
+
+### Upgrade Notes
+
+- The default `PLATFORM_DEFAULT_CONCURRENCY` is now `24` (it was `3`), and a new install creates the admin member with a limit of 64. Members that already exist keep their limit, including an admin member created with `3` by an earlier version. Raise it on the Members page.
 
 ### Where Data Lives
 

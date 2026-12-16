@@ -29,6 +29,7 @@ from kiro.account_manager import QUOTA_EXHAUSTED, AccountManager
 from kiro.platform.audit import list_audit, record_audit
 from kiro.platform.device_auth import DeviceFlowManager, OidcClient
 from kiro.platform.invites import INVITE_TTL_SECONDS, redeem_member_invite
+from kiro.platform.members import MAX_CONCURRENCY
 from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.routes_admin import router as admin_router
 from kiro.platform.sessions import CSRF_HEADER, require_admin, require_admin_write
@@ -1563,8 +1564,23 @@ class TestOverviewAuditSettings:
         assert off == {
             "debug_logging": False, "data_dir": str(env.runtime.settings.data_dir),
             "version": config.APP_VERSION, "team_mode": False, "tls": False,
+            "default_concurrency": env.runtime.settings.default_concurrency,
         }
         assert on["debug_logging"] is True
+        assert on["default_concurrency"] == 24
+
+    def test_bootstrap_admin_gets_max_concurrency(self, admin_session) -> None:
+        """
+        What it does: Lists members of a fresh runtime (only the migrated PROXY_API_KEY admin).
+        Purpose: Owner decision: the bootstrap admin is created with MAX_CONCURRENCY (64),
+        not the member default (24), so existing PROXY_API_KEY clients are not throttled.
+        """
+        env = admin_session
+        items = env.get("/members").json()["items"]
+
+        (admin,) = [item for item in items if item["role"] == "admin"]
+        assert admin["concurrency"] == MAX_CONCURRENCY == 64
+        assert env.runtime.settings.default_concurrency == 24
 
     def test_settings_reports_tls_and_effective_team_mode(
         self, clean_app, platform_runtime, test_client, monkeypatch
@@ -1609,6 +1625,7 @@ class TestOverviewAuditSettings:
         assert on.json() == {
             "debug_logging": True, "data_dir": str(env.runtime.settings.data_dir),
             "version": config.APP_VERSION, "team_mode": False, "tls": False,
+            "default_concurrency": 24,
         }
         assert (on_mode, overview_on) == ("errors", True)
         assert off.status_code == 200 and off.json()["debug_logging"] is False

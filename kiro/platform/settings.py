@@ -113,7 +113,7 @@ class PlatformSettings:
             profile_arn="arn:aws:codewhisperer:us-east-1:111122223333:profile/EXAMPLE",
             team_mode=False,
             allow_plain_http=False,
-            default_concurrency=3,
+            default_concurrency=24,
             usage_retention_days=90,
             snapshot_keep=7,
         )

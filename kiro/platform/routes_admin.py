@@ -494,7 +494,8 @@ def _settings_view(runtime: PlatformRuntime, request: Request) -> Dict[str, Any]
 
     Returns:
         The settings object of the admin API; team_mode is the effective value
-        (PLATFORM_TEAM_MODE or a non-loopback bind address).
+        (team_mode_active()); default_concurrency is PLATFORM_DEFAULT_CONCURRENCY,
+        which the new-member form starts with.
     """
     return {
         "debug_logging": _debug_logging(runtime),
@@ -502,6 +503,7 @@ def _settings_view(runtime: PlatformRuntime, request: Request) -> Dict[str, Any]
         "version": config.APP_VERSION,
         "team_mode": runtime.debug_mode.team_mode,
         "tls": is_secure_request(request, runtime.settings),
+        "default_concurrency": runtime.settings.default_concurrency,
     }
 
 
@@ -1133,7 +1135,8 @@ async def get_settings(
         runtime: The platform runtime.
 
     Returns:
-        {"debug_logging", "data_dir", "version", "team_mode", "tls"}.
+        {"debug_logging", "data_dir", "version", "team_mode", "tls",
+        "default_concurrency"}.
     """
     return _settings_view(runtime, request)
 

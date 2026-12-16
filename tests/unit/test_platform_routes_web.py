@@ -1154,6 +1154,21 @@ class TestPages:
             for api in _HTML_INJECTION_APIS:
                 assert api not in text, f"{path.name} uses {api}"
 
+    def test_admin_new_member_form_uses_the_configured_default_concurrency(self) -> None:
+        """
+        What it does: Reads admin.js.
+        Purpose: Ruling R40: the new-member form takes its concurrency from
+        GET /api/admin/settings (default_concurrency) and falls back to 24, the
+        PLATFORM_DEFAULT_CONCURRENCY default, only when that request fails; no other
+        default is hard-coded.
+        """
+        text = (_STATIC_DIR / "admin.js").read_text(encoding="utf-8")
+
+        assert re.search(r"DEFAULT_CONCURRENCY\s*=\s*3\b", text) is None
+        assert re.search(r"FALLBACK_DEFAULT_CONCURRENCY\s*=\s*24;", text)
+        assert re.search(r"\.default_concurrency\b", text)
+        assert re.search(r"\bDEFAULT_CONCURRENCY\b", text) is None
+
     def test_strings_cover_approved_copy(self) -> None:
         """
         What it does: Parses strings.js and looks for the approved sentences.

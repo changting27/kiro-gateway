@@ -1000,7 +1000,7 @@ PLATFORM_ALLOW_PLAIN_HTTP: bool = os.getenv(
 
 # Concurrent requests allowed per member unless the member overrides it
 PLATFORM_DEFAULT_CONCURRENCY: int = max(
-    1, int(os.getenv("PLATFORM_DEFAULT_CONCURRENCY", "3"))
+    1, int(os.getenv("PLATFORM_DEFAULT_CONCURRENCY", "24"))
 )
 
 # Days of per-request usage rows to keep

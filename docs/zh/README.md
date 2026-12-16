@@ -399,7 +399,7 @@ PROXY_API_KEY="your-own-gateway-password"
 ### 首次登录
 
 1. 打开 `http://127.0.0.1:8000/admin`，用 `PLATFORM_ADMIN_SECRET` 登录。
-2. 您原有的 `PROXY_API_KEY` 会保留，成为管理员成员自己的 API 密钥，现有客户端无需改动。
+2. 您原有的 `PROXY_API_KEY` 会保留，成为管理员成员自己的 API 密钥，现有客户端无需改动。管理员成员的并发上限是最高值 64；新成员默认使用 `PLATFORM_DEFAULT_CONCURRENCY`（默认 `24`）。
 3. 用密钥登录的成员只能看到成员页面。管理员页面始终需要管理员密钥。
 
 开启平台后，`credentials.json` 只在第一次启动时导入一次。此后以平台数据库为准：之后对 `credentials.json` 的修改会被忽略，网关会输出一行 INFO 日志说明这一点。账户请在管理员页面管理。网关允许在没有任何账户时启动，方便您在页面上添加第一个账户；添加之前会持续输出 WARNING。
@@ -439,7 +439,7 @@ PROXY_API_KEY="your-own-gateway-password"
 | 429 消息 | 原因 | `Retry-After` |
 |----------|------|---------------|
 | `Monthly credit allowance used up (...)` | 成员已用完额度和追加额度 | 距下次重置的秒数 |
-| `Too many concurrent requests for this key (limit N)` | 成员达到并发上限（默认 `PLATFORM_DEFAULT_CONCURRENCY=3`） | `1` |
+| `Too many concurrent requests for this key (limit N)` | 成员达到并发上限（默认 `PLATFORM_DEFAULT_CONCURRENCY=24`） | `1` |
 | 所有账户都受配额限制或不可用 | 账户池没有可用账户 | 最早恢复的时间 |
 
 网关不会修改请求内容，只负责放行或拒绝。
@@ -456,6 +456,10 @@ PROXY_API_KEY="your-own-gateway-password"
 只在本机使用平台、前面没有代理时，设置 `SERVER_HOST=127.0.0.1`，并保持 `PLATFORM_ALLOW_PLAIN_HTTP` 关闭。
 
 调试日志会把请求体写到磁盘，所以团队模式下每次启动都是关闭的，不管 `DEBUG_MODE` 写了什么（会有一条 WARNING 说明已忽略）。管理员可以在"设置"里打开它，到下次重启为止，打开期间页面顶部会显示红色横幅。
+
+### 升级说明
+
+- `PLATFORM_DEFAULT_CONCURRENCY` 的默认值改为 `24`（原来是 `3`），新安装时创建的管理员成员并发上限为 64。已有成员保持原来的上限，包括旧版本以 `3` 创建的管理员成员。如需调高，请在"成员"页面修改。
 
 ### 数据存放位置
 

@@ -11,7 +11,8 @@ import {
 
 const PAGE_SIZE = 50;
 const MAX_CONCURRENCY = 64;
-const DEFAULT_CONCURRENCY = 3;
+// Used only when GET /api/admin/settings fails; the PLATFORM_DEFAULT_CONCURRENCY default
+const FALLBACK_DEFAULT_CONCURRENCY = 24;
 const GATEWAY_SOURCES = new Set(["admin_login", "owner_login"]);
 const STATUS_DOTS = {
   healthy: "green", blocked: "orange", overage_unknown: "orange", exhausted: "red",
@@ -396,13 +397,16 @@ function allowanceInputs(current) {
   return { nodes, value };
 }
 
-/** Name, allowance and concurrency fields; read() validates them. */
-function memberFields(member) {
+/**
+ * Name, allowance and concurrency fields; read() validates them.
+ * A new member (member null) starts with defaultConcurrency.
+ */
+function memberFields(member, defaultConcurrency) {
   const name = el("input", { type: "text", value: member ? member.name : "", maxlength: 64, autocomplete: "off" });
   const allowance = allowanceInputs(member ? member.allowance : null);
   const concurrency = el("input", {
     type: "number", min: 1, max: MAX_CONCURRENCY, step: 1, inputmode: "numeric",
-    value: String(member ? member.concurrency : DEFAULT_CONCURRENCY),
+    value: String(member ? member.concurrency : defaultConcurrency),
   });
   const read = () => {
     const nameValue = name.value.trim();
@@ -420,9 +424,9 @@ function memberFields(member) {
   };
 }
 
-function openCreateMember() {
+function openCreateMember(defaultConcurrency) {
   const { body, close } = sheet(S.admin.members.createTitle);
-  const fields = memberFields(null);
+  const fields = memberFields(null, defaultConcurrency);
   const form = inlineForm(fields.nodes, S.admin.members.add, async () => {
     const parsed = fields.read();
     if (parsed.error) return parsed.error;
@@ -516,9 +520,21 @@ function memberPanel(member) {
   return [el("div", { class: "actions" }, ...actions), formArea, slot, result];
 }
 
+/** PLATFORM_DEFAULT_CONCURRENCY from the settings API, or the fallback when that fails. */
+async function defaultConcurrency() {
+  try {
+    const settings = await api("/api/admin/settings", { quiet: true });
+    const value = settings ? settings.default_concurrency : null;
+    return Number.isInteger(value) && value >= 1 && value <= MAX_CONCURRENCY ? value : FALLBACK_DEFAULT_CONCURRENCY;
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    return FALLBACK_DEFAULT_CONCURRENCY;
+  }
+}
+
 async function membersSection() {
-  const members = await api("/api/admin/members");
-  const add = button(S.admin.members.add, { kind: "primary", onClick: openCreateMember });
+  const [members, newMemberConcurrency] = await Promise.all([api("/api/admin/members"), defaultConcurrency()]);
+  const add = button(S.admin.members.add, { kind: "primary", onClick: () => openCreateMember(newMemberConcurrency) });
   const rows = members.items.length
     ? members.items.map((member) => detailsRow(`member-${member.id}`, memberSummary(member), memberPanel(member)))
     : [emptyRow(S.admin.members.empty)];

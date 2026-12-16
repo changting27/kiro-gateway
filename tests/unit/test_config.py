@@ -1742,7 +1742,7 @@ class TestPlatformConfig:
         cfg = self._reload(monkeypatch, tmp_path)
 
         assert cfg.PLATFORM_ENABLED is False
-        assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 3
+        assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 24
         assert cfg.PLATFORM_USAGE_RETENTION_DAYS == 90
         assert cfg.PLATFORM_SNAPSHOT_KEEP == 7
         assert cfg.SSL_CERTFILE == ""

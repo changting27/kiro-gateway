@@ -34,6 +34,7 @@ class TestPlatformSettingsSuccess:
 
         assert settings.data_dir == tmp_path
         assert settings.device_login_configured is True
+        assert settings.default_concurrency == 24  # the PLATFORM_DEFAULT_CONCURRENCY default
         assert settings.proxy_api_key == "test_proxy_key_12345"
 
     def test_for_tests_applies_overrides(self, tmp_path) -> None:
