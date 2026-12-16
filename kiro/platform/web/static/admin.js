@@ -81,6 +81,14 @@ function parseConcurrency(text) {
 
 // --- Account status ---
 
+/** GET /api/admin/accounts for a section that still works without it (no pool: no items, no toast). */
+function quietAccounts() {
+  return api("/api/admin/accounts", { quiet: true }).catch((error) => {
+    if (!(error instanceof ApiError)) throw error;
+    return { items: [] };
+  });
+}
+
 function accountName(item) {
   return item.name || S.admin.accounts.unnamed;
 }
@@ -127,10 +135,7 @@ async function overviewSection() {
   const [overview, settings, accounts] = await Promise.all([
     api("/api/admin/overview"),
     api("/api/admin/settings"),
-    api("/api/admin/accounts", { quiet: true }).catch((error) => {
-      if (!(error instanceof ApiError)) throw error;
-      return { items: [] };
-    }),
+    quietAccounts(),
   ]);
   const tile = (label, value) => el("div", { class: "tile" },
     el("span", { class: "tile-label" }, label), el("b", { class: "tile-value" }, value));
@@ -573,12 +578,8 @@ function pagedGroup(header, firstItems, toRow, load, cursorOf, emptyText) {
 
 async function usageSection() {
   const query = usagePeriod ? `?period=${encodeURIComponent(usagePeriod)}` : "";
-  const [usage, accounts, recent] = await Promise.all([
+  const [usage, recent] = await Promise.all([
     api(`/api/admin/usage${query}`),
-    api("/api/admin/accounts", { quiet: true }).catch((error) => {
-      if (!(error instanceof ApiError)) throw error;
-      return { items: [] };
-    }),
     api(`/api/admin/usage/recent?limit=${PAGE_SIZE}`),
   ]);
   if (!periodChoices) periodChoices = recentPeriods(usage.period, 3);
@@ -588,13 +589,12 @@ async function usageSection() {
     usagePeriod = select.value;
     refresh();
   });
-  const live = new Map(accounts.items.map((item) => [item.id, item]));
   const members = usage.members.filter((item) => item.requests > 0 || item.credits > 0);
   const memberRows = members.length ? members.map((item) => row(el("span", { class: "title" }, item.name),
     el("span", { class: "row-side num" }, fmt(S.admin.usage.memberTotal, { n: item.requests, credits: formatCredits(item.credits) }))))
     : [emptyRow(S.admin.usage.empty)];
   const accountRows = usage.accounts.length ? usage.accounts.map((item) => row(
-    el("span", { class: "title" }, live.has(item.id) ? accountName(live.get(item.id)) : fmt(S.admin.usage.removedAccount, { id: item.id })),
+    el("span", { class: "title" }, item.removed ? fmt(S.admin.usage.removedAccount, { id: item.id }) : accountName(item)),
     el("span", { class: "row-side num" }, fmt(S.common.credits, { n: formatCredits(item.credits) }))))
     : [emptyRow(S.admin.usage.empty)];
   return {
@@ -641,10 +641,7 @@ async function auditSection() {
   const [audit, members, accounts] = await Promise.all([
     api(`/api/admin/audit?limit=${PAGE_SIZE}`),
     api("/api/admin/members"),
-    api("/api/admin/accounts", { quiet: true }).catch((error) => {
-      if (!(error instanceof ApiError)) throw error;
-      return { items: [] };
-    }),
+    quietAccounts(),
   ]);
   const names = {
     members: new Map(members.items.map((member) => [member.id, member.name])),

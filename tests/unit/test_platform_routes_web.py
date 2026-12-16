@@ -2482,3 +2482,63 @@ console.log(JSON.stringify(states));
             [None, 100],
             ["", True, True],
         ]
+
+    def test_usage_marks_removed_accounts_by_the_server_flag(self, tmp_path) -> None:
+        """
+        What it does: Opens 用量 with three account totals: live, removed by the
+        server's flag although /api/admin/accounts still lists it, and live while
+        the accounts list fails to load.
+        Purpose: "已移除" comes from the removed flag alone; a live account
+                 without a known name reads 未命名账号, not removed.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { navigate, settle, shellPage } from "./dom.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+const live = { id: 1, name: "Laptop", status: "healthy", usage: null, owner: null };
+const stale = { id: 2, name: "Old name", status: "healthy", usage: null, owner: null };
+let accountsAnswer = [200, { items: [live, stale] }];
+globalThis.fakeApi = (method, path) => {
+  if (path === "/api/admin/accounts") return accountsAnswer;
+  const answers = {
+    "GET /api/session": { role: "admin", csrf_token: "c" },
+    "GET /api/admin/overview": { period: "2026-12", resets_at: 1798761600, accounts_available: 0,
+      accounts_total: 0, credits_this_month: 0, active_members: 0, debug_logging: false },
+    "GET /api/admin/settings": { team_mode: false, default_concurrency: 5 },
+    "GET /api/admin/usage": { period: "2026-12", members: [], daily: [["2026-12-16", 1]], accounts: [
+      { id: 1, name: "Laptop", credits: 3, removed: false },
+      { id: 2, name: null, credits: 2, removed: true },
+      { id: 3, name: null, credits: 1, removed: false },
+    ] },
+    "GET /api/admin/usage/recent?limit=50": { items: [] },
+  };
+  const answer = answers[`${method} ${path}`];
+  return answer ? [200, answer] : [404, { error: "not_found", message: "Not found." }];
+};
+await import("./admin.js");
+await settle();
+const titles = () => main.querySelectorAll(".group-section")
+  .find((section) => section.textContent.startsWith("按账号"))
+  .querySelectorAll(".title").map((node) => node.textContent);
+await navigate("usage");
+const first = titles();
+accountsAnswer = [503, { error: "pool_unavailable", message: "x" }];
+await navigate("overview");
+await navigate("usage");
+console.log(JSON.stringify([first, titles()]));
+"""))
+
+        assert result == [
+            ["Laptop", "已移除的账号 #2", "未命名账号"],
+            ["Laptop", "已移除的账号 #2", "未命名账号"],
+        ]
+
+    def test_quiet_accounts_fallback_is_one_helper(self) -> None:
+        """
+        What it does: Reads admin.js.
+        Purpose: The accounts list that may fail quietly is fetched in one place.
+        """
+        text = (_STATIC_DIR / "admin.js").read_text(encoding="utf-8")
+
+        assert text.count('api("/api/admin/accounts", { quiet: true })') == 1
+        assert text.count("return { items: [] };") == 1
