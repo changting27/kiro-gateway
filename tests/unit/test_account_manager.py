@@ -4653,6 +4653,47 @@ class TestRuntimeAccountChanges:
         assert target not in manager._accounts
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("readded", [False, True], ids=["removed", "removed-and-readded"])
+    async def test_model_refresh_for_removed_account_writes_no_index(self, tmp_path, readded):
+        """
+        What it does: #76: the account is removed (and, in one case, the same file added
+        back as a new Account) while its TTL model refresh fetches the catalog.
+        Purpose: The refresh writes nothing for the old Account object: the id is not
+        put back into the model index and neither the old nor the new object gets a
+        refresh time.
+        """
+        manager, ids, paths = await _sqlite_pool(tmp_path, 2)
+        target, other = ids
+        account = manager._accounts[target]
+        account.auth_manager = MagicMock(profile_arn=None, models_host="https://q.example.com")
+        account.model_cache = MagicMock(update=AsyncMock())
+        account.model_resolver = MagicMock(get_available_models=Mock(return_value=["fresh-model"]))
+        account.models_cached_at = 1.0
+        manager._model_to_accounts["m"] = ModelAccountList(accounts=[target, other])
+
+        async def catalog(**kwargs):
+            await manager.remove_account(target)
+            if readded:
+                await manager.add_account({"type": "sqlite", "path": str(paths[0])})
+            response = Mock(status_code=200)
+            response.json.return_value = {"models": [{"modelId": "fresh-model"}]}
+            return response
+
+        models_client = AsyncMock()
+        models_client.request_with_retry = AsyncMock(side_effect=catalog)
+        with patch("kiro.account_manager.KiroHttpClient", return_value=models_client):
+            await manager._refresh_account_models(target)
+
+        assert all(target not in mal.accounts for mal in manager._model_to_accounts.values())
+        assert account.models_cached_at == 1.0
+        if readded:
+            assert manager._accounts[target] is not account
+            assert manager._accounts[target].models_cached_at == 0.0
+        else:
+            assert target not in manager._accounts
+        models_client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_reinitialize_account_refreshes_identity(self, tmp_path):
         """
         What it does: The account's file gets a new login (kiro-cli re-login), then it is reinitialized.

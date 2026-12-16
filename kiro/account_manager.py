@@ -1553,7 +1553,9 @@ class AccountManager:
         Refresh model cache for account (TTL refresh).
 
         The catalog fetch runs without self._lock; only the final writes take it,
-        so this must not be called with self._lock held.
+        so this must not be called with self._lock held. The writes are skipped
+        when the Account object is no longer the pool's account under its id
+        (removed, or removed and added again, during the fetch).
 
         Args:
             account_id: Account ID to refresh
@@ -1561,7 +1563,7 @@ class AccountManager:
         account = self._accounts.get(account_id)
         if not account or not account.auth_manager:
             return
-        
+
         # Refresh the live catalog from the AWS Q host (ListAvailableModels).
         # Use KiroHttpClient for retry logic. On failure we keep the existing
         # (stale) cache rather than downgrading to the offline snapshot.
@@ -1589,6 +1591,14 @@ class AccountManager:
                 available_models = account.model_resolver.get_available_models()
 
                 async with self._lock:
+                    if self._accounts.get(account_id) is not account:
+                        # Removed (and maybe re-added) during the fetch: do not
+                        # put the old account back into the model index
+                        logger.debug(
+                            f"Discarding the model refresh of account {account_id}: "
+                            f"it left the pool during the refresh"
+                        )
+                        return
                     account.models_cached_at = time.time()
                     # Update model_to_accounts mapping (new models may have appeared)
                     self._add_models_for_account(account_id, available_models)
