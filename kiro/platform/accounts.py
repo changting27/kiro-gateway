@@ -1304,7 +1304,8 @@ class AccountRegistry:
             job = self._store.submit(write)
         except PlatformStoreError:
             self._pending.discard(pool_id)
-            await self.manager.remove_account(pool_id)
+            # Shielded: a cancellation while it waits for the manager lock cannot skip it
+            await asyncio.shield(self.manager.remove_account(pool_id))
             raise
         # The transaction cannot be stopped once queued: a cancellation waits
         # for it, so a committed row is never dropped from memory and the
@@ -1313,7 +1314,9 @@ class AccountRegistry:
         self._pending.discard(pool_id)
         error = None if job.cancelled() else job.exception()
         if job.cancelled() or error is not None:
-            await self.manager.remove_account(pool_id)
+            # Shielded: another cancellation while it waits for the manager lock
+            # raises at once but cannot skip the removal
+            await asyncio.shield(self.manager.remove_account(pool_id))
             if cancelled or error is None:
                 raise asyncio.CancelledError()
             raise error

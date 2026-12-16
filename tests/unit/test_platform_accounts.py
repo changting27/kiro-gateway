@@ -1203,6 +1203,53 @@ class TestAdminActions:
             assert rows == [] and registry.list_records() == [] and manager.account_ids() == []
 
     @pytest.mark.asyncio
+    async def test_second_cancel_during_the_refused_entry_removal_still_removes_it(self, env) -> None:
+        """
+        What it does: cancels add_gateway_account while its refusing claim runs in the worker
+        thread, then cancels it again while it waits for the manager lock to take the
+        refused entry out of the pool.
+        Purpose: the second cancellation cannot skip that removal; once the lock is free the
+        entry leaves the manager, so a retry of the same login is not refused as a duplicate.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        db = env.gateway_db("acct1", "rt-owned")
+        started, release = threading.Event(), threading.Event()
+        removing = asyncio.Event()
+        real_remove = manager.remove_account
+
+        def claim(conn: sqlite3.Connection, now: float) -> bool:
+            started.set()
+            release.wait(5)
+            return False
+
+        async def remove(pool_id: str) -> bool:
+            removing.set()
+            return await real_remove(pool_id)
+
+        with _stub_network(manager), patch.object(manager, "remove_account", new=remove):
+            task = asyncio.ensure_future(registry.add_gateway_account(
+                db, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin", claim=claim,
+            ))
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            await manager._lock.acquire()
+            try:
+                release.set()
+                await asyncio.wait_for(removing.wait(), 5.0)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            finally:
+                manager._lock.release()
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        assert task.cancelled()
+        assert manager.account_ids() == [] and registry.list_records() == []
+        assert env.rows("SELECT id FROM accounts") == []
+
+    @pytest.mark.asyncio
     async def test_duplicate_joining_meanwhile_is_already_in_pool(self, env) -> None:
         """
         What it does: the same login joins the manager between the in-memory pool check
