@@ -1170,6 +1170,12 @@ class DeviceFlowManager:
         """
         Replace a gateway-owned account's token file in place and reinitialize it.
 
+        The file is written only when it resolves inside <data_dir>/accounts/.
+        The account can be removed while the file is being written (removal
+        then cannot delete the directory, which still holds the temp file);
+        in that case the new file is deleted here, so no live token stays on
+        disk for an account that is gone.
+
         Args:
             flow: A reauth flow.
             registration: The flow's client.
@@ -1185,7 +1191,19 @@ class DeviceFlowManager:
         ):
             self._finish(flow, STATE_FAILED, ERROR_ACCOUNT_REMOVED)
             return
-        if not await self._write_db(Path(record.db_path), registration, tokens):
+        db_path = Path(record.db_path)
+        if not self._registry.in_accounts_dir(db_path):
+            logger.error(
+                f"Device flow {flow.id} ({flow.purpose}): account {record.id}'s token file is "
+                f"outside the gateway's accounts directory; not writing it"
+            )
+            self._finish(flow, STATE_FAILED, ERROR_WRITE_FAILED)
+            return
+        written = await self._write_db(db_path, registration, tokens)
+        if self._registry.get(record.id) is None:
+            self._discard_reauth_write(flow, record.id, db_path)
+            return
+        if not written:
             self._finish(flow, STATE_FAILED, ERROR_WRITE_FAILED)
             return
         try:
@@ -1193,13 +1211,31 @@ class DeviceFlowManager:
                 record.id, reauth_due_at=registration.expires_at, actor=flow.actor
             )
         except PlatformInputError:
-            self._finish(flow, STATE_FAILED, ERROR_ACCOUNT_REMOVED)
+            self._discard_reauth_write(flow, record.id, db_path)
             return
         except (sqlite3.Error, PlatformStoreError) as e:
             logger.error(f"Device flow {flow.id} ({flow.purpose}): the platform database failed ({e})")
             self._finish(flow, STATE_FAILED, ERROR_INTERNAL)
             return
         self._finish(flow, STATE_SUCCEEDED, account_id=record.id)
+
+    def _discard_reauth_write(self, flow: DeviceFlow, account_id: int, db_path: Path) -> None:
+        """
+        End a reauth flow whose account was removed during or after the write:
+        delete what the write left (through the registry's confined deleter)
+        and fail the flow with account_removed.
+
+        Args:
+            flow: The reauth flow.
+            account_id: The removed account.
+            db_path: The token file the flow wrote.
+        """
+        logger.info(
+            f"Device flow {flow.id} ({flow.purpose}): account {account_id} was removed "
+            f"while its tokens were written; deleting the new token file"
+        )
+        self._registry.delete_gateway_files(db_path)
+        self._finish(flow, STATE_FAILED, ERROR_ACCOUNT_REMOVED)
 
     def _remove_flow_directory(self, directory: Path) -> None:
         """

@@ -13,11 +13,13 @@ fake, so no test waits for real time.
 
 import asyncio
 import contextlib
+import dataclasses
 import datetime
 import json
 import os
 import sqlite3
 import stat
+import threading
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -1111,6 +1113,100 @@ class TestDeviceFlows:
 
         assert (flow.state, flow.error) == ("failed", "account_removed")
         assert env.account_dirs() == []
+
+    @pytest.mark.asyncio
+    async def test_reauth_write_racing_removal_leaves_no_token_file(self, flow_env) -> None:
+        """
+        What it does: the account is removed while the re-authorization is writing its
+        database (the temp file is in the account directory, os.replace not yet run).
+        Purpose: the flow ends account_removed and deletes the file it wrote, so no live
+        refresh token or client secret stays on disk and the account directory is gone.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        account_id = joined.result_account_id
+        db_path = Path(env.registry.get(account_id).db_path)
+        real_replace = os.replace
+        started = threading.Event()
+        release = threading.Event()
+
+        def paused_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path:
+                started.set()
+                release.wait(5)
+            real_replace(src, dst)
+
+        env.fake.token_script = ["success"]
+        with patch("kiro.platform.device_auth.os.replace", side_effect=paused_replace):
+            flow = await flows.start(purpose="reauth", actor="admin", account_id=account_id)
+            assert await asyncio.to_thread(started.wait, 5)
+            await env.registry.remove(account_id, actor="admin")
+            release.set()
+            await _settle(flows, flow)
+
+        assert (flow.state, flow.error) == ("failed", "account_removed")
+        assert not db_path.exists()
+        assert env.account_dirs() == []
+        assert env.registry.get(account_id) is None
+
+    @pytest.mark.asyncio
+    async def test_reauth_refused_after_write_deletes_the_new_file(self, flow_env) -> None:
+        """
+        What it does: the write finishes, then replace_gateway_tokens finds the account gone
+        (its removal committed in between) and raises PlatformInputError.
+        Purpose: the flow ends account_removed and deletes the file it just wrote.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        db_path = Path(record.db_path)
+
+        async def removed_meanwhile(account_id: int, **kwargs: Any) -> None:
+            env.registry._remember(dataclasses.replace(record, removed_at=env.clock()))
+            raise PlatformInputError("Account not found")
+
+        env.fake.token_script = ["success"]
+        with patch.object(env.registry, "replace_gateway_tokens", side_effect=removed_meanwhile):
+            flow = await _settle(
+                flows, await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+            )
+
+        assert (flow.state, flow.error) == ("failed", "account_removed")
+        assert not db_path.exists()
+        assert env.account_dirs() == []
+
+    @pytest.mark.parametrize("where", ["outside", "dot_dot"])
+    @pytest.mark.asyncio
+    async def test_reauth_of_path_outside_accounts_dir_writes_nothing(self, flow_env, where) -> None:
+        """
+        What it does: a gateway-owned record whose db_path resolves outside
+        <data_dir>/accounts/ (an absolute path elsewhere, or one escaping with "..").
+        Purpose: the flow fails write_failed before writing; no file appears at that path.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        elsewhere = env.tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        target = elsewhere / "data.sqlite3"
+        if where == "outside":
+            db_path = target
+        else:
+            db_path = env.accounts_dir / ".." / ".." / "elsewhere" / "data.sqlite3"
+        env.registry._remember(dataclasses.replace(record, db_path=str(db_path)))
+        env.fake.token_script = ["success"]
+
+        flow = await _settle(flows, await flows.start(purpose="reauth", actor="admin", account_id=record.id))
+
+        assert (flow.state, flow.error) == ("failed", "write_failed")
+        assert list(elsewhere.iterdir()) == []
+        assert await env.actions("account.reauth") == 0
 
     @pytest.mark.asyncio
     async def test_reauth_rejected_for_admin_path_account(self, flow_env) -> None:

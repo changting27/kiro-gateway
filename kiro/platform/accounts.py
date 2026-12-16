@@ -1309,14 +1309,28 @@ class AccountRegistry:
 
         self._remember(await self._store.run(write))
         if record.gateway_owned and record.db_path:
-            self._delete_gateway_files(Path(record.db_path))
+            self.delete_gateway_files(Path(record.db_path))
         logger.info(f"Account {account_id} removed from the pool by {actor}")
 
-    def _delete_gateway_files(self, db_path: Path) -> None:
+    def in_accounts_dir(self, path: Path) -> bool:
+        """
+        Args:
+            path: Candidate file or directory.
+
+        Returns:
+            True if the path resolves strictly inside <data_dir>/accounts/,
+            the only place the gateway writes or deletes token files.
+        """
+        return _is_inside(Path(path), self._accounts_dir)
+
+    def delete_gateway_files(self, db_path: Path) -> None:
         """
         Delete a gateway-owned token database, its -wal/-shm files and its
         directory once empty, but only paths that resolve inside
         <data_dir>/accounts/ (a symlink pointing elsewhere is never followed).
+
+        Used by remove(), and by a re-authorization whose write finished after
+        its account was removed.
 
         Args:
             db_path: The account's database file.
