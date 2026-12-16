@@ -485,7 +485,7 @@ def test_native_web_search_concurrency_limit_returns_429(
                 "/v1/messages", headers=_headers(key), json=_native_web_search_body(False)
             )
     finally:
-        platform_runtime.limiter.release(member.id)
+        platform_runtime.limiter.release(member.id, member.name)
 
     assert response.status_code == 429, response.text
     assert response.headers["Retry-After"] == "1"

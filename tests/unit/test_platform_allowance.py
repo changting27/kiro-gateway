@@ -6,9 +6,11 @@ Unit tests for kiro.platform.periods and kiro.platform.allowance.
 
 import math
 import sqlite3
+from typing import List
 
 import pytest
 import pytest_asyncio
+from loguru import logger
 
 from kiro.platform.allowance import (
     Balance,
@@ -345,15 +347,31 @@ class TestConcurrencyLimiter:
         assert limiter.try_acquire(1, 2) is False
         assert limiter.in_flight(1) == 2
 
-        limiter.release(1)
+        limiter.release(1, "Alice")
         assert limiter.try_acquire(1, 2) is True
         assert limiter.try_acquire(1, 2) is False
 
         for _ in range(5):
-            limiter.release(1)
+            limiter.release(1, "Alice")
         assert limiter.in_flight(1) == 0
         assert limiter.try_acquire(1, 2) is True
         assert limiter.in_flight(1) == 1
+
+    def test_over_release_warning_names_the_member(self) -> None:
+        """
+        What it does: Releases a slot for a member that holds none.
+        Purpose: The WARNING names the member as people know it, not its database id.
+        """
+        limiter = ConcurrencyLimiter()
+        messages: List[str] = []
+        sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+        try:
+            limiter.release(42, "Alice")
+        finally:
+            logger.remove(sink_id)
+
+        assert messages == ["Concurrency slot released for member 'Alice' with none held"]
+        assert limiter.in_flight(42) == 0
 
     def test_limiter_isolates_members(self) -> None:
         """
@@ -376,6 +394,6 @@ class TestConcurrencyLimiter:
         for _ in range(3):
             assert limiter.try_acquire(1, 3) is True
         assert limiter.try_acquire(1, 2) is False
-        limiter.release(1)
-        limiter.release(1)
+        limiter.release(1, "Alice")
+        limiter.release(1, "Alice")
         assert limiter.try_acquire(1, 2) is True

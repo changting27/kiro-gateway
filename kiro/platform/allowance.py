@@ -300,16 +300,17 @@ class ConcurrencyLimiter:
         self._in_flight[member_id] = current + 1
         return True
 
-    def release(self, member_id: int) -> None:
+    def release(self, member_id: int, member_name: str) -> None:
         """
         Return a slot; the count never goes below zero.
 
         Args:
             member_id: Member id.
+            member_name: Member name, for the warning on a release with no slot held.
         """
         current = self._in_flight.get(member_id, 0)
         if current <= 0:
-            logger.warning(f"Concurrency slot released for member id {member_id} with none held")
+            logger.warning(f"Concurrency slot released for member '{member_name}' with none held")
             return
         if current == 1:
             del self._in_flight[member_id]

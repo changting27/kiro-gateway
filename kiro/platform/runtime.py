@@ -374,7 +374,7 @@ class PlatformRuntime:
 
         now = self.clock()
         if self.ledger.is_exhausted(member):
-            self.limiter.release(member.id)
+            self.limiter.release(member.id, member.name)
             balance = self.ledger.balance(member)
             used = format_credits(balance.used)
             limit = format_credits((balance.allowance or 0.0) + balance.extra)
@@ -436,7 +436,7 @@ class PlatformRuntime:
         self.ledger.apply_debit(ticket.member_id, ticket.period, total)
         if ticket.slot_held:
             ticket.slot_held = False
-            self.limiter.release(ticket.member_id)
+            self.limiter.release(ticket.member_id, ticket.member_name)
 
         def write(conn: sqlite3.Connection) -> None:
             pool_ids = [pool_id for pool_id in ticket.credits_by_account if pool_id is not None]

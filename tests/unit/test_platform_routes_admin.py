@@ -570,7 +570,7 @@ class TestMembersSuccess:
         try:
             response = env.get("/members")
         finally:
-            runtime.limiter.release(member.id)
+            runtime.limiter.release(member.id, member.name)
 
         assert response.status_code == 200
         items = response.json()["items"]
