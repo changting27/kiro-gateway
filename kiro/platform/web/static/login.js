@@ -44,8 +44,14 @@ function buildForm(mode) {
   });
   const error = el("p", { class: "form-error", role: "alert" });
   const submit = el("button", { type: "submit", class: "btn primary wide" }, S.login.submit);
+  // A hidden username field before the password field: browsers expect one,
+  // and password managers then keep the member key and admin secret apart.
+  const username = el("input", {
+    type: "text", name: "username", autocomplete: "username", value: mode.id,
+    hidden: true, readonly: true, tabindex: "-1", "aria-hidden": "true",
+  });
   const form = el("form", {},
-    el("p", { class: "lead" }, mode.hint), field(mode.label, input), error, submit);
+    el("p", { class: "lead" }, mode.hint), username, field(mode.label, input), error, submit);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const value = input.value.trim();

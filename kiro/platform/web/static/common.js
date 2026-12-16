@@ -812,6 +812,15 @@ export function sectionRouter(sections) {
   return { show, refresh };
 }
 
+/** Replace the main area of a single-card page (sign-in, invite, join); focus its heading. */
+export function card(...children) {
+  const node = el("div", { class: "card" }, ...children);
+  clear(document.getElementById("main")).append(node);
+  const heading = node.querySelector("h1");
+  if (heading) heading.focus();
+  return node;
+}
+
 /** A grouped inset list with an optional small header. */
 export function group(header, ...rows) {
   const id = header ? uid("group") : null;

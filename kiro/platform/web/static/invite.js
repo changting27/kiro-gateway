@@ -1,15 +1,10 @@
 // Member invite page: shows who the invite is for, then issues the key
 // once and signs the browser in (the redeem call sets the session cookie).
 import { S } from "./strings.js";
-import { ApiError, api, clear, el, fmt, keyBlock, setCsrfToken } from "./common.js";
+import { ApiError, api, card, el, fmt, keyBlock, setCsrfToken } from "./common.js";
 
 const PREFIX = "/invite/";
 const token = window.location.pathname.slice(PREFIX.length);
-const main = document.getElementById("main");
-
-function card(...children) {
-  clear(main).append(el("div", { class: "card" }, ...children));
-}
 
 function showMessage(text) {
   card(el("h1", {}, S.invite.welcome), el("p", { class: "lead", role: "alert" }, text));

@@ -3,26 +3,17 @@
 // shows no account name, sharing rules or dates (decision 7).
 import { S } from "./strings.js";
 import {
-  ApiError, api, clear, deviceFlowPanel, el, field, fmt, safeNext, setCsrfToken,
+  ApiError, api, card, deviceFlowPanel, el, field, fmt, safeNext, setCsrfToken,
 } from "./common.js";
 
 const PREFIX = "/join/";
 const FLOW_STORAGE_KEY = "kg-join-flow";
 const DEFAULT_NEXT = "/me#accounts";
 const token = window.location.pathname.slice(PREFIX.length);
-const main = document.getElementById("main");
 
 function steps(current) {
   const bars = [1, 2, 3].map((n) => el("span", { class: n <= current ? "on" : null }));
   return el("div", { class: "steps", role: "img", "aria-label": fmt(S.join.stepsLabel, { n: current }) }, ...bars);
-}
-
-function card(...children) {
-  const node = el("div", { class: "card" }, ...children);
-  clear(main).append(node);
-  const heading = node.querySelector("h1");
-  if (heading) heading.focus();
-  return node;
 }
 
 function title(text) {

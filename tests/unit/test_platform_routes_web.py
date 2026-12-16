@@ -2542,3 +2542,41 @@ console.log(JSON.stringify([first, titles()]));
 
         assert text.count('api("/api/admin/accounts", { quiet: true })') == 1
         assert text.count("return { items: [] };") == 1
+
+    def test_card_helper_is_shared(self) -> None:
+        """
+        What it does: Reads the invite and join scripts.
+        Purpose: Both pages draw their card with common.js's card().
+        """
+        for name in ("invite.js", "join.js"):
+            text = (_STATIC_DIR / name).read_text(encoding="utf-8")
+            assert "function card(" not in text, name
+            assert re.search(r"import \{[^}]*\bcard\b[^}]*\} from \"\./common\.js\"", text), name
+
+    def test_login_form_has_a_hidden_username_field(self, tmp_path) -> None:
+        """
+        What it does: Renders the login page and switches to the admin tab.
+        Purpose: Each form carries a hidden username field (autocomplete=username)
+                 before its password field, so browsers stop warning and password
+                 managers can tell the two logins apart.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { settle, shellPage } from "./dom.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+await import("./login.js");
+await settle();
+const fields = () => main.querySelectorAll("input").map((input) => [
+  input.getAttribute("type"), input.getAttribute("autocomplete"), input.value,
+  input.hasAttribute("hidden") || input.getAttribute("aria-hidden") === "true",
+]);
+const member = fields();
+main.querySelectorAll("button").find((node) => node.getAttribute("role") === "tab"
+  && node.getAttribute("aria-selected") === "false").click();
+console.log(JSON.stringify([member, fields()]));
+"""))
+
+        assert result == [
+            [["text", "username", "member", True], ["password", "current-password", "", False]],
+            [["text", "username", "admin", True], ["password", "current-password", "", False]],
+        ]
