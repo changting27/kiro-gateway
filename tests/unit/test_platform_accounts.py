@@ -45,7 +45,7 @@ from kiro.platform.errors import PlatformInputError
 from kiro.platform.members import MemberService
 from kiro.platform.store import PlatformStore
 from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_holder
-from kiro.usage_limits import UsageLimitsError, UsageSnapshot
+from kiro.usage_limits import UsageLimitsError, UsageSnapshot, parse_usage_limits
 
 DEC_04 = 1796342400.0  # 2026-12-04 00:00 UTC
 JAN_02 = 1798848000.0  # 2027-01-02 00:00 UTC
@@ -1377,6 +1377,36 @@ class TestOverageGuaranteeFailsClosed:
         assert account_status(record, account, DEC_04) == expected
         manager.set_selection_policy(registry.is_eligible)
         assert (await manager.get_next_account("m") is not None) is overage_allowed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["enabled", "disabled", "PAUSED"])
+    async def test_unrecognised_overage_status_keeps_disallowed_account_out(
+        self, env, status: str
+    ) -> None:
+        """
+        What it does: the usage query answers an overageStatus other than exactly
+        "ENABLED" or "DISABLED" (for example lowercase "enabled"), parsed by the real parser.
+        Purpose: Ruling R37: the status is unknown, so an account with overage disallowed
+        is not selected (overage_unknown) instead of failing open as "off".
+        """
+        manager, registry, record = await _one_account(env)
+        account = manager.get_account(record.pool_id)
+        body = {
+            "overageConfiguration": {"overageLimit": None, "overageStatus": status},
+            "usageBreakdownList": [
+                {"resourceType": "CREDIT", "currentUsage": 10, "usageLimit": 1000, "overageCap": 500}
+            ],
+        }
+        with _stub_network(manager) as network:
+            network.snapshot = parse_usage_limits(body, now=DEC_04)
+            record = await registry.set_overage_allowed(record.id, False, actor="admin")
+
+        assert account.usage_snapshot.overage_status_known is False
+        assert account.usage_query_failed is False
+        assert registry.is_eligible(account) is False
+        assert account_status(record, account, DEC_04) == STATUS_OVERAGE_UNKNOWN
+        manager.set_selection_policy(registry.is_eligible)
+        assert await manager.get_next_account("m") is None
 
     @pytest.mark.asyncio
     async def test_successful_query_after_failure_restores_eligibility(self, env) -> None:

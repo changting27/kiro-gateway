@@ -440,10 +440,10 @@ class TestOverageStatusKnown:
 
     @pytest.mark.parametrize(
         ("status", "enabled"),
-        [("DISABLED", False), ("ENABLED", True), ("enabled", False)],
+        [("DISABLED", False), ("ENABLED", True)],
     )
     def test_known_status(self, status: str, enabled: bool) -> None:
-        """What it does: a string overageStatus is a known status, whatever its value."""
+        """What it does: only exactly "ENABLED" or "DISABLED" is a known status (Ruling R37)."""
         data = _sample()
         data["overageConfiguration"] = {"overageLimit": None, "overageStatus": status}
 
@@ -451,6 +451,24 @@ class TestOverageStatusKnown:
 
         assert snap.overage_status_known is True
         assert snap.overage_enabled is enabled
+
+    @pytest.mark.parametrize(
+        "status",
+        ["enabled", "disabled", "Disabled", " DISABLED", "DISABLED ", "", "PAUSED", "UNKNOWN"],
+    )
+    def test_unrecognised_string_status_is_unknown(self, status: str) -> None:
+        """
+        What it does: overageStatus is a string other than exactly "ENABLED" or "DISABLED".
+        Purpose: Ruling R37: the status counts as unknown (so an account with overage
+        disallowed stays out) and overage_enabled is False.
+        """
+        data = _sample()
+        data["overageConfiguration"] = {"overageLimit": None, "overageStatus": status}
+
+        snap = parse_usage_limits(data, now=NOW)
+
+        assert snap.overage_status_known is False
+        assert snap.overage_enabled is False
 
     def test_default_is_known(self) -> None:
         """What it does: a snapshot built without the field counts as known (existing callers)."""

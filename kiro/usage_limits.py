@@ -47,6 +47,9 @@ from kiro.utils import get_kiro_headers
 USAGE_LIMITS_PATH = "/getUsageLimits"
 CREDIT_RESOURCE_TYPE = "CREDIT"
 OVERAGE_ENABLED_STATUS = "ENABLED"
+OVERAGE_DISABLED_STATUS = "DISABLED"
+# The only overageStatus values that count as a stated status (Ruling R37)
+_KNOWN_OVERAGE_STATUSES = (OVERAGE_ENABLED_STATUS, OVERAGE_DISABLED_STATUS)
 USER_ID_HASH_LENGTH = 12
 # Upper bound for the token fetch plus the request, so a hanging
 # getUsageLimits call cannot hold a request that is failing over
@@ -150,9 +153,10 @@ class UsageSnapshot:
         user_id_hash: Short sha256 of the upstream userId, if known.
         fetched_at: Epoch seconds when the snapshot was taken.
         overage_status_known: Whether the response stated the Kiro-side overage
-            status (``overageConfiguration.overageStatus`` was a string). Only the
-            team platform's overage rule reads it: with overage disallowed, an
-            unknown status keeps the account out.
+            status (``overageConfiguration.overageStatus`` was exactly "ENABLED"
+            or "DISABLED"; any other value, including other casing, is unknown).
+            Only the team platform's overage rule reads it: with overage
+            disallowed, an unknown status keeps the account out.
     """
 
     current_usage: float
@@ -323,7 +327,7 @@ def parse_usage_limits(data: Dict[str, Any], now: float) -> UsageSnapshot:
         next_reset_at=next_reset_at,
         user_id_hash=_hash_user_id(data.get("userInfo")),
         fetched_at=now,
-        overage_status_known=isinstance(overage_status, str),
+        overage_status_known=overage_status in _KNOWN_OVERAGE_STATUSES,
     )
 
 
