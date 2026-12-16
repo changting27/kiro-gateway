@@ -2341,3 +2341,37 @@ console.log(JSON.stringify([before, main.querySelector("h1").textContent]));
 """))
 
         assert result == ["接入账号", "我的 Key"]
+
+    def test_key_reset_shows_the_one_time_sentence_once(self, tmp_path) -> None:
+        """
+        What it does: Opens 我的 Key, resets the key and confirms.
+        Purpose: The new key appears with the "shown once" sentence exactly once,
+                 before and after the reset.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { navigate, settle, shellPage } from "./dom.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+window.location.hash = "#key";
+globalThis.fakeApi = (method, path) => {
+  const answers = {
+    "GET /api/session": { role: "member", member: { name: "Alice", is_owner: false }, csrf_token: "c" },
+    "GET /api/me/key": { last4: "1234", created_at: 1798761600, last_used_at: null },
+    "POST /api/me/key/reset": { key: "sk-kg-EXAMPLE-new-key" },
+  };
+  const answer = answers[`${method} ${path}`];
+  return answer ? [200, answer] : [404, { error: "not_found", message: "Not found." }];
+};
+await import("./me.js");
+await settle();
+const { S } = await import("./strings.js");
+const count = () => main.textContent.split(S.key.shownOnce).length - 1;
+const before = count();
+button(main, "重置").click();
+button(main, "确认重置").click();
+await settle();
+const key = main.querySelectorAll("input").map((input) => input.value);
+console.log(JSON.stringify([before, count(), key]));
+"""))
+
+        assert result == [1, 1, ["sk-kg-EXAMPLE-new-key"]]

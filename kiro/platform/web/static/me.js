@@ -54,9 +54,10 @@ async function usageSection() {
   };
 }
 
-async function keySection() {
+/** 我的 Key; after a reset, newKey is shown once with its note in place of the standing note. */
+async function keySection(newKey = null) {
   const info = await api("/api/me/key");
-  const result = el("div", { class: "key-result" });
+  const block = newKey === null ? null : keyBlock(newKey);
   const slot = el("div", { class: "slot" });
   const reset = confirmButton(S.me.key.reset, slot, {
     kind: "secondary",
@@ -64,11 +65,9 @@ async function keySection() {
     confirmText: S.me.key.resetYes,
     onConfirm: async () => {
       const { key } = await api("/api/me/key/reset", { method: "POST" });
-      const refreshed = await keySection();
+      const refreshed = await keySection(key);
       renderSection(refreshed.title, false, ...refreshed.nodes);
-      const block = keyBlock(key);
-      document.querySelector(".key-result").replaceChildren(block);
-      block.querySelector("input").focus();
+      refreshed.keyInput.focus();
     },
   });
   const facts = info.last4 === null ? el("span", { class: "row-main secondary" }, S.me.key.noKey)
@@ -77,7 +76,8 @@ async function keySection() {
         info.last_used_at ? fmt(S.me.key.lastUsed, { when: formatRelative(info.last_used_at) }) : S.me.key.neverUsed}`));
   return {
     title: S.me.key.heading,
-    nodes: [group(null, row(facts, reset), slot), el("p", { class: "hint note" }, S.key.shownOnce), result],
+    nodes: [group(null, row(facts, reset), slot), block || el("p", { class: "hint note" }, S.key.shownOnce)],
+    keyInput: block ? block.querySelector("input") : null,
   };
 }
 
