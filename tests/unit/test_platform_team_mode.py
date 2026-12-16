@@ -102,14 +102,22 @@ class TestLoopbackHost:
 
     def test_team_mode_active(self, settings: PlatformSettings) -> None:
         """
-        What it does: Combines PLATFORM_TEAM_MODE with the bind address.
-        Purpose: A non-loopback host implies team mode; the setting forces it on loopback.
+        What it does: Combines PLATFORM_TEAM_MODE and PLATFORM_ALLOW_PLAIN_HTTP with the
+        bind address.
+        Purpose: A non-loopback host implies team mode; the setting forces it on loopback;
+        Ruling R38: a declared TLS reverse proxy (allow_plain_http) also means team mode,
+        even on loopback, since a same-host proxy serves the platform beyond this machine.
         """
         forced = PlatformSettings.for_tests(settings.data_dir, team_mode=True)
+        proxied = PlatformSettings.for_tests(settings.data_dir, allow_plain_http=True)
 
         assert team_mode_active(settings, "127.0.0.1") is False
+        assert team_mode_active(settings, "::1") is False
         assert team_mode_active(settings, "0.0.0.0") is True
         assert team_mode_active(forced, "127.0.0.1") is True
+        assert team_mode_active(proxied, "127.0.0.1") is True
+        assert team_mode_active(proxied, "localhost") is True
+        assert team_mode_active(proxied, "0.0.0.0") is True
 
 
 # =============================================================================
@@ -148,6 +156,11 @@ class TestCheckServing:
         assert check_serving(settings, "127.0.0.1", "", "") == []
         assert check_serving(forced, "127.0.0.1", "", "") == [
             TLS_ERROR.format(host="127.0.0.1")
+        ]
+        # Ruling R38: a same-host TLS proxy is team mode and passes without gateway TLS
+        assert check_serving(plain_ok, "127.0.0.1", "", "") == []
+        assert check_serving(plain_ok, "127.0.0.1", cert, "") == [
+            "Set both SSL_CERTFILE and SSL_KEYFILE."
         ]
 
     def test_missing_cert_and_key_are_both_named(

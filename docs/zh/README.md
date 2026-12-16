@@ -446,12 +446,14 @@ PROXY_API_KEY="your-own-gateway-password"
 
 ### 对外提供服务
 
-设置 `PLATFORM_TEAM_MODE=true`，或 `SERVER_HOST` 不是回环地址（默认的 `0.0.0.0` 也算）时，团队模式生效。团队模式下，必须满足以下之一，网关才会启动：
+设置 `PLATFORM_TEAM_MODE=true` 或 `PLATFORM_ALLOW_PLAIN_HTTP=true`，或 `SERVER_HOST` 不是回环地址（默认的 `0.0.0.0` 也算）时，团队模式生效。团队模式下，必须满足以下之一，网关才会启动：
 
 - **由网关自己提供 TLS。** 同时设置 `SSL_CERTFILE` 和 `SSL_KEYFILE`，且都指向已存在的文件。
 - **前面有 TLS 反向代理。** 设置 `PLATFORM_ALLOW_PLAIN_HTTP=true`。代理必须原样转发 `Host` 头，否则浏览器的写操作会通不过 Origin 检查。把 `FORWARDED_ALLOW_IPS` 设为代理的地址，例如 `FORWARDED_ALLOW_IPS=203.0.113.10`。网关会拒绝 `FORWARDED_ALLOW_IPS=*`，因为这样 uvicorn 会信任客户端自己提供的 `X-Forwarded-For`。使用 docker-compose 的桥接网络时，填写桥接网关的地址。
 
-只在本机使用平台时，设置 `SERVER_HOST=127.0.0.1` 即可。
+  反向代理和网关在同一台主机上时，同样算团队模式：只要设置了 `PLATFORM_ALLOW_PLAIN_HTTP=true`，即使 `SERVER_HOST` 是回环地址，团队模式也会生效。请把网关绑定在只有代理能访问到的地址上，代理在同一台主机时就是 `SERVER_HOST=127.0.0.1`。否则其他机器可以绕过代理的 TLS，直接访问网关的明文 HTTP 端口。
+
+只在本机使用平台、前面没有代理时，设置 `SERVER_HOST=127.0.0.1`，并保持 `PLATFORM_ALLOW_PLAIN_HTTP` 关闭。
 
 调试日志会把请求体写到磁盘，所以团队模式下每次启动都是关闭的，不管 `DEBUG_MODE` 写了什么（会有一条 WARNING 说明已忽略）。管理员可以在"设置"里打开它，到下次重启为止，打开期间页面顶部会显示红色横幅。
 

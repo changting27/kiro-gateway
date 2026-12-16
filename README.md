@@ -466,12 +466,14 @@ The gateway never changes request content; it only admits or rejects.
 
 ### Serving Beyond Localhost
 
-Team mode is on when `PLATFORM_TEAM_MODE=true` or when `SERVER_HOST` is not a loopback address (the default `0.0.0.0` counts). In team mode the gateway refuses to start without one of these:
+Team mode is on when `PLATFORM_TEAM_MODE=true`, when `PLATFORM_ALLOW_PLAIN_HTTP=true`, or when `SERVER_HOST` is not a loopback address (the default `0.0.0.0` counts). In team mode the gateway refuses to start without one of these:
 
 - **TLS in the gateway.** Set `SSL_CERTFILE` and `SSL_KEYFILE` together, both naming existing files.
 - **A TLS reverse proxy.** Set `PLATFORM_ALLOW_PLAIN_HTTP=true`. The proxy must forward the `Host` header unchanged, otherwise browser writes fail the Origin check. Set `FORWARDED_ALLOW_IPS` to the proxy's address, for example `FORWARDED_ALLOW_IPS=203.0.113.10`. The gateway refuses `FORWARDED_ALLOW_IPS=*`, because uvicorn would then trust a client-supplied `X-Forwarded-For`. With docker-compose on a bridge network, use the bridge gateway address.
 
-To use the platform on one machine only, set `SERVER_HOST=127.0.0.1`.
+  A reverse proxy on the same host counts as team mode too: `PLATFORM_ALLOW_PLAIN_HTTP=true` turns it on even when `SERVER_HOST` is a loopback address. Bind the gateway where only the proxy can reach it, which is `SERVER_HOST=127.0.0.1` for a proxy on the same host. Otherwise other machines can reach the plain-HTTP port directly and skip the proxy's TLS.
+
+To use the platform on one machine only, with no proxy, set `SERVER_HOST=127.0.0.1` and leave `PLATFORM_ALLOW_PLAIN_HTTP` off.
 
 Debug logging writes request bodies to disk, so in team mode it is off on every start whatever `DEBUG_MODE` says (a WARNING notes that it was ignored). The admin can switch it on in Settings; that lasts until the next restart, and a red banner shows while it is on.
 

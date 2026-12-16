@@ -19,8 +19,9 @@
 """
 Team mode: serving the platform beyond this machine.
 
-Team mode is on when PLATFORM_TEAM_MODE is set or the gateway binds a
-non-loopback address. In team mode the platform needs TLS (or a declared TLS
+Team mode is on when PLATFORM_TEAM_MODE is set, PLATFORM_ALLOW_PLAIN_HTTP
+declares a TLS reverse proxy in front, or the gateway binds a non-loopback
+address. In team mode the platform needs TLS (or a declared TLS
 reverse proxy), and debug logging, which writes request bodies to disk,
 starts off whatever DEBUG_MODE says; the admin can turn it on until the next
 restart.
@@ -90,9 +91,12 @@ def team_mode_active(settings: PlatformSettings, host: str) -> bool:
         host: Bind address.
 
     Returns:
-        True when PLATFORM_TEAM_MODE is set or the host is not loopback.
+        True when PLATFORM_TEAM_MODE is set, PLATFORM_ALLOW_PLAIN_HTTP declares
+        a TLS reverse proxy in front (Ruling R38: a proxy on the same host
+        serves the platform beyond this machine even on a loopback bind), or
+        the host is not loopback.
     """
-    return settings.team_mode or not is_loopback_host(host)
+    return settings.team_mode or settings.allow_plain_http or not is_loopback_host(host)
 
 
 def _trusts_every_proxy(value: str) -> bool:

@@ -1640,18 +1640,24 @@ class TestLifespanPlatform:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("host", "team_mode", "expected"),
-        [("127.0.0.1", False, False), ("0.0.0.0", False, True), ("127.0.0.1", True, True)],
-        ids=["loopback", "beyond-loopback", "forced"],
+        ("host", "team_mode", "plain_http", "expected"),
+        [
+            ("127.0.0.1", False, False, False),
+            ("0.0.0.0", False, False, True),
+            ("127.0.0.1", True, False, True),
+            ("127.0.0.1", False, True, True),
+        ],
+        ids=["loopback", "beyond-loopback", "forced", "same-host-proxy"],
     )
     async def test_runtime_gets_effective_team_mode(
-        self, tmp_path, monkeypatch, host, team_mode, expected
+        self, tmp_path, monkeypatch, host, team_mode, plain_http, expected
     ):
         """
-        What it does: Starts the platform with different bind hosts and PLATFORM_TEAM_MODE,
-        and DEBUG_MODE=all configured.
+        What it does: Starts the platform with different bind hosts, PLATFORM_TEAM_MODE and
+        PLATFORM_ALLOW_PLAIN_HTTP, and DEBUG_MODE=all configured.
         Purpose: The runtime's debug switch is built with team_mode_active(settings,
-        SERVER_HOST): in team mode debug logging starts off whatever DEBUG_MODE says.
+        SERVER_HOST): in team mode (including a same-host TLS proxy, Ruling R38) debug
+        logging starts off whatever DEBUG_MODE says.
         """
         import kiro.config
         from kiro.platform.active import get_active_runtime
@@ -1659,6 +1665,7 @@ class TestLifespanPlatform:
         self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
         monkeypatch.setattr("main.SERVER_HOST", host)
         monkeypatch.setattr(kiro.config, "PLATFORM_TEAM_MODE", team_mode)
+        monkeypatch.setattr(kiro.config, "PLATFORM_ALLOW_PLAIN_HTTP", plain_http)
         monkeypatch.setattr(kiro.config, "DEBUG_MODE", "all")
         with patch("main.AccountManager", _PlatformMockAccountManager):
             with patch("main.httpx.AsyncClient") as mock_client_class:
