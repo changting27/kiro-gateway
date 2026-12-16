@@ -56,6 +56,20 @@ class Invite:
     expires_at: float
 
 
+@dataclass(frozen=True)
+class CreatedInvite:
+    """
+    A new invite, as returned to the admin who created it.
+
+    Attributes:
+        token: Plaintext token, shown once; only its hash is stored.
+        expires_at: Unix time after which it is invalid (the stored value).
+    """
+
+    token: str
+    expires_at: float
+
+
 def _hash_token(token: str) -> str:
     """
     Hash an invite token (plain SHA-256; tokens are 256-bit random).
@@ -99,7 +113,7 @@ class InviteService:
         self._store = store
         self._clock = clock
 
-    async def create(self, kind: str, target_member_id: int, *, actor: str) -> str:
+    async def create(self, kind: str, target_member_id: int, *, actor: str) -> CreatedInvite:
         """
         Create an invite and invalidate earlier unused ones of the same kind.
 
@@ -109,7 +123,7 @@ class InviteService:
             actor: Audit actor.
 
         Returns:
-            The plaintext token, shown once.
+            The plaintext token, shown once, and the stored expiry.
 
         Raises:
             PlatformInputError: If the kind or member is invalid.
@@ -118,6 +132,7 @@ class InviteService:
             raise PlatformInputError("Invalid invite kind")
         token = secrets.token_urlsafe(32)
         now = self._clock()
+        expires_at = now + INVITE_TTL_SECONDS
 
         def write(conn: sqlite3.Connection) -> None:
             row = conn.execute(
@@ -133,7 +148,7 @@ class InviteService:
             conn.execute(
                 "INSERT INTO invites (kind, token_hash, created_by, target_member_id, expires_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (kind, _hash_token(token), actor, target_member_id, now + INVITE_TTL_SECONDS),
+                (kind, _hash_token(token), actor, target_member_id, expires_at),
             )
             record_audit(
                 conn, now, actor, "invite.create", f"member:{target_member_id}", {"kind": kind}
@@ -141,7 +156,7 @@ class InviteService:
 
         await self._store.run(write)
         logger.info(f"Invite ({kind}) created for member id {target_member_id}")
-        return token
+        return CreatedInvite(token=token, expires_at=expires_at)
 
     async def peek(self, token: str, kind: str) -> Optional[Invite]:
         """

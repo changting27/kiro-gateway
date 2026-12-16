@@ -59,7 +59,7 @@ from kiro.platform.device_auth import (
     DeviceFlowManager,
 )
 from kiro.platform.errors import PlatformInputError
-from kiro.platform.invites import INVITE_TTL_SECONDS
+from kiro.platform.invites import CreatedInvite
 from kiro.platform.members import MAX_CONCURRENCY, MAX_NAME_LENGTH, UNSET, Member
 from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.route_helpers import (
@@ -446,17 +446,16 @@ def _one_account_row(
     return _account_row(runtime, registry, current, runtime.clock())
 
 
-def _invite_view(path: str, token: str, expires_at: float) -> Dict[str, Any]:
+def _invite_view(path: str, invite: CreatedInvite) -> Dict[str, Any]:
     """
     Args:
         path: MEMBER_INVITE_PATH or OWNER_INVITE_PATH.
-        token: Plaintext invite token (shown only in this response).
-        expires_at: When the invite expires.
+        invite: The new invite; its token is shown only in this response.
 
     Returns:
         {"invite_url": relative link, "expires_at"}.
     """
-    return {"invite_url": f"{path}{token}", "expires_at": expires_at}
+    return {"invite_url": f"{path}{invite.token}", "expires_at": invite.expires_at}
 
 
 def _audit_view(runtime: PlatformRuntime, event: AuditEvent) -> Dict[str, Any]:
@@ -595,12 +594,11 @@ async def create_member(
             body.name, allowance_credits=body.allowance, concurrency=concurrency,
             actor=ADMIN_ACTOR,
         )
-    expires_at = runtime.clock() + INVITE_TTL_SECONDS
     with input_errors():
-        token = await runtime.invites.create("member", member.id, actor=ADMIN_ACTOR)
+        invite = await runtime.invites.create("member", member.id, actor=ADMIN_ACTOR)
     return {
         "member": await _one_member_row(runtime, member),
-        **_invite_view(MEMBER_INVITE_PATH, token, expires_at),
+        **_invite_view(MEMBER_INVITE_PATH, invite),
     }
 
 
@@ -751,10 +749,9 @@ async def reinvite_member(
         PlatformApiError: 404 not_found, or 400 invalid_input for a disabled member.
     """
     _enabled_member_or_error(runtime, member_id)
-    expires_at = runtime.clock() + INVITE_TTL_SECONDS
     with input_errors():
-        token = await runtime.invites.create("member", member_id, actor=ADMIN_ACTOR)
-    return _invite_view(MEMBER_INVITE_PATH, token, expires_at)
+        invite = await runtime.invites.create("member", member_id, actor=ADMIN_ACTOR)
+    return _invite_view(MEMBER_INVITE_PATH, invite)
 
 
 # --- Accounts and device logins ---
@@ -894,10 +891,9 @@ async def create_owner_invite(
     """
     registry_of(runtime)
     _enabled_member_or_error(runtime, body.member_id)
-    expires_at = runtime.clock() + INVITE_TTL_SECONDS
     with input_errors():
-        token = await runtime.invites.create("account", body.member_id, actor=ADMIN_ACTOR)
-    return _invite_view(OWNER_INVITE_PATH, token, expires_at)
+        invite = await runtime.invites.create("account", body.member_id, actor=ADMIN_ACTOR)
+    return _invite_view(OWNER_INVITE_PATH, invite)
 
 
 @router.patch("/accounts/{account_id}", dependencies=[Depends(require_admin_write)])

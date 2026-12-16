@@ -353,7 +353,7 @@ class _Env:
 
     def invite(self, kind: str, member_id: int) -> str:
         """Create an invite ("member" or "account") as the admin; returns the token."""
-        return self.run_sync(self.runtime.invites.create(kind, member_id, actor="admin"))
+        return self.run_sync(self.runtime.invites.create(kind, member_id, actor="admin")).token
 
     def debit(self, member_id: int, credits: float) -> None:
         """Record used credits for the current month, in the database and the ledger."""

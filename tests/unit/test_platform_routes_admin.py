@@ -529,6 +529,10 @@ class TestMembersSuccess:
         assert body["member"]["concurrency"] == 2 and body["member"]["key_last4"] is None
         assert body["invite_url"].startswith("/invite/")
         assert before + INVITE_TTL_SECONDS <= body["expires_at"] <= time.time() + INVITE_TTL_SECONDS
+        stored = env.run_sync(
+            env.runtime.invites.peek(body["invite_url"][len("/invite/"):], "member")
+        )
+        assert stored is not None and body["expires_at"] == stored.expires_at
         assert "sk-kg-" not in response.text
         assert default.status_code == 201
         assert default.json()["member"]["concurrency"] == env.runtime.settings.default_concurrency
@@ -667,6 +671,8 @@ class TestMembersSuccess:
         assert invite.status_code == 200, invite.text
         assert set(invite.json()) == {"invite_url", "expires_at"}
         token = invite.json()["invite_url"][len("/invite/"):]
+        stored = env.run_sync(env.runtime.invites.peek(token, "member"))
+        assert stored is not None and invite.json()["expires_at"] == stored.expires_at
         redeemed = env.redeem(token)
         assert redeemed is not None and redeemed[0].id == member.id
 
@@ -1014,7 +1020,7 @@ class TestDeviceLogin:
         """
         env = admin
         member = env.member("Olivia")
-        token = env.run_sync(env.runtime.invites.create("account", member.id, actor="admin"))
+        token = env.run_sync(env.runtime.invites.create("account", member.id, actor="admin")).token
         flow = env.call(
             env.flows.start, purpose="owner_join", actor=f"member:{member.id}",
             owner_member_id=member.id, invite_token=token,
@@ -1106,6 +1112,7 @@ class TestOwnerInvite:
         token = body["invite_url"][len("/join/"):]
         invite = env.run_sync(env.runtime.invites.peek(token, "account"))
         assert invite is not None and invite.target_member_id == member.id
+        assert body["expires_at"] == invite.expires_at
         assert env.run_sync(env.runtime.invites.peek(token, "member")) is None
         assert env.redeem(token) is None
         _assert_error(unknown, 404, "not_found")

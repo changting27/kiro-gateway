@@ -11,7 +11,12 @@ import pytest
 import pytest_asyncio
 
 from kiro.platform.errors import PlatformInputError
-from kiro.platform.invites import INVITE_TTL_SECONDS, InviteService, redeem_member_invite
+from kiro.platform.invites import (
+    INVITE_TTL_SECONDS,
+    CreatedInvite,
+    InviteService,
+    redeem_member_invite,
+)
 from kiro.platform.members import MemberService
 from kiro.platform.store import PlatformStore
 
@@ -55,7 +60,7 @@ async def test_consume_once(setup) -> None:
     Purpose: Only the first call succeeds.
     """
     _, invites, _, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
     first = await invites.consume(token, "member")
     assert first.target_member_id == member.id
     assert first.created_by == "admin"
@@ -68,7 +73,7 @@ async def test_expired_invite_rejected(setup) -> None:
     Purpose: peek and consume return None.
     """
     now, invites, _, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
     invite = await invites.peek(token, "member")
     assert invite.expires_at == now[0] + INVITE_TTL_SECONDS
     now[0] = invite.expires_at + 1
@@ -82,7 +87,7 @@ async def test_kind_mismatch_rejected(setup) -> None:
     Purpose: None, and the invite still works as a member invite.
     """
     _, invites, _, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
     assert await invites.consume(token, "account") is None
     assert await invites.consume(token, "member") is not None
 
@@ -93,9 +98,9 @@ async def test_new_invite_invalidates_older_unused_one(setup) -> None:
     Purpose: Only the newest works; another kind is unaffected.
     """
     _, invites, _, member = setup
-    other_kind = await invites.create("account", member.id, actor="admin")
-    old = await invites.create("member", member.id, actor="admin")
-    new = await invites.create("member", member.id, actor="admin")
+    other_kind = (await invites.create("account", member.id, actor="admin")).token
+    old = (await invites.create("member", member.id, actor="admin")).token
+    new = (await invites.create("member", member.id, actor="admin")).token
     assert await invites.consume(old, "member") is None
     assert await invites.consume(new, "member") is not None
     assert await invites.consume(other_kind, "account") is not None
@@ -107,7 +112,7 @@ async def test_db_stores_only_token_hash(setup, store) -> None:
     Purpose: The plaintext token is not stored.
     """
     _, invites, _, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
 
     def dump(conn: sqlite3.Connection):
         return [tuple(r) for r in conn.execute("SELECT * FROM invites")]
@@ -146,7 +151,7 @@ async def test_redeem_issues_key(setup) -> None:
     Purpose: Returns the member and a working key.
     """
     _, invites, members, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
     redeemed_member, key = await redeem_member_invite(invites, members, token)
     assert redeemed_member.id == member.id
     assert members.resolve(key).member.id == member.id
@@ -159,7 +164,7 @@ async def test_concurrent_redeem_issues_one_key(setup, store) -> None:
     Purpose: Exactly one result, and the member has one active key.
     """
     _, invites, members, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
     results = await asyncio.gather(
         redeem_member_invite(invites, members, token),
         redeem_member_invite(invites, members, token),
@@ -176,7 +181,7 @@ async def test_redeem_for_disabled_member_returns_none(setup) -> None:
     Purpose: None, no key, and the invite is still usable after enabling.
     """
     _, invites, members, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
     await members.set_disabled(member.id, True, actor="admin")
     assert await redeem_member_invite(invites, members, token) is None
     assert members.key_info(member.id) is None
@@ -191,7 +196,7 @@ async def test_redeem_checks_db_row_not_cache(setup, store) -> None:
     after re-enabling in the DB, redeem succeeds.
     """
     now, invites, members, member = setup
-    token = await invites.create("member", member.id, actor="admin")
+    token = (await invites.create("member", member.id, actor="admin")).token
     await store.run(
         lambda conn: conn.execute(
             "UPDATE members SET disabled_at = ? WHERE id = ?", (now[0], member.id)
@@ -220,3 +225,19 @@ async def test_issue_key_refuses_missing_or_disabled_member(setup) -> None:
     with pytest.raises(PlatformInputError):
         await members.issue_key(999, actor="admin")
     assert members.key_info(member.id) is None
+
+
+async def test_create_returns_token_and_stored_expiry(setup) -> None:
+    """
+    What it does: Creates an invite and peeks it.
+    Purpose: create returns the token and the exact expiry stored with it, so
+    callers never compute the expiry themselves.
+    """
+    now, invites, _, member = setup
+
+    created = await invites.create("member", member.id, actor="admin")
+
+    assert isinstance(created, CreatedInvite)
+    assert created.expires_at == now[0] + INVITE_TTL_SECONDS
+    stored = await invites.peek(created.token, "member")
+    assert stored is not None and stored.expires_at == created.expires_at

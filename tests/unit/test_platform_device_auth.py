@@ -852,7 +852,7 @@ class TestDeviceFlows:
         """
         env = flow_env
         owner = await env.member("Owner")
-        token = await env.runtime.invites.create("account", owner, actor="admin")
+        token = (await env.runtime.invites.create("account", owner, actor="admin")).token
         seen: List[bool] = []
 
         async def check_invite() -> None:
@@ -885,7 +885,7 @@ class TestDeviceFlows:
         """
         env = flow_env
         owner = await env.member("Owner")
-        token = await env.runtime.invites.create("account", owner, actor="admin")
+        token = (await env.runtime.invites.create("account", owner, actor="admin")).token
 
         async def use_invite() -> None:
             assert await env.runtime.invites.consume(token, "account") is not None
@@ -912,8 +912,8 @@ class TestDeviceFlows:
         """
         env = flow_env
         owner, other = await env.member("Owner"), await env.member("Other")
-        other_token = await env.runtime.invites.create("account", other, actor="admin")
-        member_token = await env.runtime.invites.create("member", owner, actor="admin")
+        other_token = (await env.runtime.invites.create("account", other, actor="admin")).token
+        member_token = (await env.runtime.invites.create("member", owner, actor="admin")).token
         flows = env.flows(sleep=_sleep_forever)
 
         for token in ("not-a-real-token", member_token, None, other_token):
@@ -1376,7 +1376,7 @@ class TestDeviceFlows:
         seed = env.flows()
         joined = await _settle(seed, await seed.start(purpose="admin_add", actor="seed"))
         owner = await env.member("Owner")
-        tokens = [await env.runtime.invites.create("account", owner, actor="admin")]
+        tokens = [(await env.runtime.invites.create("account", owner, actor="admin")).token]
         flows = env.flows(sleep=_sleep_forever)
 
         results = await asyncio.gather(
@@ -1515,7 +1515,7 @@ class TestDeviceFlows:
         """What it does: public_dict() has exactly the seven public keys and no secret value."""
         env = flow_env
         owner = await env.member("Owner")
-        token = await env.runtime.invites.create("account", owner, actor="admin")
+        token = (await env.runtime.invites.create("account", owner, actor="admin")).token
         flows = env.flows(sleep=_sleep_forever)
 
         flow = await flows.start(
