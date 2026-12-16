@@ -406,6 +406,34 @@ class TestBootstrap:
         assert await service.ensure_bootstrap_admin("my-proxy-password", 3) is None
         assert len(service.list_members()) == 1
 
+    @pytest.mark.parametrize(
+        "taken,expected",
+        [
+            (["Admin"], "admin-2"),
+            (["admin", "ADMIN-2"], "admin-3"),
+            (["admin-2"], "admin"),
+        ],
+    )
+    async def test_bootstrap_picks_the_first_free_admin_name(
+        self, service, store, taken, expected
+    ) -> None:
+        """
+        What it does: Plain members already hold some of admin, admin-2, ... (any
+            case), then the bootstrap runs.
+        Purpose: The admin member gets the first free name instead of failing, its
+            key resolves, and the audit row records that name.
+        """
+        for name in taken:
+            await _member(service, name)
+
+        created = await service.ensure_bootstrap_admin("my-proxy-password", 3)
+
+        assert created is not None
+        assert created.name == expected and created.role == "admin"
+        assert service.resolve("my-proxy-password").member.id == created.id
+        create_events = [e for e in await list_audit(store) if e.action == "member.create"]
+        assert create_events[0].detail["name"] == expected
+
 
 class TestAudit:
     """Audit rows."""

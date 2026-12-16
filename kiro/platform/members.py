@@ -37,6 +37,7 @@ KEY_PREFIX = "sk-kg-"
 MAX_KEY_LENGTH = 256
 MAX_NAME_LENGTH = 64
 MAX_CONCURRENCY = 64
+BOOTSTRAP_ADMIN_NAME = "admin"
 _ROLES = ("admin", "member")
 
 
@@ -199,6 +200,25 @@ def _name_taken(conn: sqlite3.Connection, name: str, exclude_id: Optional[int]) 
         if member_id != exclude_id and existing.casefold() == wanted:
             return True
     return False
+
+
+def _first_free_name(conn: sqlite3.Connection, base: str) -> str:
+    """
+    Args:
+        conn: Connection inside a transaction.
+        base: Preferred name.
+
+    Returns:
+        base, or the first of base-2, base-3, ... that no member (disabled
+        included) holds, ignoring case.
+    """
+    taken = {name.casefold() for (name,) in conn.execute("SELECT name FROM members")}
+    candidate = base
+    suffix = 1
+    while candidate.casefold() in taken:
+        suffix += 1
+        candidate = f"{base}-{suffix}"
+    return candidate
 
 
 class MemberService:
@@ -777,7 +797,10 @@ class MemberService:
         self, proxy_api_key: str, concurrency: int
     ) -> Optional[Member]:
         """
-        Create the "admin" member with the PROXY_API_KEY as its key, once.
+        Create the admin member with the PROXY_API_KEY as its key, once.
+
+        The member is named "admin", or the first free name of "admin-2",
+        "admin-3", ... when a plain member already holds the name.
 
         Args:
             proxy_api_key: The existing gateway key.
@@ -798,10 +821,11 @@ class MemberService:
         def write(conn: sqlite3.Connection) -> Optional[Tuple[Member, KeyInfo]]:
             if conn.execute("SELECT 1 FROM members WHERE role = 'admin'").fetchone():
                 return None
-            member = self._insert_member(conn, now, "admin", "admin", None, limit)
+            name = _first_free_name(conn, BOOTSTRAP_ADMIN_NAME)
+            member = self._insert_member(conn, now, name, "admin", None, limit)
             record_audit(
                 conn, now, "system", "member.create", f"member:{member.id}",
-                {"name": "admin", "allowance_credits": None, "concurrency": limit},
+                {"name": name, "allowance_credits": None, "concurrency": limit},
             )
             info = self._store_key(
                 conn, member.id, key_hash, proxy_api_key[-4:], now, "system"
@@ -814,5 +838,7 @@ class MemberService:
         member, info = created
         self._members[member.id] = member
         self._index_key(info, key_hash)
-        logger.info(f"Bootstrap admin member created with key ending {info.last4}")
+        logger.info(
+            f"Bootstrap admin member '{member.name}' created with key ending {info.last4}"
+        )
         return member
