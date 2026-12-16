@@ -432,11 +432,14 @@ class SweepResult:
         temp_files: Stale temporary files deleted inside live account directories.
         failed: Directories or files that could not be deleted (tried again at
             the next start).
+        skipped: The accounts directory itself was a link, not a directory or
+            unreadable, so nothing was looked at (a WARNING said why).
     """
 
     directories: int = 0
     temp_files: int = 0
     failed: int = 0
+    skipped: bool = False
 
 
 def _is_plain(info: os.stat_result, kind: Callable[[int], bool]) -> bool:
@@ -486,37 +489,46 @@ def _sweep_temp_files(directory: str, now: float) -> Tuple[int, int]:
     return deleted, failed
 
 
-def _live_dir_names(accounts_dir: Path, live_paths: List[str]) -> Set[str]:
+def _live_dir_names(accounts_dir: Path, live_paths: List[str]) -> Tuple[Set[str], int]:
     """
     Names of the entries of the accounts directory that hold a live account file.
 
     Deliberately generous: for each file, its parent directory's name (the
     device-login layout <accounts>/<hex>/data.sqlite3) and, comparing both
     the absolute and the resolved forms, the first path part below the
-    accounts directory, whatever the file's depth.
+    accounts directory, whatever the file's depth. Never raises: a path that
+    cannot be made absolute or resolved (e.g. a relative data directory after
+    the working directory was deleted) is counted as unresolved.
 
     Args:
         accounts_dir: <data_dir>/accounts/.
         live_paths: db_path of every live account row.
 
     Returns:
-        Directory names the sweep must keep.
+        (directory names the sweep must keep, live files that could not be
+        placed below the accounts directory because a path could not be
+        resolved). With any unresolved file, the caller must delete no directory.
     """
-    roots = {accounts_dir.absolute()}
-    try:
-        roots.add(accounts_dir.resolve())
-    except (OSError, RuntimeError):
-        pass
-    names: Set[str] = set()
-    for raw in live_paths:
-        path = Path(raw)
-        names.add(path.parent.name)
-        candidates = [path.absolute()]
+    roots: Set[Path] = set()
+    for make in (Path.absolute, Path.resolve):
         try:
-            candidates.append(path.resolve())
+            roots.add(make(accounts_dir))
         except (OSError, RuntimeError):
             # RuntimeError: a symlink loop (Python < 3.13)
             pass
+    names: Set[str] = set()
+    unresolved = 0
+    for raw in live_paths:
+        path = Path(raw)
+        names.add(path.parent.name)
+        candidates: List[Path] = []
+        for make in (Path.absolute, Path.resolve):
+            try:
+                candidates.append(make(path))
+            except (OSError, RuntimeError):
+                pass
+        if not roots or not candidates:
+            unresolved += 1
         for candidate in candidates:
             for root in roots:
                 try:
@@ -525,7 +537,7 @@ def _live_dir_names(accounts_dir: Path, live_paths: List[str]) -> Set[str]:
                     continue
                 if parts:
                     names.add(parts[0])
-    return names
+    return names, unresolved
 
 
 def _sweep_accounts_dir(accounts_dir: Path, live_paths: List[str], now: float) -> SweepResult:
@@ -540,7 +552,9 @@ def _sweep_accounts_dir(accounts_dir: Path, live_paths: List[str], now: float) -
     targets). A directory that holds a live account file (_live_dir_names)
     is kept, and only its ``*.tmp-*`` files older than
     SWEEP_TEMP_MAX_AGE_SECONDS are deleted; every other such directory is
-    deleted with its contents.
+    deleted with its contents, unless a live file's path could not be
+    resolved: then no directory is deleted (one WARNING with the count).
+    Never raises OSError.
 
     Args:
         accounts_dir: <data_dir>/accounts/.
@@ -550,7 +564,6 @@ def _sweep_accounts_dir(accounts_dir: Path, live_paths: List[str], now: float) -
     Returns:
         What was deleted.
     """
-    live_names = _live_dir_names(accounts_dir, live_paths)
     try:
         info = os.lstat(accounts_dir)
     except FileNotFoundError:
@@ -559,12 +572,18 @@ def _sweep_accounts_dir(accounts_dir: Path, live_paths: List[str], now: float) -
         logger.warning(
             f"Startup sweep skipped: the accounts directory cannot be read ({type(e).__name__})"
         )
-        return SweepResult(failed=1)
+        return SweepResult(failed=1, skipped=True)
     if not _is_plain(info, stat.S_ISDIR):
         logger.warning(
             "Startup sweep skipped: the accounts directory is a link or not a directory"
         )
-        return SweepResult()
+        return SweepResult(skipped=True)
+    live_names, unresolved = _live_dir_names(accounts_dir, live_paths)
+    if unresolved:
+        logger.warning(
+            f"Startup sweep: {unresolved} live account file path(s) could not be resolved; "
+            f"no account directory was deleted"
+        )
     directories = temp_files = failed = 0
     try:
         with os.scandir(accounts_dir) as entries:
@@ -578,6 +597,8 @@ def _sweep_accounts_dir(accounts_dir: Path, live_paths: List[str], now: float) -
                         deleted, not_deleted = _sweep_temp_files(entry.path, now)
                         temp_files += deleted
                         failed += not_deleted
+                        continue
+                    if unresolved:
                         continue
                     shutil.rmtree(entry.path)
                 except OSError as e:
@@ -1738,7 +1759,8 @@ class AccountRegistry:
         ``*.tmp-*`` files older than an hour are deleted. Symlinks are never
         followed and nothing outside the accounts directory is touched. Call it
         after sync() and before serving, when no device login can be writing.
-        Logs one INFO line with the counts.
+        Logs one INFO line with the counts, or only a WARNING when the accounts
+        directory is a link, not a directory or unreadable.
 
         Returns:
             What was deleted.
@@ -1749,6 +1771,8 @@ class AccountRegistry:
         result = await asyncio.to_thread(
             _sweep_accounts_dir, self._accounts_dir, live_paths, self._clock()
         )
+        if result.skipped:
+            return result
         logger.info(
             f"Startup sweep of the accounts directory: deleted {result.directories} "
             f"unreferenced account director{'y' if result.directories == 1 else 'ies'} and "

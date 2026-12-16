@@ -2323,7 +2323,8 @@ class TestStartupSweep:
         """
         What it does: <data_dir>/accounts is a symlink to a directory elsewhere that
         holds an unreferenced hex directory.
-        Purpose: Nothing is deleted through the link; a WARNING says the sweep was skipped.
+        Purpose: Nothing is deleted through the link; only a WARNING says the sweep
+        was skipped (no zero-count INFO line after it).
         """
         elsewhere = env.tmp_path / "elsewhere"
         stale = elsewhere / _hex_name("b")
@@ -2335,9 +2336,11 @@ class TestStartupSweep:
         with _capture_logs() as logs:
             result = await registry.sweep_accounts_dir()
 
-        assert result == SweepResult()
+        assert result == SweepResult(skipped=True)
         assert (stale / "data.sqlite3").exists()
-        assert any(level == "WARNING" and "sweep skipped" in m for level, m in logs)
+        sweep_lines = [(level, m) for level, m in logs if "sweep" in m.lower()]
+        assert len(sweep_lines) == 1
+        assert sweep_lines[0][0] == "WARNING" and "sweep skipped" in sweep_lines[0][1]
 
     @pytest.mark.asyncio
     async def test_sweep_without_accounts_dir_creates_nothing(self, env) -> None:
@@ -2348,6 +2351,41 @@ class TestStartupSweep:
 
         assert result == SweepResult()
         assert not env.accounts_dir.exists()
+
+    @pytest.mark.asyncio
+    async def test_sweep_survives_paths_it_cannot_make_absolute(self, env) -> None:
+        """
+        What it does: Path.absolute() and Path.resolve() raise FileNotFoundError, as for a
+        relative data directory after the working directory was deleted.
+        Purpose: The sweep never raises: it cannot tell which directories hold live
+        files, so it deletes no directory (the unreferenced one is kept), still deletes
+        the stale temporary file in the live directory, and logs a WARNING with counts
+        only.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        live = env.gateway_db(_hex_name("a"), "rt-live")
+        with _stub_network(manager):
+            await registry.add_gateway_account(
+                live, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+        unreferenced = env.accounts_dir / _hex_name("b")
+        unreferenced.mkdir()
+        stale_temp = _age(live.parent / "data.sqlite3.tmp-0123456789abcdef", 2 * 3600)
+        gone = FileNotFoundError(2, "No such file or directory")
+
+        with patch.object(Path, "absolute", side_effect=gone), \
+                patch.object(Path, "resolve", side_effect=gone), _capture_logs() as logs:
+            result = await registry.sweep_accounts_dir()
+
+        assert (result.directories, result.temp_files, result.failed) == (0, 1, 0)
+        assert unreferenced.is_dir() and live.exists() and not stale_temp.exists()
+        warnings = [m for level, m in logs if level == "WARNING"]
+        assert len(warnings) == 1 and "1 live account file" in warnings[0]
+        assert "no account directory was deleted" in warnings[0]
+        for _, message in logs:
+            assert str(env.tmp_path) not in message and "No such file" not in message
 
     @pytest.mark.asyncio
     async def test_sweep_counts_what_it_cannot_delete(self, env) -> None:
