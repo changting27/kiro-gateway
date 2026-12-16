@@ -6,6 +6,7 @@ Origin checks, login throttling, UI security headers, the platform JSON
 error shape, and the web pages and static files.
 """
 
+import ast
 import contextlib
 import json
 import os
@@ -13,7 +14,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import unquote
 
 import pytest
@@ -1386,6 +1387,119 @@ def _platform_sources() -> str:
     return "\n".join(path.read_text(encoding="utf-8") for path in sorted(root.glob("*.py")))
 
 
+# Service errors whose sentence the web UI never shows: guards against a
+# programming error (the routes never send a role, purpose, actor or invite
+# kind), sentences raised while a device flow adds its account (the flow then
+# ends with a flow error code, see flow.errors), and INVITE_INVALID, which the
+# routes turn into 410 invite_invalid.
+_INTERNAL_SERVICE_MESSAGES = frozenset({
+    "A device login needs an actor",
+    "An owner login needs its member",
+    "Invalid invite kind",
+    "Re-authorization needs an account",
+    "Role must be admin or member",
+    "Unknown device login purpose",
+    "Gateway account files must be in the gateway's accounts directory",
+    "Gateway accounts come from an admin or owner login",
+    "Re-authorization time must be a finite number",
+    "The invite is no longer usable",
+    "The written account database holds no login",
+    "invite_invalid",
+})
+_SERVICE_ERRORS = frozenset({
+    "PlatformInputError", "AccountAlreadyInPoolError", "OwnerMissingError", "InviteUsedError",
+})
+_FIELD_MESSAGE_RE = re.compile(r"(\{\w+\}|[a-z_]+): ([A-Z].*)")
+
+
+def _message_pattern(node: Any, module: Any) -> Optional[Tuple[str, str]]:
+    """
+    Turn the message argument of a service error into (regex, sample).
+
+    Args:
+        node: The AST node of the message: a string, an f-string or a constant name.
+        module: The imported module, to resolve constant names and numbers.
+
+    Returns:
+        A regex that matches every message the node can produce (unknown parts
+        are ".+") and one sample message ("x" for unknown parts), or None for a
+        message built at run time (str(e)).
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return re.escape(node.value), node.value
+    if isinstance(node, ast.Name) and isinstance(getattr(module, node.id, None), str):
+        value = getattr(module, node.id)
+        return re.escape(value), value
+    if not isinstance(node, ast.JoinedStr):
+        return None
+    regex, sample = "", ""
+    for part in node.values:
+        if isinstance(part, ast.Constant):
+            regex, sample = regex + re.escape(part.value), sample + part.value
+            continue
+        value = getattr(module, part.value.id, None) if isinstance(part.value, ast.Name) else None
+        if isinstance(value, (int, str)) and not isinstance(value, bool):
+            regex, sample = regex + re.escape(str(value)), sample + str(value)
+        else:
+            regex, sample = regex + ".+", sample + "x"
+    return regex, sample
+
+
+def _server_error_texts() -> Dict[str, Any]:
+    """
+    Everything the platform can name in an error body, read from its sources.
+
+    Returns:
+        {"codes": every error code, "reasons": every fixed validation reason
+        (limits as "{n}"), "fields": the field names those reasons are sent
+        with, "messages": {sample: regex} for each service sentence an
+        invalid_input error carries (field-form messages are in reasons)}.
+    """
+    import importlib
+
+    import kiro.exceptions as exceptions
+
+    sources = _platform_sources() + (_WEB_DIR.parents[1] / "exceptions.py").read_text(
+        encoding="utf-8"
+    )
+    reasons = set(exceptions._FIXED_REASONS.values()) | {
+        template.replace("{}", "{n}") for template, _ in exceptions._LIMIT_REASONS.values()
+    } | {exceptions._WRONG_TYPE_REASON, exceptions._GENERIC_REASON}
+    fields = {exceptions._UNKNOWN_FIELD}
+    for field, reason in re.findall(r"\"(\{\w+\}|[a-z_]+): ([A-Z][^\"]*)\"", sources):
+        fields.add(field)
+        reasons.add(reason)
+    codes = set(re.findall(r"PlatformApiError\(\s*\d+,\s*\"([a-z_]+)\"", sources))
+    codes |= set(re.findall(r"\"error\": \"([a-z_]+)\"", sources))
+    messages: Dict[str, str] = {}
+    for path in sorted(_WEB_DIR.parent.glob("*.py")):
+        module = importlib.import_module(f"kiro.platform.{path.stem}")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "id", getattr(node.func, "attr", None))
+            args = node.args
+            if name == "PlatformApiError" and len(args) >= 3 \
+                    and getattr(args[1], "value", None) == "invalid_input":
+                message = args[2]
+            elif name in _SERVICE_ERRORS and args:
+                message = args[0]
+            else:
+                continue
+            pattern = _message_pattern(message, module)
+            if pattern is not None and not _FIELD_MESSAGE_RE.fullmatch(pattern[1]):
+                messages[pattern[1]] = pattern[0]
+    return {"codes": codes, "reasons": reasons, "fields": fields, "messages": messages}
+
+
+def _known_message_keys(message: str) -> List[str]:
+    """
+    The keys errorText (common.js knownMessage) tries for a service sentence:
+    the sentence, without a " (detail)" tail, and the part before ": ".
+    """
+    return [message, re.sub(r" \([^()]*\)$", "", message), message.split(": ")[0]]
+
+
 async def _asgi_get(app: Any, raw_path: bytes) -> Tuple[int, bytes]:
     """
     GET a raw path through the ASGI app, bypassing httpx (which removes "."
@@ -2190,32 +2304,32 @@ class TestScriptHelpers:
             words = set(re.findall(r"[A-Za-z]{3,}", text)) - {"secret", "allowance", "HTTP", "JSON"}
             assert not words, (message, text)
 
-    def test_every_server_reason_and_code_has_chinese_text(self) -> None:
+    def test_every_server_error_has_chinese_text(self) -> None:
         """
-        What it does: Collects every validation reason kiro/exceptions.py can
-        send and every error code the platform answers with.
-        Purpose: errorText finds Chinese text for each, so a new reason or code
-                 cannot reach the page in English or as the generic text alone.
+        What it does: Collects every validation reason, error code and service
+        sentence the platform can send (_server_error_texts).
+        Purpose: errorText finds Chinese text for each, so a new reason, code or
+                 sentence cannot reach the page in English or as the generic
+                 text alone; only the listed internal sentences are exempt.
         """
-        import kiro.exceptions as exceptions
-
         strings = _strings()["errors"]
-        reasons = set(exceptions._FIXED_REASONS.values()) | {
-            template.replace("{}", "{n}") for template, _ in exceptions._LIMIT_REASONS.values()
-        } | {exceptions._WRONG_TYPE_REASON, exceptions._GENERIC_REASON}
-        sources = _platform_sources() + (_WEB_DIR.parents[1] / "exceptions.py").read_text(
-            encoding="utf-8"
-        )
-        reasons |= set(re.findall(r"\"(?:\{\w+\}|[a-z_]+): ([A-Z][^\"]*)\"", sources))
-        codes = set(re.findall(r"PlatformApiError\(\s*\d+,\s*\"([a-z_]+)\"", sources))
-        codes |= set(re.findall(r"\"error\": \"([a-z_]+)\"", sources))
-        assert {"Invalid JSON", "Use the format YYYY-MM", "Must not be null"} <= reasons
-        assert {"bad_host", "invalid_input", "wrong_member"} <= codes
+        server = _server_error_texts()
+        assert {"Invalid JSON", "Use the format YYYY-MM", "Must not be null"} <= server["reasons"]
+        assert {"bad_host", "invalid_input", "wrong_member"} <= server["codes"]
+        assert {"This key is already in use", "Key must be 1 to 256 characters",
+                "The database file cannot be read (x)"} <= set(server["messages"])
+        assert _INTERNAL_SERVICE_MESSAGES <= set(server["messages"])
 
-        for reason in reasons:
+        for reason in server["reasons"]:
             assert reason in strings["reasons"], reason
-        for code in codes:
+        for field in server["fields"] - {"body", "(unknown field)"}:
+            assert re.fullmatch(r"\{\w+\}|[a-z_]+", field), field
+        assert {"body", "(unknown field)"} == set(strings["fields"])
+        for code in server["codes"]:
             assert isinstance(strings.get(code), str), code
+        for message in set(server["messages"]) - _INTERNAL_SERVICE_MESSAGES:
+            keys = _known_message_keys(message)
+            assert any(key in strings["messages"] for key in keys), message
 
     @_needs_node
     @pytest.mark.parametrize("tz", ["America/Los_Angeles", "UTC", "Asia/Shanghai"])
