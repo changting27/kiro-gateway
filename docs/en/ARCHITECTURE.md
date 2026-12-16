@@ -482,9 +482,11 @@ An optional package, active only when `PLATFORM_ENABLED=true` (and `ACCOUNT_SYST
 | `store.py`, `periods.py`, `audit.py` | SQLite database on one worker thread, schema migrations, daily snapshots, purges; UTC month helpers; audit log |
 | `members.py`, `invites.py`, `sessions.py` | Members and hashed keys, one-time invites, web sessions, CSRF and Origin checks, login throttle |
 | `allowance.py`, `usage.py` | Monthly credit ledger and concurrency limiter; read-only usage queries |
-| `accounts.py`, `device_auth.py` | Account rows kept in step with the `AccountManager`, the selection policy, AWS device login |
-| `runtime.py`, `active.py`, `ticket.py`, `api_auth.py` | The wiring object, the process-wide active-runtime holder, the per-request ticket, the key check |
-| `routes_web.py`, `routes_admin.py` (with `routes_admin_members.py`, `routes_admin_accounts.py`, `routes_admin_usage.py`), `routes_member.py`, `route_helpers.py`, `web/` | Pages, admin and member JSON APIs, helpers the routers share, static files (Chinese UI strings in `strings.js`) |
+| `accounts.py` | Account rows kept in step with the `AccountManager`, the selection policy, the startup sweep of `<data_dir>/accounts/` |
+| `oidc.py`, `kiro_cli_db.py`, `device_auth.py` | AWS device login, in three modules: the AWS SSO OIDC client (RegisterClient, StartDeviceAuthorization, CreateToken), the writer of the kiro-cli SQLite token file, and `DeviceFlowManager`, which runs each login or re-authorization. `device_auth.py` re-exports the public names of the other two |
+| `runtime.py`, `active.py`, `ticket.py`, `api_auth.py` | The wiring object, the process-wide active-runtime holder, the per-request ticket and `PlatformMiddleware`, the key check |
+| `routes_web.py`, `routes_admin.py` (with `routes_admin_members.py`, `routes_admin_accounts.py`, `routes_admin_usage.py`), `routes_member.py`, `route_helpers.py`, `web/` | Pages, admin and member JSON APIs, helpers the routers share, static files (Chinese UI strings in `strings.js`). `routes_admin.py` holds the overview, audit and settings routes and includes the three part routers under its `/api/admin` prefix and `require_platform` dependency; `main.py` mounts only `routes_admin.router`, never a part router directly |
+| `errors.py`, `labels.py` | Error types the platform services raise; the log label of a platform request, shared with `kiro.exceptions` without an import cycle |
 
 All state lives in `PLATFORM_DATA_DIR`. Once the first start has imported `credentials.json`, the platform database is the source of truth for accounts.
 
@@ -502,9 +504,23 @@ The gateway-not-gatekeeper rule holds: these seams admit or reject a request, ne
 
 `AccountRegistry.is_eligible` is the account manager's selection hook. It runs synchronously, in memory, with the manager's lock held. An account is skipped when it has no registry record, is paused, needs re-authorization, is over its share cap for a requester who is not its owner, or has overage disallowed without a usage snapshot confirming that Kiro-side overage is off. Ordering among eligible accounts, failover and the circuit breaker remain the `AccountManager`'s.
 
+#### Device Login and Re-authorization
+
+`DeviceFlowManager` runs one flow per login in a task: it registers a client and starts the device authorization through `OidcClient`, polls CreateToken until the user signs in or the device code expires, and writes the tokens with `write_kiro_cli_db`. A new account is then added through the `AccountRegistry`. Token files are written only inside `<data_dir>/accounts/`.
+
+A re-authorization replaces the token file of an account already in the pool. Retire-on-reauth rule:
+
+1. While the file is written and replaced, the flow holds the lock of the account's current `KiroAuthManager`, so a refresh that object has in flight saves to the old file first and cannot overwrite the new one.
+2. Once the new file is in place, and before that lock is released, the old auth manager is retired (`KiroAuthManager.retire()`): its in-memory tokens are cleared, every later token request or refresh on it raises `ValueError` (the request fails over), and its save methods write nothing. Any other auth manager seen for the account during the write is retired too.
+3. The account is then rebuilt from the new file with a fresh auth manager. If that step fails, raises or is cancelled, the flow reinitializes the account itself, best effort (a cancelled reauth skips this during shutdown and gives up after a short timeout otherwise). As a last guard, `AccountManager` treats an account whose auth manager is retired as not initialized, so the next request that picks it initializes it again from the file.
+
 #### Serving and Startup
 
 `main.py` validates the platform settings and serving mode (`check_serving`) before uvicorn starts, which is why the platform must be started with `python main.py`; `uvicorn main:app` skips those checks. With the platform on, `/docs`, `/redoc` and `/openapi.json` are disabled, `/metrics` needs the admin secret or an admin session, CORS runs without credentials, and uvicorn honours `X-Forwarded-*` headers only when `PLATFORM_ALLOW_PLAIN_HTTP` declares a TLS proxy.
+
+**Host check.** `PlatformMiddleware` checks the `Host` header of web UI requests (paths `sessions.is_ui_path` accepts) and `/metrics` before routing or any session lookup, against `runtime.allowed_hosts`. A request without exactly one allowed `Host` gets 421 `bad_host` and never reaches the app; this stops DNS rebinding. The `/v1/...` API and `/health` are never checked. `team_mode.allowed_hosts()` builds the list at startup: outside team mode the loopback names plus a non-wildcard `SERVER_HOST`; in team mode `PLATFORM_ALLOWED_HOSTS` plus the loopback names, or `None` (check off, with a WARNING) when that setting is empty. Header values and entries are compared by `settings.host_name()`, which lowercases them and drops the port.
+
+**Startup order.** With the platform on, the lifespan starts the runtime (admin sessions are signed out when the stored admin-secret fingerprint is missing, in an older format or from another secret), loads `credentials.json`, lets the registry decide the pool (`attach_pool`), sweeps `<data_dir>/accounts/` (`AccountRegistry.sweep_accounts_dir`), starts daily maintenance, applies `state.json`, initializes the accounts one at a time, and queries usage once for each account with overage disallowed (`refresh_disallowed_overage_usage`), all before it serves. The sweep deletes only 32-hex-character account directories that no live row references, plus `*.tmp-*` files older than an hour in the directories live rows use. It never follows a symlink or a Windows junction, and it deletes no directory when a live row's path cannot be resolved.
 
 ## 4. Detailed Data Flow
 
