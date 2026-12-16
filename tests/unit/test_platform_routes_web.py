@@ -691,7 +691,8 @@ class TestHostAllowList:
 
     @pytest.mark.parametrize(
         "host", ["127.0.0.2", "[::2]:8000", "localhost.attacker.example", "gw.example.com.evil",
-                 "", "gw.example.com:notaport", "[::1"],
+                 "", "gw.example.com:notaport", "[::1", "localhost.", "localhost.:8000",
+                 "gw.example.com."],
     )
     def test_other_and_malformed_hosts_are_refused(
         self, test_client, platform_runtime, monkeypatch, host
@@ -706,6 +707,30 @@ class TestHostAllowList:
         )
 
         _assert_error(self._get(test_client, "/api/session", host), 421, "bad_host")
+
+    @pytest.mark.parametrize(
+        "header", ["X-Forwarded-Host", "Forwarded", "X-Original-Host", "X-Host"],
+    )
+    def test_forwarding_headers_are_ignored(
+        self, test_client, platform_runtime, monkeypatch, header
+    ) -> None:
+        """
+        What it does: Sends a hostile Host with an allowed name in a forwarding header,
+                      and an allowed Host with a hostile name in that header.
+        Purpose: Only the Host header counts: the first is 421, the second passes, so a
+                 rebinding page cannot name an allowed host in a header it controls.
+        """
+        monkeypatch.setattr(platform_runtime, "allowed_hosts", _LOOPBACK_ALLOWED)
+        value = {"Forwarded": "host=localhost"}.get(header, "localhost")
+        hostile = {"Forwarded": "host=attacker.example"}.get(header, "attacker.example")
+
+        refused = self._get(test_client, "/api/session", "attacker.example",
+                            headers={header: value})
+        allowed = self._get(test_client, "/api/session", "localhost",
+                            headers={header: hostile})
+
+        _assert_error(refused, 421, "bad_host")
+        _assert_error(allowed, 401, "login_required")
 
     @pytest.mark.parametrize("path", ["/v1/models", "/health", "/memberz", "/"])
     def test_api_and_health_are_never_checked(
@@ -738,16 +763,22 @@ class TestHostAllowList:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "headers",
-        [[], [(b"host", b"localhost"), (b"host", b"attacker.example")]],
-        ids=["missing", "repeated"],
+        [
+            [],
+            [(b"host", b"localhost"), (b"host", b"attacker.example")],
+            [(b"host", b"localhost:\xb2")],
+            [(b"host", b"localhost:\xd9\xa3")],
+        ],
+        ids=["missing", "repeated", "latin1-superscript-port", "utf8-arabic-digit-port"],
     )
-    async def test_missing_or_repeated_host_is_refused(
+    async def test_missing_repeated_or_non_ascii_host_is_refused(
         self, platform_runtime, monkeypatch, headers
     ) -> None:
         """
-        What it does: Runs PlatformMiddleware on a UI request with no Host header and with
-                      two Host headers.
-        Purpose: 421 without calling the app; one header must name an allowed host.
+        What it does: Runs PlatformMiddleware on a UI request with no Host header, with
+                      two Host headers, and with a port of non-ASCII digit bytes.
+        Purpose: 421 without calling the app; one header must name an allowed host with
+                 an ASCII port.
         """
         from kiro.platform.ticket import PlatformMiddleware
 
