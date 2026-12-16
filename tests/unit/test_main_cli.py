@@ -662,6 +662,49 @@ class TestUvicornOptions:
 
         assert options["proxy_headers"] is True
 
+    @pytest.mark.parametrize(
+        ("platform_enabled", "allow_plain_http", "expect_proxy_headers"),
+        [(True, False, False), (True, True, True), (False, False, True), (False, True, True)],
+        ids=["platform-direct", "platform-behind-proxy", "off-direct", "off-proxy-flag"],
+    )
+    def test_loaded_uvicorn_app_applies_forwarded_headers_as_configured(
+        self, platform_enabled, allow_plain_http, expect_proxy_headers
+    ):
+        """
+        What it does: Loads uvicorn.Config(app, **uvicorn_options(...)) and walks the
+                      middleware uvicorn wrapped around the app.
+        Purpose: With the platform on, uvicorn's ProxyHeadersMiddleware (which applies
+                 X-Forwarded-For/-Proto) is installed only when allow_plain_http is on;
+                 with the platform off uvicorn keeps its default (installed).
+        """
+        import uvicorn
+        from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+        from main import uvicorn_options
+
+        async def app(scope, receive, send):
+            """A bare ASGI app."""
+
+        options = uvicorn_options(
+            "127.0.0.1", 8000,
+            platform_enabled=platform_enabled, allow_plain_http=allow_plain_http,
+        )
+        assert "ws" not in options and "lifespan" not in options
+        # ws="none" and lifespan="off" keep load() from importing websockets (which
+        # warns) and probing the app; neither touches the middleware under test.
+        with patch.object(uvicorn.Config, "configure_logging"):
+            config = uvicorn.Config(app, **options, ws="none", lifespan="off")
+        config.load()
+
+        layers = []
+        current = config.loaded_app
+        while current is not None and current is not app and len(layers) < 10:
+            layers.append(type(current))
+            current = getattr(current, "app", None)
+
+        assert current is app
+        assert (ProxyHeadersMiddleware in layers) is expect_proxy_headers
+
     def test_entry_point_passes_the_platform_settings(self):
         """
         What it does: Parses main.py and finds the uvicorn.run call in the __main__ block.
