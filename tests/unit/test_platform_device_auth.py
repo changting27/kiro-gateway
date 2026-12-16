@@ -368,8 +368,8 @@ class TestOidcClient:
     async def test_create_token_timeout_ends_at_expiry(self, remaining, timeout) -> None:
         """
         What it does: CreateToken with the device code's expires_at ``remaining`` seconds away.
-        Purpose: the HTTP timeout is min(30, max(1, expires_at - now)), so no call runs past
-        expiry by more than a second; RegisterClient and StartDeviceAuthorization keep 30.
+        Purpose: the HTTP timeout (applied by httpx to each phase of the call) is
+        min(30, max(1, expires_at - now)); RegisterClient and StartDeviceAuthorization keep 30.
         """
         fake = _FakeOidc(["success"])
         client = _client(fake, _Clock(START))
@@ -1179,8 +1179,8 @@ class TestDeviceFlows:
     async def test_create_token_timeouts_shrink_toward_expiry(self, flow_env) -> None:
         """
         What it does: polls a device code that expires 47 s after the start.
-        Purpose: each CreateToken call's HTTP timeout is min(30, max(1, expires_at - now)):
-        30 while far away, then the time left, so no call runs past expiry by over a second.
+        Purpose: each CreateToken call's per-phase HTTP timeout is
+        min(30, max(1, expires_at - now)): 30 while far away, then the time left.
         """
         env = flow_env
         env.fake.device_payload["expiresIn"] = 47

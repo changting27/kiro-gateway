@@ -59,7 +59,7 @@ _CODE_SLOW_DOWN = "slow_down"
 
 DEFAULT_POLL_INTERVAL = 5
 _HTTP_TIMEOUT_SECONDS = 30
-# Shortest HTTP timeout of a CreateToken call close to (or past) the code's expiry
+# Shortest per-phase HTTP timeout of a CreateToken call close to (or past) the code's expiry
 _MIN_TOKEN_TIMEOUT_SECONDS = 1
 # An OIDC error code is copied into messages and flow state only in this shape
 _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -459,8 +459,10 @@ class OidcClient:
         Ask for the login's tokens (CreateToken with the device-code grant).
 
         With ``expires_at`` the HTTP timeout is ``min(30, max(1, expires_at -
-        now))``, so the call runs past the device code's expiry by at most a
-        second; without it the timeout is 30 seconds.
+        now))`` seconds; without it, 30 seconds. httpx applies the timeout per
+        phase, so each phase of the call (connect, write, each read, pool wait)
+        is limited to that many seconds. The whole call is not bounded by it
+        and can end later than the device code's expiry.
 
         Args:
             registration: The login's client.
