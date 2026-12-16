@@ -178,16 +178,16 @@ Test modules must never import from a `conftest` file (`from conftest import ...
 - `platform_runtime`: a sync fixture that builds an active `PlatformRuntime` on `tmp_path` (fictional settings from `PlatformSettings.for_tests`), built with the `platform_clock` time source, turns `kiro.config.PLATFORM_ENABLED` on for the test, and deactivates and closes the runtime afterwards. Only `kiro.config.PLATFORM_ENABLED` is patched, so a `test_client` lifespan still follows `main.PLATFORM_ENABLED`.
 - `platform_clock`: the time source `platform_runtime` uses, `time.time` by default. A test module overrides this fixture to give the runtime a clock it controls, so the periods and times a test computes match the server's (the member and admin route tests freeze it at the time the test starts).
 - `run_sync`: runs a coroutine to completion on a fresh event loop in a worker thread, so sync fixtures and tests can drive async setup without touching the test's own loop.
-- `platform_rows`: `platform_rows(sql)` runs one SELECT on the `platform_runtime` database with its own connection and returns the rows as tuples.
+- `platform_rows`: `platform_rows(sql)` runs one SELECT on the `platform_runtime` database with its own connection and returns the rows as tuples. The store's worker thread is not involved, so it works from any thread or loop and sees every committed write. Use it instead of opening `platform.db` in a test module.
 - The test sandbox points `PLATFORM_DATA_DIR` at a temporary directory and protects the real platform data directories.
-- `low_cost_admin_secret_scrypt` (session, autouse): lowers the scrypt cost of new admin-secret fingerprints (`kiro.platform.sessions.FINGERPRINT_SCRYPT_N`) from 2**14 to 2**4, so runtime starts stay fast. Stored values verify with the cost they record.
+- `low_cost_admin_secret_scrypt` (session, autouse): lowers the scrypt cost of new admin-secret fingerprints (`kiro.platform.sessions.FINGERPRINT_SCRYPT_N`) from 2**14 to 2**4, so runtime starts stay fast. Stored values verify with the cost they record, so behaviour does not change; `test_platform_sessions.py` checks that the production constant stays 2**14.
 
 `tests/integration/conftest.py` (applies to files in `tests/integration/` only):
 
 - `two_account_pool`: installs a real two-account `AccountManager` on the app for one test, with mocked auth.
 - `kiro_upstream`: the scripted Kiro 200 response class (event-stream chunks, optional stall).
 - `mock_kiro_transport`: installs the scripted transport for one or more upstreams.
-- `asgi_call`: an ASGI request driver; run it on the `TestClient`'s loop with `test_client.portal.call`.
+- `asgi_call`: the ASGI request driver class `AsgiCall(path, body, api_key)`. It sends one JSON POST straight to the app, records the response messages (`status`, `headers`, `text`) and holds a `disconnect` event that makes the client disconnect mid-response. Run it on the `TestClient`'s loop with `test_client.portal.call`. The client-disconnect and platform flow tests use it.
 
 ## Testing Philosophy
 
