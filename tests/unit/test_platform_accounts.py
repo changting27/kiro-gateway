@@ -1004,15 +1004,15 @@ class TestAdminActions:
         denied = PermissionError(13, "Permission denied", str(db))
         real_unlink, real_exists, real_rmdir = Path.unlink, Path.exists, Path.rmdir
 
-        def unlink(path: Path, missing_ok: bool = False) -> None:
+        def unlink(path: Path, **kwargs: Any) -> None:
             if failing == "unlink" and path.name == "data.sqlite3":
                 raise denied
-            real_unlink(path, missing_ok=missing_ok)
+            real_unlink(path, **kwargs)
 
-        def exists(path: Path) -> bool:
+        def exists(path: Path, **kwargs: Any) -> bool:
             if failing == "exists" and path.name == "data.sqlite3":
                 raise denied
-            return real_exists(path)
+            return real_exists(path, **kwargs)
 
         def rmdir(path: Path) -> None:
             if failing == "rmdir":
@@ -1039,28 +1039,29 @@ class TestAdminActions:
             assert leak not in warnings[0], warnings[0]
 
     @pytest.mark.asyncio
-    async def test_delete_gateway_files_survives_a_symlink_loop(self, env) -> None:
+    async def test_delete_gateway_files_survives_an_unresolvable_path(self, env) -> None:
         """
-        What it does: #75: the token file is a symlink loop, so resolving it raises
-        (RuntimeError before Python 3.13).
-        Purpose: delete_gateway_files never raises: it reports that something is left
-        and logs one WARNING with the account id.
+        What it does: #75: resolving the token file raises RuntimeError, as Path.resolve()
+        does for a symlink loop before Python 3.13 (simulated, so every version runs it).
+        Purpose: delete_gateway_files never raises: the file it could not check is kept,
+        the result says something is left, and one WARNING names the account id only.
         """
-        directory = env.accounts_dir / ("ab" * 16)
-        directory.mkdir(parents=True)
-        first, second = directory / "data.sqlite3", directory / "loop"
-        try:
-            first.symlink_to(second)
-            second.symlink_to(first)
-        except (OSError, NotImplementedError):
-            pytest.skip("symlinks are not available")
+        db = env.gateway_db(_hex_name("a"), "rt-loop")
         registry = await env.registry(await env.manager())
+        real_resolve = Path.resolve
 
-        with _capture_logs() as logs:
-            assert registry.delete_gateway_files(first, account_id=7) is False
+        def resolve(path: Path, *args: Any, **kwargs: Any) -> Path:
+            if path.name == "data.sqlite3":
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
 
-        assert [m for level, m in logs if level == "WARNING" and "account 7" in m]
-        assert second.is_symlink()
+        with patch.object(Path, "resolve", resolve), _capture_logs() as logs:
+            assert registry.delete_gateway_files(db, account_id=7) is False
+
+        assert db.exists()
+        warnings = [m for level, m in logs if level == "WARNING"]
+        assert len(warnings) == 1 and "account 7" in warnings[0]
+        assert str(env.tmp_path) not in warnings[0] and "Symlink loop" not in warnings[0]
 
     @pytest.mark.asyncio
     async def test_add_gateway_account_validation(self, env) -> None:
