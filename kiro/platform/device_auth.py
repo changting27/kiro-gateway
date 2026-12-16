@@ -20,26 +20,19 @@
 Device-code login: add a Kiro account to the pool, or re-authorize one,
 through AWS IAM Identity Center run by the gateway itself.
 
-Three parts:
+``DeviceFlowManager`` runs one flow per login: it registers a client, starts
+the device authorization, polls for the token in a task, then writes the
+database and adds the account through the ``AccountRegistry``.
 
-- ``OidcClient`` calls the AWS SSO OIDC API (RegisterClient,
-  StartDeviceAuthorization, CreateToken).
-- ``write_kiro_cli_db`` writes the tokens as a kiro-cli database, the format
-  ``KiroAuthManager`` loads and refreshes.
-- ``DeviceFlowManager`` runs one flow per login: it registers a client, starts
-  the device authorization, polls for the token in a task, then writes the
-  database and adds the account through the ``AccountRegistry``.
+The AWS SSO OIDC client lives in ``kiro.platform.oidc`` and the kiro-cli
+database writer in ``kiro.platform.kiro_cli_db``. Their public names are
+re-exported here, so imports from this module keep working.
 
 No log line, exception message or repr in this module contains a user code,
 device code, token, client id, client secret or invite token.
 """
 
 import asyncio
-import datetime
-import json
-import math
-import os
-import re
 import secrets
 import sqlite3
 import time
@@ -48,10 +41,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
 
-import httpx
 from loguru import logger
 
-from kiro import config as kiro_config
 from kiro.platform.accounts import (
     SOURCE_ADMIN_LOGIN,
     SOURCE_OWNER_LOGIN,
@@ -60,16 +51,33 @@ from kiro.platform.accounts import (
 )
 from kiro.platform.errors import PlatformInputError
 from kiro.platform.invites import InviteService
+
+# Moved out of this module; every public name is re-exported so existing
+# imports from kiro.platform.device_auth keep working
+from kiro.platform.kiro_cli_db import write_kiro_cli_db
+from kiro.platform.oidc import (
+    CLIENT_NAME,
+    CODE_ACCESS_DENIED,
+    CODE_EXPIRED_TOKEN,
+    CODE_INVALID_GRANT,
+    CODE_INVALID_RESPONSE,
+    CODE_NETWORK,
+    CODE_SERVER_ERROR,
+    DEFAULT_POLL_INTERVAL,
+    DEVICE_GRANT_TYPE,
+    OIDC_SCOPES,
+    AuthorizationPending,
+    ClientRegistration,
+    DeviceAuthError,
+    DeviceAuthorization,
+    OidcClient,
+    PostJson,
+    SlowDown,
+    TokenSet,
+)
 from kiro.platform.settings import PlatformSettings
 from kiro.platform.store import PlatformStoreError
 
-OIDC_SCOPES = (
-    "codewhisperer:completions",
-    "codewhisperer:analysis",
-    "codewhisperer:conversations",
-)
-CLIENT_NAME = "kiro-gateway"
-DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 SLOW_DOWN_STEP_SECONDS = 5
 MAX_PENDING_FLOWS = 10
 FINISHED_FLOW_TTL_SECONDS = 3600
@@ -99,15 +107,6 @@ ERROR_ACCOUNT_REMOVED = "account_removed"
 ERROR_WRITE_FAILED = "write_failed"
 ERROR_INTERNAL = "internal_error"
 
-# DeviceAuthError.code values set by OidcClient (besides OIDC error codes)
-CODE_NETWORK = "network"
-CODE_SERVER_ERROR = "server_error"
-CODE_INVALID_RESPONSE = "invalid_response"
-CODE_ACCESS_DENIED = "access_denied"
-CODE_EXPIRED_TOKEN = "expired_token"
-CODE_INVALID_GRANT = "invalid_grant"
-_CODE_PENDING = "authorization_pending"
-_CODE_SLOW_DOWN = "slow_down"
 # CreateToken failures the poll loop retries until the device code expires
 _RETRIED_POLL_CODES = (CODE_NETWORK, CODE_SERVER_ERROR)
 # An invalid_grant this close to expiry (plus one interval) means the code expired
@@ -115,566 +114,6 @@ INVALID_GRANT_EXPIRY_MARGIN_SECONDS = 5
 
 # Name of the token database inside each <data_dir>/accounts/<id>/ directory
 ACCOUNT_DB_NAME = "data.sqlite3"
-DEFAULT_POLL_INTERVAL = 5
-_HTTP_TIMEOUT_SECONDS = 30
-# An OIDC error code is copied into messages and flow state only in this shape
-_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
-# 9999-12-31T23:59:59Z: the last moment the database timestamp format can hold
-_MAX_TIMESTAMP = 253402300799.0
-_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-_OAUTH_FLOW = "DeviceCode"
-_TOKEN_KEY = "kirocli:odic:token"
-_REGISTRATION_KEY = "kirocli:odic:device-registration"
-_PROFILE_STATE_KEY = "api.codewhisperer.profile"
-
-
-class DeviceAuthError(RuntimeError):
-    """
-    An AWS sign-in call failed.
-
-    The message names the operation and the code only; it never contains a
-    secret, a device code or a token.
-
-    Attributes:
-        code: "access_denied", "expired_token", "network", "server_error",
-            "invalid_response", or another OIDC ``error`` value.
-    """
-
-    def __init__(self, code: str, message: str) -> None:
-        """
-        Args:
-            code: Error code (see the class attributes).
-            message: Safe, user-facing description.
-        """
-        super().__init__(message)
-        self.code = code
-
-
-class AuthorizationPending(Exception):
-    """CreateToken: the user has not finished signing in yet."""
-
-
-class SlowDown(Exception):
-    """CreateToken: polling too fast; wait longer between calls."""
-
-
-@dataclass(frozen=True)
-class ClientRegistration:
-    """
-    An OIDC client registered for one login.
-
-    Attributes:
-        client_id: Client id (hidden from repr).
-        client_secret: Client secret (hidden from repr).
-        expires_at: Unix time when the registration expires.
-    """
-
-    client_id: str = field(repr=False)
-    client_secret: str = field(repr=False)
-    expires_at: float
-
-
-@dataclass(frozen=True)
-class DeviceAuthorization:
-    """
-    A started device authorization.
-
-    Attributes:
-        device_code: Code the gateway polls with (hidden from repr).
-        user_code: Code the user confirms in the browser (hidden from repr).
-        verification_uri: Page where the user signs in.
-        verification_uri_complete: That page with the user code filled in, or None.
-        expires_at: Unix time when the device code expires.
-        interval: Seconds between CreateToken calls.
-    """
-
-    device_code: str = field(repr=False)
-    user_code: str = field(repr=False)
-    verification_uri: str
-    verification_uri_complete: Optional[str] = field(repr=False)
-    expires_at: float
-    interval: int
-
-
-@dataclass(frozen=True)
-class TokenSet:
-    """
-    Tokens of a finished login.
-
-    Attributes:
-        access_token: Access token (hidden from repr).
-        refresh_token: Refresh token (hidden from repr).
-        expires_at: Unix time when the access token expires.
-    """
-
-    access_token: str = field(repr=False)
-    refresh_token: str = field(repr=False)
-    expires_at: float
-
-
-PostJson = Callable[[str, Dict[str, Any]], Awaitable[httpx.Response]]
-
-
-async def _default_post(url: str, body: Dict[str, Any]) -> httpx.Response:
-    """
-    POST a JSON body with a new client, the same way the token refresh does.
-
-    Args:
-        url: Endpoint URL.
-        body: JSON body (contains secrets; never logged).
-
-    Returns:
-        The HTTP response.
-
-    Raises:
-        httpx.TransportError: When no response arrived.
-    """
-    async with httpx.AsyncClient(
-        timeout=_HTTP_TIMEOUT_SECONDS,
-        verify=kiro_config.SSL_VERIFY,  # process-scoped extra CA trust (see config.get_ssl_verify)
-    ) as client:
-        return await client.post(url, json=body, headers={"Content-Type": "application/json"})
-
-
-def _invalid(operation: str, problem: str) -> DeviceAuthError:
-    """
-    Args:
-        operation: AWS call name, e.g. "CreateToken".
-        problem: What was wrong (no response values).
-
-    Returns:
-        An invalid_response error.
-    """
-    return DeviceAuthError(
-        CODE_INVALID_RESPONSE, f"AWS {operation} returned an unexpected answer ({problem})"
-    )
-
-
-def _json_object(response: httpx.Response, operation: str) -> Dict[str, Any]:
-    """
-    Args:
-        response: HTTP response.
-        operation: AWS call name.
-
-    Returns:
-        The body as a JSON object.
-
-    Raises:
-        DeviceAuthError: invalid_response when the body is not a JSON object.
-    """
-    try:
-        data = response.json()
-    except (ValueError, UnicodeDecodeError):
-        raise _invalid(operation, "not JSON") from None
-    if not isinstance(data, dict):
-        raise _invalid(operation, "not a JSON object")
-    return data
-
-
-def _text(data: Dict[str, Any], key: str, operation: str) -> str:
-    """
-    Args:
-        data: Response object.
-        key: Field name.
-        operation: AWS call name.
-
-    Returns:
-        The field's non-empty text.
-
-    Raises:
-        DeviceAuthError: invalid_response when missing, empty or not text.
-    """
-    value = data.get(key)
-    if not isinstance(value, str) or not value:
-        raise _invalid(operation, f"missing {key}")
-    return value
-
-
-def _seconds(data: Dict[str, Any], key: str, operation: str) -> float:
-    """
-    Args:
-        data: Response object.
-        key: Field name of a time value in seconds.
-        operation: AWS call name.
-
-    Returns:
-        The value (an int or float, not a bool), finite and not negative.
-
-    Raises:
-        DeviceAuthError: invalid_response otherwise.
-    """
-    value = data.get(key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise _invalid(operation, f"missing {key}")
-    if not math.isfinite(value) or value < 0:
-        raise _invalid(operation, f"{key} out of range")
-    return float(value)
-
-
-def _timestamp(value: float, key: str, operation: str) -> float:
-    """
-    Args:
-        value: Unix time computed from a response.
-        key: Field it came from.
-        operation: AWS call name.
-
-    Returns:
-        The value, when the database timestamp format can hold it.
-
-    Raises:
-        DeviceAuthError: invalid_response otherwise.
-    """
-    if value > _MAX_TIMESTAMP:
-        raise _invalid(operation, f"{key} out of range")
-    return value
-
-
-def _https_url(value: object) -> Optional[str]:
-    """
-    Args:
-        value: Candidate URL from a response.
-
-    Returns:
-        The URL if it is an https URL with a host, else None.
-    """
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = httpx.URL(value)
-    except (httpx.InvalidURL, TypeError, ValueError):
-        return None
-    return value if parsed.scheme == "https" and parsed.host else None
-
-
-def _register_body() -> Dict[str, Any]:
-    """
-    Returns:
-        The RegisterClient body (a public client with the device-code scopes).
-    """
-    return {"clientName": CLIENT_NAME, "clientType": "public", "scopes": list(OIDC_SCOPES)}
-
-
-def _device_authorization_body(registration: ClientRegistration, start_url: str) -> Dict[str, Any]:
-    """
-    Args:
-        registration: The login's client.
-        start_url: IAM Identity Center start URL.
-
-    Returns:
-        The StartDeviceAuthorization body.
-    """
-    return {
-        "clientId": registration.client_id,
-        "clientSecret": registration.client_secret,
-        "startUrl": start_url,
-    }
-
-
-def _device_token_body(registration: ClientRegistration, device_code: str) -> Dict[str, Any]:
-    """
-    Args:
-        registration: The login's client.
-        device_code: Device code from StartDeviceAuthorization.
-
-    Returns:
-        The CreateToken body for the device-code grant.
-    """
-    return {
-        "clientId": registration.client_id,
-        "clientSecret": registration.client_secret,
-        "grantType": DEVICE_GRANT_TYPE,
-        "deviceCode": device_code,
-    }
-
-
-class OidcClient:
-    """Client for the three AWS SSO OIDC calls of a device-code login."""
-
-    def __init__(
-        self,
-        region: str,
-        *,
-        post: Optional[PostJson] = None,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        """
-        Args:
-            region: IAM Identity Center region.
-            post: Sends a JSON POST; the default opens one httpx client per call.
-            clock: Time source for expiry times.
-        """
-        self._base_url = f"https://oidc.{region}.amazonaws.com"
-        self._post = post or _default_post
-        self._clock = clock
-
-    async def _call(self, path: str, body: Dict[str, Any], operation: str) -> Dict[str, Any]:
-        """
-        POST to one endpoint and return a successful answer.
-
-        Args:
-            path: Endpoint path, e.g. "/token".
-            body: JSON body.
-            operation: AWS call name for messages.
-
-        Returns:
-            The JSON object of a 2xx answer.
-
-        Raises:
-            DeviceAuthError: network (no answer), server_error (5xx),
-                the OIDC ``error`` of a 4xx, or invalid_response.
-        """
-        try:
-            response = await self._post(f"{self._base_url}{path}", body)
-        except httpx.TransportError as e:
-            raise DeviceAuthError(
-                CODE_NETWORK, f"AWS {operation} could not be reached ({type(e).__name__})"
-            ) from None
-        status = response.status_code
-        if status >= 500:
-            raise DeviceAuthError(CODE_SERVER_ERROR, f"AWS {operation} failed (HTTP {status})")
-        if 400 <= status < 500:
-            code = _json_object(response, operation).get("error")
-            if not isinstance(code, str) or not _ERROR_CODE_RE.match(code):
-                raise _invalid(operation, f"HTTP {status} without an error code")
-            raise DeviceAuthError(code, f"AWS {operation} was refused ({code})")
-        if not 200 <= status < 300:
-            raise _invalid(operation, f"HTTP {status}")
-        return _json_object(response, operation)
-
-    async def register_client(self) -> ClientRegistration:
-        """
-        Register a public client for one login (RegisterClient).
-
-        Returns:
-            The registration.
-
-        Raises:
-            DeviceAuthError: When the call fails or the answer is unusable.
-        """
-        operation = "RegisterClient"
-        data = await self._call("/client/register", _register_body(), operation)
-        expires_at = _timestamp(
-            _seconds(data, "clientSecretExpiresAt", operation), "clientSecretExpiresAt", operation
-        )
-        return ClientRegistration(
-            client_id=_text(data, "clientId", operation),
-            client_secret=_text(data, "clientSecret", operation),
-            expires_at=expires_at,
-        )
-
-    async def start_device_authorization(
-        self, registration: ClientRegistration, start_url: str
-    ) -> DeviceAuthorization:
-        """
-        Start a device authorization (StartDeviceAuthorization).
-
-        Args:
-            registration: The login's client.
-            start_url: IAM Identity Center start URL.
-
-        Returns:
-            The device and user codes and where the user signs in.
-
-        Raises:
-            DeviceAuthError: When the call fails or the answer is unusable
-                (including a verificationUri that is not https).
-        """
-        operation = "StartDeviceAuthorization"
-        data = await self._call(
-            "/device_authorization", _device_authorization_body(registration, start_url), operation
-        )
-        verification_uri = _https_url(data.get("verificationUri"))
-        if verification_uri is None:
-            raise _invalid(operation, "verificationUri is not an https URL")
-        interval = data.get("interval", DEFAULT_POLL_INTERVAL)
-        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 1:
-            raise _invalid(operation, "interval out of range")
-        expires_in = _seconds(data, "expiresIn", operation)
-        return DeviceAuthorization(
-            device_code=_text(data, "deviceCode", operation),
-            user_code=_text(data, "userCode", operation),
-            verification_uri=verification_uri,
-            verification_uri_complete=_https_url(data.get("verificationUriComplete")),
-            expires_at=_timestamp(self._clock() + expires_in, "expiresIn", operation),
-            interval=interval,
-        )
-
-    async def create_token(self, registration: ClientRegistration, device_code: str) -> TokenSet:
-        """
-        Ask for the login's tokens (CreateToken with the device-code grant).
-
-        Args:
-            registration: The login's client.
-            device_code: Device code from StartDeviceAuthorization.
-
-        Returns:
-            The tokens.
-
-        Raises:
-            AuthorizationPending: The user has not finished signing in.
-            SlowDown: Poll less often.
-            DeviceAuthError: Any other failure.
-        """
-        operation = "CreateToken"
-        try:
-            data = await self._call("/token", _device_token_body(registration, device_code), operation)
-        except DeviceAuthError as e:
-            if e.code == _CODE_PENDING:
-                raise AuthorizationPending("Sign-in not finished yet") from None
-            if e.code == _CODE_SLOW_DOWN:
-                raise SlowDown("Polling too fast") from None
-            raise
-        expires_in = _seconds(data, "expiresIn", operation)
-        return TokenSet(
-            access_token=_text(data, "accessToken", operation),
-            refresh_token=_text(data, "refreshToken", operation),
-            expires_at=_timestamp(self._clock() + expires_in, "expiresIn", operation),
-        )
-
-
-def _format_timestamp(value: float) -> str:
-    """
-    Args:
-        value: Unix time.
-
-    Returns:
-        "YYYY-MM-DDTHH:MM:SSZ" in UTC (fractions are dropped, never rounded up).
-    """
-    moment = datetime.datetime.fromtimestamp(math.floor(value), datetime.timezone.utc)
-    return moment.strftime(_TIMESTAMP_FORMAT)
-
-
-def _make_private_dirs(directory: Path) -> None:
-    """
-    Create a directory and its missing parents; each one created gets mode 0700.
-
-    Args:
-        directory: Directory to create.
-
-    Raises:
-        OSError: If a directory cannot be created.
-    """
-    missing = []
-    current = directory
-    while not current.exists():
-        missing.append(current)
-        if current.parent == current:
-            break
-        current = current.parent
-    for path in reversed(missing):
-        path.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(path, 0o700)  # mkdir's mode is reduced by the umask; best effort on Windows
-
-
-def _fill_kiro_cli_db(
-    conn: sqlite3.Connection,
-    *,
-    registration: ClientRegistration,
-    tokens: TokenSet,
-    region: str,
-    start_url: str,
-    profile_arn: str,
-) -> None:
-    """
-    Create the kiro-cli tables and rows in an empty database.
-
-    Args:
-        conn: Connection to the new database.
-        registration: The login's client.
-        tokens: The login's tokens.
-        region: IAM Identity Center region.
-        start_url: IAM Identity Center start URL.
-        profile_arn: CodeWhisperer profile ARN.
-    """
-    token = {
-        "access_token": tokens.access_token,
-        "refresh_token": tokens.refresh_token,
-        "expires_at": _format_timestamp(tokens.expires_at),
-        "region": region,
-        "start_url": start_url,
-        "oauth_flow": _OAUTH_FLOW,
-        "scopes": list(OIDC_SCOPES),
-    }
-    device_registration = {
-        "client_id": registration.client_id,
-        "client_secret": registration.client_secret,
-        "client_secret_expires_at": _format_timestamp(registration.expires_at),
-        "region": region,
-        "oauth_flow": _OAUTH_FLOW,
-        "scopes": list(OIDC_SCOPES),
-    }
-    with conn:
-        conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
-        conn.execute("CREATE TABLE state (key TEXT PRIMARY KEY, value BLOB)")
-        conn.executemany(
-            "INSERT INTO auth_kv (key, value) VALUES (?, ?)",
-            [
-                (_TOKEN_KEY, json.dumps(token)),
-                (_REGISTRATION_KEY, json.dumps(device_registration)),
-            ],
-        )
-        conn.execute(
-            "INSERT INTO state (key, value) VALUES (?, ?)",
-            (_PROFILE_STATE_KEY, json.dumps({"arn": profile_arn})),
-        )
-
-
-def write_kiro_cli_db(
-    path: Path,
-    *,
-    registration: ClientRegistration,
-    tokens: TokenSet,
-    region: str,
-    start_url: str,
-    profile_arn: str,
-) -> None:
-    """
-    Write a login as a kiro-cli database, replacing any file at ``path``.
-
-    The database is built in ``<path>.tmp-<random>`` in the same directory
-    (created with mode 0700 when missing), made mode 0600, and moved over
-    ``path`` with os.replace, so a reader sees the old file or the new one,
-    never a partial one. No temp file remains on success or failure.
-
-    Args:
-        path: Database file to write.
-        registration: The login's client.
-        tokens: The login's tokens.
-        region: IAM Identity Center region.
-        start_url: IAM Identity Center start URL.
-        profile_arn: CodeWhisperer profile ARN.
-
-    Raises:
-        OSError: If a directory or file cannot be written.
-        sqlite3.Error: If SQLite cannot build the database.
-    """
-    path = Path(path)
-    _make_private_dirs(path.parent)
-    temp = path.with_name(f"{path.name}.tmp-{secrets.token_hex(8)}")
-    done = False
-    try:
-        # Created 0600 before any secret is written into it
-        os.close(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        os.chmod(temp, 0o600)
-        conn = sqlite3.connect(str(temp))
-        try:
-            _fill_kiro_cli_db(
-                conn, registration=registration, tokens=tokens, region=region,
-                start_url=start_url, profile_arn=profile_arn,
-            )
-        finally:
-            conn.close()
-        os.replace(temp, path)
-        done = True
-    finally:
-        if not done:
-            for leftover in (temp, Path(f"{temp}-journal")):
-                try:
-                    leftover.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as e:
-                    logger.warning(f"Could not delete the temporary file {leftover.name}: {e.strerror}")
 
 
 @dataclass

@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 
 """
-Unit tests for kiro.platform.device_auth: the AWS OIDC device-code client,
-the kiro-cli database writer and the device-flow manager.
+Unit tests for device-code login: the AWS OIDC device-code client
+(kiro.platform.oidc), the kiro-cli database writer (kiro.platform.kiro_cli_db)
+and the device-flow manager (kiro.platform.device_auth).
 
 The OIDC endpoint is a scripted fake ``post`` callable returning real
 httpx.Response objects (the session-wide network block replaces
@@ -608,7 +609,7 @@ class TestKiroCliDb:
         path = tmp_path / "a1" / "data.sqlite3"
         _write_db(path, "refresh-old")
 
-        with patch("kiro.platform.device_auth.os.replace", side_effect=OSError(28, "No space left")):
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=OSError(28, "No space left")):
             with pytest.raises(OSError):
                 _write_db(path, "refresh-new")
 
@@ -1156,7 +1157,7 @@ class TestDeviceFlows:
         env.fake.token_script = ["success"]
         flows = env.flows()
 
-        with patch("kiro.platform.device_auth.os.replace", side_effect=OSError(28, "No space left")):
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=OSError(28, "No space left")):
             flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
 
         assert (flow.state, flow.error) == ("failed", "write_failed")
@@ -1236,7 +1237,7 @@ class TestDeviceFlows:
             real_replace(src, dst)
 
         env.fake.token_script = ["success"]
-        with patch("kiro.platform.device_auth.os.replace", side_effect=paused_replace):
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=paused_replace):
             flow = await flows.start(purpose="reauth", actor="admin", account_id=account_id)
             assert await asyncio.to_thread(started.wait, 5)
             await env.registry.remove(account_id, actor="admin")
@@ -1608,7 +1609,7 @@ class TestDefaultPost:
                 posts.append((url, headers))
                 return await fake.post(url, json)
 
-        with patch("kiro.platform.device_auth.httpx.AsyncClient", _Client):
+        with patch("kiro.platform.oidc.httpx.AsyncClient", _Client):
             client = OidcClient(REGION, clock=_Clock(START))
             registration = await client.register_client()
             await client.create_token(registration, DEVICE_CODE)
@@ -1639,7 +1640,7 @@ class TestDefaultPost:
                 """Fail like a connection that timed out."""
                 raise httpx.ConnectTimeout("timed out (test)", request=httpx.Request("POST", url))
 
-        with patch("kiro.platform.device_auth.httpx.AsyncClient", _Client):
+        with patch("kiro.platform.oidc.httpx.AsyncClient", _Client):
             with pytest.raises(DeviceAuthError) as caught:
                 await OidcClient(REGION).register_client()
 
@@ -1685,3 +1686,51 @@ class TestRuntimeDeviceFlows:
             await runtime.close()
 
         assert order[:2] == ["flows", "store"]
+
+
+# Public names that lived in device_auth before the split, by the module that now defines them
+_MOVED_PUBLIC_NAMES = {
+    "kiro.platform.oidc": (
+        "OIDC_SCOPES", "CLIENT_NAME", "DEVICE_GRANT_TYPE", "DEFAULT_POLL_INTERVAL",
+        "CODE_NETWORK", "CODE_SERVER_ERROR", "CODE_INVALID_RESPONSE", "CODE_ACCESS_DENIED",
+        "CODE_EXPIRED_TOKEN", "CODE_INVALID_GRANT", "DeviceAuthError", "AuthorizationPending",
+        "SlowDown", "ClientRegistration", "DeviceAuthorization", "TokenSet", "PostJson", "OidcClient",
+    ),
+    "kiro.platform.kiro_cli_db": ("write_kiro_cli_db",),
+}
+
+
+class TestModuleSplit:
+    """device_auth keeps exporting what moved to kiro.platform.oidc and kiro.platform.kiro_cli_db."""
+
+    @pytest.mark.parametrize("module_name", sorted(_MOVED_PUBLIC_NAMES))
+    def test_reexported_names_are_the_new_modules_objects(self, module_name: str) -> None:
+        """
+        What it does: compares each moved name in device_auth with the one in its new module.
+        Purpose: old imports get the same object, and classes and functions are defined in the new module.
+        """
+        import importlib
+        import inspect
+
+        import kiro.platform.device_auth as device_auth_module
+
+        module = importlib.import_module(module_name)
+
+        for name in _MOVED_PUBLIC_NAMES[module_name]:
+            value = getattr(module, name)
+            assert getattr(device_auth_module, name) is value, name
+            if inspect.isclass(value) or inspect.isfunction(value):
+                assert value.__module__ == module_name, name
+
+    def test_moved_private_helpers_are_gone_from_device_auth(self) -> None:
+        """What it does: no private helper or constant of the moved code is still defined in device_auth."""
+        import kiro.platform.device_auth as device_auth_module
+
+        for name in (
+            "_default_post", "_invalid", "_json_object", "_text", "_seconds", "_timestamp",
+            "_https_url", "_register_body", "_device_authorization_body", "_device_token_body",
+            "_CODE_PENDING", "_CODE_SLOW_DOWN", "_HTTP_TIMEOUT_SECONDS", "_ERROR_CODE_RE",
+            "_MAX_TIMESTAMP", "_format_timestamp", "_make_private_dirs", "_fill_kiro_cli_db",
+            "_TIMESTAMP_FORMAT", "_OAUTH_FLOW", "_TOKEN_KEY", "_REGISTRATION_KEY", "_PROFILE_STATE_KEY",
+        ):
+            assert not hasattr(device_auth_module, name), name
