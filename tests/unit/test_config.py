@@ -1715,7 +1715,7 @@ class TestPlatformConfig:
     """Tests for the team platform settings in kiro.config."""
 
     @staticmethod
-    def _reload(monkeypatch, tmp_path, **env):
+    def _reload(monkeypatch, **env):
         """Reload kiro.config with a clean platform environment plus overrides."""
         import importlib
         import kiro.config as config_module
@@ -1734,12 +1734,12 @@ class TestPlatformConfig:
             importlib.reload(config_module)
         return config_module
 
-    def test_platform_defaults(self, monkeypatch, tmp_path):
+    def test_platform_defaults(self, monkeypatch):
         """
         What it does: Reloads kiro.config with no platform variables set.
         Purpose: The platform is off by default with the documented limits.
         """
-        cfg = self._reload(monkeypatch, tmp_path)
+        cfg = self._reload(monkeypatch)
 
         assert cfg.PLATFORM_ENABLED is False
         assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 24
@@ -1753,29 +1753,29 @@ class TestPlatformConfig:
         Purpose: Windows hosts keep platform data under %LOCALAPPDATA%.
         """
         local = tmp_path / "AppData/Local"
-        cfg = self._reload(monkeypatch, tmp_path, LOCALAPPDATA=str(local))
+        cfg = self._reload(monkeypatch, LOCALAPPDATA=str(local))
 
         assert cfg.PLATFORM_DATA_DIR == str(
             Path(tmp_path) / "AppData/Local/kiro-gateway/platform"
         )
 
-    def test_platform_data_dir_defaults_under_local_state(self, monkeypatch, tmp_path):
+    def test_platform_data_dir_defaults_under_local_state(self, monkeypatch):
         """
         What it does: Leaves LOCALAPPDATA and PLATFORM_DATA_DIR unset.
         Purpose: Linux hosts default to ~/.local/state/kiro-gateway/platform.
         """
-        cfg = self._reload(monkeypatch, tmp_path)
+        cfg = self._reload(monkeypatch)
 
         assert cfg.PLATFORM_DATA_DIR.endswith(
             str(Path(".local/state/kiro-gateway/platform"))
         )
 
-    def test_platform_concurrency_floor_is_one(self, monkeypatch, tmp_path):
+    def test_platform_concurrency_floor_is_one(self, monkeypatch):
         """
         What it does: Sets PLATFORM_DEFAULT_CONCURRENCY=0.
         Purpose: A member can never be configured with zero request slots.
         """
-        cfg = self._reload(monkeypatch, tmp_path, PLATFORM_DEFAULT_CONCURRENCY="0")
+        cfg = self._reload(monkeypatch, PLATFORM_DEFAULT_CONCURRENCY="0")
 
         assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 1
 
