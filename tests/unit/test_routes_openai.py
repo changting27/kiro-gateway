@@ -18,12 +18,16 @@ from unittest.mock import AsyncMock, Mock, patch, MagicMock
 from datetime import datetime, timezone
 import json
 import time
+from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from kiro.routes_openai import verify_api_key, router
 from kiro.config import PROXY_API_KEY, APP_VERSION, HEALTH_CHECK_METHODS
+
+if TYPE_CHECKING:
+    from kiro.platform.runtime import PlatformRuntime
 
 
 # =============================================================================
@@ -3004,8 +3008,25 @@ class TestPlatformApiKeys:
     """API keys through platform members on the OpenAI surface."""
 
     @staticmethod
-    def _issue(run_sync, platform_runtime, name: str = "Alice") -> str:
+    def _issue(
+        run_sync: Callable[[Coroutine[Any, Any, str]], str],
+        platform_runtime: "PlatformRuntime",
+        name: str = "Alice",
+    ) -> str:
+        """
+        Create a member and issue its key.
+
+        Args:
+            run_sync: The run_sync fixture.
+            platform_runtime: The active runtime.
+            name: Member name.
+
+        Returns:
+            The plaintext key.
+        """
+
         async def go() -> str:
+            """Create the member, then issue the key."""
             member = await platform_runtime.members.create_member(
                 name, allowance_credits=10.0, concurrency=2, actor="admin"
             )
@@ -3069,3 +3090,86 @@ class TestPlatformApiKeys:
             monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
         response = test_client.get("/v1/models", headers={"Authorization": header})
         assert response.status_code == 401
+
+    @pytest.mark.parametrize("platform_on", [True, False], ids=["platform-on", "platform-off"])
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("GET", "/v1/models", None),
+            (
+                "POST",
+                "/v1/chat/completions",
+                {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}]},
+            ),
+        ],
+        ids=["models", "chat"],
+    )
+    def test_401_log_lines_never_contain_the_presented_key(
+        self, test_client, monkeypatch, request, method, path, body, platform_on
+    ):
+        """
+        What it does: Sends a wrong key (an unknown member-style key with the platform
+        on, a wrong shared key with it off) and captures every log line at DEBUG and up.
+        Purpose: The 401 is logged (the invalid-key WARNING and the [obs] summary line)
+        and no line, nor the 401 body, contains the presented key.
+        """
+        import kiro.config
+        from loguru import logger
+
+        if platform_on:
+            request.getfixturevalue("platform_runtime")
+            presented = "sk-kg-EXAMPLE-unknown-member-key-0001"
+        else:
+            monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
+            presented = "wrong-shared-key-EXAMPLE-0001"
+        lines = []
+        sink_id = logger.add(lambda m: lines.append(str(m)), level="DEBUG")
+        try:
+            response = test_client.request(
+                method, path, headers={"Authorization": f"Bearer {presented}"}, json=body
+            )
+        finally:
+            logger.remove(sink_id)
+
+        assert response.status_code == 401
+        assert any("invalid API key" in line for line in lines)
+        assert any("[obs]" in line and "status=401" in line for line in lines)
+        assert presented not in "".join(lines)
+        assert presented not in response.text
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body"),
+        [
+            ("GET", "/v1/models", None),
+            (
+                "POST",
+                "/v1/chat/completions",
+                {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "Hi"}]},
+            ),
+        ],
+        ids=["models", "chat"],
+    )
+    def test_member_name_reaches_request_metrics(
+        self, test_client, platform_runtime, run_sync, method, path, body
+    ):
+        """
+        What it does: Calls a real route with a member key, then with PROXY_API_KEY
+        after the platform was turned off, recording every RequestMetrics.
+        Purpose: verify_api_key puts the member name on the request's metrics record
+        (its [obs] line and JSONL record); a shared-key request has no member. The chat
+        request is rejected by its failing upstream, which does not matter here.
+        """
+        import kiro.config
+        import kiro.observability as obs
+
+        key = self._issue(run_sync, platform_runtime)
+        records = []
+        with patch.object(obs, "record_request", side_effect=records.append):
+            test_client.request(method, path, headers={"Authorization": f"Bearer {key}"}, json=body)
+            with patch.object(kiro.config, "PLATFORM_ENABLED", False):
+                test_client.request(
+                    method, path, headers={"Authorization": f"Bearer {PROXY_API_KEY}"}, json=body
+                )
+
+        assert [record.member for record in records] == ["Alice", None]
+        assert records[0].path == path

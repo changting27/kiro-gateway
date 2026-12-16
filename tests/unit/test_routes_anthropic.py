@@ -14,12 +14,16 @@ import pytest
 from unittest.mock import AsyncMock, Mock, patch, MagicMock
 from datetime import datetime, timezone
 import json
+from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from kiro.routes_anthropic import verify_anthropic_api_key, router
 from kiro.config import PROXY_API_KEY
+
+if TYPE_CHECKING:
+    from kiro.platform.runtime import PlatformRuntime
 
 
 # =============================================================================
@@ -3363,8 +3367,25 @@ class TestPlatformApiKeys:
     }
 
     @staticmethod
-    def _issue(run_sync, platform_runtime, name: str = "Alice") -> str:
+    def _issue(
+        run_sync: Callable[[Coroutine[Any, Any, str]], str],
+        platform_runtime: "PlatformRuntime",
+        name: str = "Alice",
+    ) -> str:
+        """
+        Create a member and issue its key.
+
+        Args:
+            run_sync: The run_sync fixture.
+            platform_runtime: The active runtime.
+            name: Member name.
+
+        Returns:
+            The plaintext key.
+        """
+
         async def go() -> str:
+            """Create the member, then issue the key."""
             member = await platform_runtime.members.create_member(
                 name, allowance_credits=10.0, concurrency=2, actor="admin"
             )
@@ -3433,3 +3454,78 @@ class TestPlatformApiKeys:
         )
         assert response.status_code == 401
         assert response.json()["detail"]["error"]["type"] == "authentication_error"
+
+    @pytest.mark.parametrize("platform_on", [True, False], ids=["platform-on", "platform-off"])
+    @pytest.mark.parametrize("header", ["x-api-key", "Authorization"])
+    @pytest.mark.parametrize(
+        "path", ["/v1/messages/count_tokens", "/v1/messages"], ids=["count-tokens", "messages"]
+    )
+    def test_401_log_lines_never_contain_the_presented_key(
+        self, test_client, monkeypatch, request, path, header, platform_on
+    ):
+        """
+        What it does: Sends a wrong key in x-api-key or as a Bearer token (an unknown
+        member-style key with the platform on, a wrong shared key with it off) and
+        captures every log line at DEBUG and up.
+        Purpose: The 401 is logged (the invalid-key WARNING and the [obs] summary line)
+        and no line, nor the 401 body, contains the presented key.
+        """
+        import kiro.config
+        from loguru import logger
+
+        if platform_on:
+            request.getfixturevalue("platform_runtime")
+            presented = "sk-kg-EXAMPLE-unknown-member-key-0002"
+        else:
+            monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
+            presented = "wrong-shared-key-EXAMPLE-0002"
+        value = presented if header == "x-api-key" else f"Bearer {presented}"
+        body = {**self._BODY, "max_tokens": 16}
+        lines = []
+        sink_id = logger.add(lambda m: lines.append(str(m)), level="DEBUG")
+        try:
+            response = test_client.post(path, headers={header: value}, json=body)
+        finally:
+            logger.remove(sink_id)
+
+        assert response.status_code == 401
+        assert response.json()["detail"]["error"]["type"] == "authentication_error"
+        assert any("invalid API key" in line for line in lines)
+        assert any("[obs]" in line and "status=401" in line for line in lines)
+        assert presented not in "".join(lines)
+        assert presented not in response.text
+
+    @pytest.mark.parametrize("header", ["x-api-key", "Authorization"])
+    @pytest.mark.parametrize(
+        "path", ["/v1/messages/count_tokens", "/v1/messages"], ids=["count-tokens", "messages"]
+    )
+    def test_member_name_reaches_request_metrics(
+        self, test_client, platform_runtime, run_sync, path, header
+    ):
+        """
+        What it does: Calls a real route with a member key in x-api-key or as a Bearer
+        token, then with PROXY_API_KEY after the platform was turned off, recording
+        every RequestMetrics.
+        Purpose: verify_anthropic_api_key puts the member name on the request's
+        metrics record (its [obs] line and JSONL record); a shared-key request has no
+        member. The messages request is rejected by its failing upstream, which does
+        not matter here.
+        """
+        import kiro.config
+        import kiro.observability as obs
+
+        key = self._issue(run_sync, platform_runtime)
+
+        def auth(value: str) -> dict:
+            """Build the header carrying ``value``."""
+            return {header: value if header == "x-api-key" else f"Bearer {value}"}
+
+        body = {**self._BODY, "max_tokens": 16}
+        records = []
+        with patch.object(obs, "record_request", side_effect=records.append):
+            test_client.post(path, headers=auth(key), json=body)
+            with patch.object(kiro.config, "PLATFORM_ENABLED", False):
+                test_client.post(path, headers=auth(PROXY_API_KEY), json=body)
+
+        assert [record.member for record in records] == ["Alice", None]
+        assert records[0].path == path
