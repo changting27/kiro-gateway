@@ -128,7 +128,8 @@ class PlatformRuntime:
         Open the store, build the services and create the bootstrap admin.
 
         Admin web sessions are signed out when PLATFORM_ADMIN_SECRET changed
-        since the last start (checked against its scrypt fingerprint).
+        since the last start (checked against its scrypt fingerprint). On any
+        error after the store opened, the store is closed before it propagates.
 
         Args:
             settings: Platform settings.
@@ -140,7 +141,11 @@ class PlatformRuntime:
             A ready runtime.
 
         Raises:
-            RuntimeError: If this Python has no hashlib.scrypt; the store is closed.
+            PlatformStoreError: If the database was written by a newer gateway version.
+            PlatformInputError: If PROXY_API_KEY cannot become the bootstrap admin's key.
+            OSError: If the data directory or database file cannot be created.
+            sqlite3.Error: If SQLite cannot open or write the database.
+            RuntimeError: If this Python has no hashlib.scrypt.
         """
         store = PlatformStore(settings.data_dir / "platform.db")
         await store.open()
@@ -496,22 +501,37 @@ async def start_platform(
     """
     Create the runtime, activate it and warn about a stale proxy key.
 
+    If anything after activation raises, the runtime is deactivated and closed
+    before the error propagates.
+
     Args:
         settings: Validated platform settings.
         team_mode: Whether team mode is active (team_mode_active()).
 
     Returns:
         The active runtime.
+
+    Raises:
+        PlatformStoreError: If the database was written by a newer gateway version.
+        PlatformInputError: If PROXY_API_KEY cannot become the bootstrap admin's key.
+        OSError: If the data directory or database file cannot be created.
+        sqlite3.Error: If SQLite cannot open or write the database.
+        RuntimeError: If this Python has no hashlib.scrypt.
     """
     runtime = await PlatformRuntime.create(settings, team_mode=team_mode)
     set_active_runtime(runtime)
-    if runtime.members.resolve(settings.proxy_api_key) is None and any(
-        m.role == "admin" for m in runtime.members.list_members()
-    ):
-        logger.warning(
-            "PROXY_API_KEY does not resolve to a member key, so clients using it will get "
-            "401. Get the admin member a new key (re-invite it on the Members page and open "
-            "the link, or reset the key on its usage page) and update those clients."
-        )
-    logger.info("Platform runtime started")
+    try:
+        if runtime.members.resolve(settings.proxy_api_key) is None and any(
+            m.role == "admin" for m in runtime.members.list_members()
+        ):
+            logger.warning(
+                "PROXY_API_KEY does not resolve to a member key, so clients using it will get "
+                "401. Get the admin member a new key (re-invite it on the Members page and "
+                "open the link, or reset the key on its usage page) and update those clients."
+            )
+        logger.info("Platform runtime started")
+    except BaseException:
+        set_active_runtime(None)
+        await runtime.close()
+        raise
     return runtime

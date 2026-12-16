@@ -3,7 +3,7 @@
 """Tests for kiro.platform.api_auth: the key check shared by both API surfaces."""
 
 import dataclasses
-from typing import List
+from typing import Any, List
 
 import pytest
 from loguru import logger
@@ -198,6 +198,50 @@ class TestStaleProxyKeyWarning:
                 await runtime.close()
 
         assert not any("PROXY_API_KEY" in m for m in messages)
+
+
+class TestStartPlatformErrors:
+    """start_platform() leaves nothing behind when it fails after activation."""
+
+    @pytest.mark.asyncio
+    async def test_failure_after_activation_deactivates_and_closes(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """
+        What it does: The stale-key check raises after the runtime was activated.
+        Purpose: start_platform deactivates the runtime and closes its store before
+        the error propagates, so no caller is left with an active, half-started runtime.
+        """
+        from kiro.platform.members import MemberService
+
+        created: List[PlatformRuntime] = []
+        real_create = PlatformRuntime.create
+
+        async def recording_create(*args: Any, **kwargs: Any) -> PlatformRuntime:
+            """Keep the runtime start_platform builds."""
+            runtime = await real_create(*args, **kwargs)
+            created.append(runtime)
+            return runtime
+
+        def failing_resolve(self: MemberService, presented: str) -> None:
+            """Fail like an unexpected bug in the stale-key check."""
+            raise RuntimeError("forced resolve failure")
+
+        monkeypatch.setattr(PlatformRuntime, "create", recording_create)
+        monkeypatch.setattr(MemberService, "resolve", failing_resolve)
+        settings = PlatformSettings.for_tests(tmp_path / "platform")
+        try:
+            with pytest.raises(RuntimeError, match="forced resolve failure"):
+                await start_platform(settings)
+            active = get_active_runtime()
+        finally:
+            set_active_runtime(None)
+            for runtime in created:
+                await runtime.close()
+
+        assert active is None
+        assert len(created) == 1
+        assert created[0].store._executor is None  # store closed by start_platform
 
 
 class TestCallerContext:
