@@ -14,6 +14,7 @@ import hmac
 import re
 import sqlite3
 import threading
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pytest
@@ -484,7 +485,6 @@ class TestAdminSecretChange:
         assert admin_secret_fingerprint_matches("s" * 32, await _fingerprint_row(store))
         assert await sessions.sign_out_admins_on_secret_change("s" * 32) == 0
 
-
     async def test_stored_fingerprint_is_salted_scrypt_not_a_fast_hash(
         self, tmp_path, clock
     ) -> None:
@@ -607,7 +607,7 @@ class TestAdminSecretChange:
         Purpose: Production fingerprints keep n = 2**14; the test session runs at
             2**4 only because tests/conftest.py patches the attribute.
         """
-        tree = ast.parse(open(sessions_module.__file__, encoding="utf-8").read())
+        tree = ast.parse(Path(sessions_module.__file__).read_text(encoding="utf-8"))
         values = [
             node.value
             for node in tree.body

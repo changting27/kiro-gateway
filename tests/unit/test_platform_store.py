@@ -10,6 +10,7 @@ import os
 import sqlite3
 import stat
 import time
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -83,9 +84,19 @@ class _FailingExecute:
         self._conn.rollback()
 
 
-def _refuse_replace(src: object, dst: object) -> None:
-    """os.replace stand-in that fails like a full or read-only disk."""
-    raise OSError("cannot move the snapshot into place (test)")
+class _OsWithFailingReplace:
+    """
+    Stands in for the os module inside kiro.platform.store only: replace fails
+    like a full or read-only disk, every other attribute is the real one.
+    """
+
+    @staticmethod
+    def replace(src: object, dst: object) -> None:
+        """Fail instead of moving the snapshot into place."""
+        raise OSError("cannot move the snapshot into place (test)")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
 
 
 class TestPlatformStoreSuccess:
@@ -412,8 +423,6 @@ class TestPlatformStoreErrors:
         Purpose: A failure leaves neither a truncated .db nor a .tmp, so the retry
             writes a readable snapshot instead of skipping the day.
         """
-        from kiro.platform import store as store_module
-
         await store.run(lambda c: c.execute("INSERT INTO settings VALUES ('a', 'b')"))
         snap_dir = tmp_path / "snaps"
         day = datetime.date(2026, 12, 1)
@@ -423,7 +432,9 @@ class TestPlatformStoreErrors:
                 patch.setattr(store, "_conn", _FailingBackup(real_conn))
                 expected = sqlite3.OperationalError
             else:
-                patch.setattr(store_module.os, "replace", _refuse_replace)
+                # Only the os name store.py looks up; the process-wide os.replace is untouched
+                patch.setattr(store_module, "os", _OsWithFailingReplace())
+                assert os.replace is not _OsWithFailingReplace.replace
                 expected = OSError
             with pytest.raises(expected, match="test"):
                 await store.snapshot(snap_dir, 7, day)
