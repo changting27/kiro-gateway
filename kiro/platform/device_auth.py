@@ -56,7 +56,7 @@ from kiro.platform.accounts import (
     SOURCE_ADMIN_LOGIN,
     SOURCE_OWNER_LOGIN,
     AccountRegistry,
-    _validate_name,
+    validate_account_name,
 )
 from kiro.platform.errors import PlatformInputError
 from kiro.platform.invites import InviteService
@@ -789,8 +789,9 @@ class DeviceFlowManager:
     ) -> None:
         """
         Args:
-            settings: Platform settings (device login configuration, data_dir).
-            registry: Account registry that adds and re-authorizes accounts.
+            settings: Platform settings (device login configuration).
+            registry: Account registry that adds and re-authorizes accounts; its
+                accounts_dir is where new token files are written.
             invites: Invite service for owner joins.
             oidc_factory: Builds the OIDC client for a region.
             clock: Time source.
@@ -802,7 +803,7 @@ class DeviceFlowManager:
         self._oidc_factory = oidc_factory
         self._clock = clock
         self._sleep = sleep
-        self._accounts_dir = settings.data_dir / "accounts"
+        self._accounts_dir = registry.accounts_dir
         self._flows: Dict[str, DeviceFlow] = {}
         self._tasks: Dict[str, "asyncio.Task[None]"] = {}
         # Uniqueness keys of start() calls still talking to AWS
@@ -878,7 +879,7 @@ class DeviceFlowManager:
             raise PlatformInputError("A device login needs an actor")
         if not self._settings.device_login_configured:
             raise PlatformInputError(NOT_CONFIGURED_MESSAGE)
-        label = _validate_name(name)
+        label = validate_account_name(name)
         if purpose == PURPOSE_OWNER_JOIN and not _is_id(owner_member_id):
             raise PlatformInputError("An owner login needs its member")
         if purpose == PURPOSE_REAUTH:

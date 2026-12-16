@@ -1341,6 +1341,36 @@ class TestDeviceFlows:
         assert env.fake.calls == []
 
     @pytest.mark.asyncio
+    async def test_flows_write_into_the_registrys_accounts_dir(self, flow_env) -> None:
+        """
+        What it does: #89: the flow manager gets settings whose data_dir differs from
+        the registry's database directory.
+        Purpose: the account is still written under AccountRegistry.accounts_dir (the
+        one place it is derived) and joins the pool; nothing is written under the
+        other data_dir.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        other = env.tmp_path / "other-data-dir"
+        flows = env.flows(settings=PlatformSettings.for_tests(other))
+
+        flow = await flows.start(purpose="admin_add", actor="admin")
+        await _settle(flows, flow)
+
+        assert (flow.state, flow.error) == ("succeeded", None)
+        (record,) = env.registry.list_records()
+        assert Path(record.db_path).parent.parent == env.registry.accounts_dir.resolve()
+        assert not (other / "accounts").exists()
+
+    def test_uses_the_registrys_account_name_check(self) -> None:
+        """What it does: device_auth checks names with the registry's public validate_account_name."""
+        import kiro.platform.accounts as accounts_module
+        import kiro.platform.device_auth as device_auth_module
+
+        assert device_auth_module.validate_account_name is accounts_module.validate_account_name
+        assert not hasattr(device_auth_module, "_validate_name")
+
+    @pytest.mark.asyncio
     async def test_start_rejects_bad_arguments(self, flow_env) -> None:
         """What it does: an unknown purpose, a missing owner or a bad name is refused before an AWS call."""
         env = flow_env

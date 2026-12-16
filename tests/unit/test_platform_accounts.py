@@ -305,6 +305,46 @@ async def _members(store: PlatformStore, *names: str) -> List[int]:
     return ids
 
 
+class TestAccountNameAndDirectory:
+    """#89: the public account-name check and the one place the accounts directory comes from."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [(None, None), ("  Team A  ", "Team A"), ("n" * 64, "n" * 64), ("\u56e2\u961f", "\u56e2\u961f")],
+        ids=["none", "stripped", "longest", "unicode"],
+    )
+    def test_validate_account_name_accepts(self, value, expected) -> None:
+        """What it does: None and 1..64 characters after stripping are accepted, stripped."""
+        from kiro.platform.accounts import validate_account_name
+
+        assert validate_account_name(value) == expected
+
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [("", "1 to 64"), ("   ", "1 to 64"), ("n" * 65, "1 to 64"), (5, "text"), (True, "text")],
+        ids=["empty", "blank", "too-long", "number", "bool"],
+    )
+    def test_validate_account_name_rejects(self, value, message) -> None:
+        """What it does: empty, blank, too long and non-text names raise PlatformInputError."""
+        from kiro.platform.accounts import validate_account_name
+
+        with pytest.raises(PlatformInputError, match=message):
+            validate_account_name(value)
+
+    @pytest.mark.asyncio
+    async def test_accounts_dir_is_next_to_the_platform_database(self, env) -> None:
+        """
+        What it does: Reads AccountRegistry.accounts_dir.
+        Purpose: It is <data_dir>/accounts/, next to platform.db, and in_accounts_dir
+        checks against it.
+        """
+        registry = await env.registry(await env.manager())
+
+        assert registry.accounts_dir == env.store.db_path.parent / "accounts"
+        assert registry.in_accounts_dir(registry.accounts_dir / "x" / "data.sqlite3")
+        assert not registry.in_accounts_dir(registry.accounts_dir)
+
+
 class TestRegistrationExpiry:
     """read_registration_expiry() parses client_secret_expires_at read-only."""
 

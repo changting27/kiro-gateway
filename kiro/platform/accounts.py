@@ -100,6 +100,9 @@ _GATEWAY_SOURCES = (SOURCE_ADMIN_LOGIN, SOURCE_OWNER_LOGIN)
 MAX_ACCOUNT_NAME_LENGTH = 64
 MAX_PATH_LENGTH = 4096
 
+# Directory under the platform data directory that holds gateway-written token files
+ACCOUNTS_DIR_NAME = "accounts"
+
 # settings row written once the first start imported credentials.json
 _IMPORTED_SETTING = "accounts_imported"
 
@@ -319,8 +322,10 @@ def read_registration_expiry(db_path: Path) -> Optional[float]:
     return _parse_utc_timestamp(registration.get("client_secret_expires_at"))
 
 
-def _validate_name(name: object) -> Optional[str]:
+def validate_account_name(name: object) -> Optional[str]:
     """
+    Check an account label (the registry and the device-login flows use this one check).
+
     Args:
         name: None (no name) or a label.
 
@@ -440,7 +445,7 @@ class AccountRegistry:
         self._store = store
         self.manager = manager
         self._clock = clock
-        self._accounts_dir = store.db_path.parent / "accounts"
+        self._accounts_dir = store.db_path.parent / ACCOUNTS_DIR_NAME
         self._records: Dict[int, AccountRecord] = {r.id: r for r in records}
         self._by_pool: Dict[str, int] = {r.pool_id: r.id for r in records}
         # Pool ids being added: not selectable until their row is written
@@ -496,6 +501,16 @@ class AccountRegistry:
     # ------------------------------------------------------------------
     # Lookups
     # ------------------------------------------------------------------
+
+    @property
+    def accounts_dir(self) -> Path:
+        """
+        Returns:
+            <data_dir>/accounts/ (next to platform.db): the only directory the
+            gateway writes token files to or deletes them from. Every other
+            module takes it from here.
+        """
+        return self._accounts_dir
 
     def get(self, account_id: int) -> Optional[AccountRecord]:
         """
@@ -909,7 +924,7 @@ class AccountRegistry:
         """
         if not isinstance(path, str) or not path.strip() or len(path) > MAX_PATH_LENGTH:
             raise PlatformInputError(f"Enter a database file path (at most {MAX_PATH_LENGTH} characters)")
-        label = _validate_name(name)
+        label = validate_account_name(name)
         try:
             db_path, resolved, identity = await asyncio.to_thread(
                 self._inspect_admin_path, path.strip()
@@ -959,7 +974,7 @@ class AccountRegistry:
             isinstance(reauth_due_at, (int, float)) and math.isfinite(reauth_due_at)
         ):
             raise PlatformInputError("Re-authorization time must be a finite number")
-        label = _validate_name(name)
+        label = validate_account_name(name)
         db_path = Path(db_path)
         try:
             resolved, identity = await asyncio.to_thread(self._inspect_gateway_db, db_path)
@@ -1161,7 +1176,7 @@ class AccountRegistry:
         Raises:
             PlatformInputError: Unknown account or invalid name.
         """
-        label = _validate_name(name)
+        label = validate_account_name(name)
         return await self._update(
             account_id, {"name": label}, actor=actor, action="account.rename", detail={"name": label}
         )
