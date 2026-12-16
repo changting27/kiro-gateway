@@ -1549,6 +1549,71 @@ class TestDeviceFlows:
         assert not old._lock.locked()
 
     @pytest.mark.asyncio
+    async def test_reauth_retires_the_old_auth_manager(self, flow_env) -> None:
+        """
+        What it does: while the re-authorization replaces the token file (holding the old
+        auth manager's lock), a force_refresh on the old auth manager (as after a 403) waits
+        for that lock. Its refresh request is held until the re-authorization has finished.
+        Purpose: the old auth manager is retired before the lock is released, so the waiting
+        refresh raises ValueError, sends nothing and saves nothing; the file keeps the new
+        login's tokens.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        db_path = Path(record.db_path)
+        old = KiroAuthManager(sqlite_db=str(db_path))
+        env.manager.get_account(record.pool_id).auth_manager = old
+        posts: List[str] = []
+        refresh_release = asyncio.Event()
+
+        async def held_refresh(
+            url: str, payload: Dict[str, Any], headers: Dict[str, str], label: str
+        ) -> httpx.Response:
+            posts.append(url)
+            await refresh_release.wait()
+            return _response(url, 200, {
+                "accessToken": "access-token-EXAMPLE-OLD",
+                "refreshToken": "refresh-token-EXAMPLE-OLD",
+                "expiresIn": TOKEN_EXPIRES_IN,
+            })
+
+        real_replace = os.replace
+        started, write_release = threading.Event(), threading.Event()
+
+        def paused_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path:
+                started.set()
+                write_release.wait(5)
+            real_replace(src, dst)
+
+        env.fake.token_script = ["success"]
+        with patch.object(old, "_post_refresh_request", new=held_refresh), \
+                patch("kiro.auth.SQLITE_READONLY", False), \
+                patch("kiro.platform.kiro_cli_db.os.replace", side_effect=paused_replace):
+            flow = await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+            assert await asyncio.to_thread(started.wait, 5)
+            lock_held_during_write = old._lock.locked()
+            refresh = asyncio.create_task(old.force_refresh())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            refresh_waited = not refresh.done()
+            write_release.set()
+            await _settle(flows, flow)
+            refresh_release.set()
+            (outcome,) = await asyncio.wait_for(asyncio.gather(refresh, return_exceptions=True), 5.0)
+
+        assert lock_held_during_write is True and refresh_waited is True
+        assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+        assert isinstance(outcome, ValueError) and "replaced by a new login" in str(outcome)
+        assert posts == []
+        assert KiroAuthManager(sqlite_db=str(db_path))._refresh_token == f"{REFRESH_TOKEN}-2"
+        assert old._refresh_token is None and not old._lock.locked()
+        assert env.manager.get_account(record.pool_id).auth_manager is not old
+
+    @pytest.mark.asyncio
     async def test_reauth_refused_after_write_deletes_the_new_file(self, flow_env) -> None:
         """
         What it does: the write finishes, then replace_gateway_tokens finds the account gone

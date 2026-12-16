@@ -439,6 +439,108 @@ class TestKiroAuthManagerForceRefresh:
             mock_client.post.assert_called_once()
 
 
+class TestKiroAuthManagerRetire:
+    """retire(): a manager whose credentials file was replaced stops using and saving them."""
+
+    @staticmethod
+    def _retired_sqlite_manager(tmp_path) -> KiroAuthManager:
+        """An AWS SSO OIDC manager on a fictional kiro-cli database, retired."""
+        import sqlite3
+
+        db_file = tmp_path / "data.sqlite3"
+        conn = sqlite3.connect(str(db_file))
+        with conn:
+            conn.execute("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)")
+            conn.executemany("INSERT INTO auth_kv (key, value) VALUES (?, ?)", [
+                ("kirocli:odic:token", json.dumps({
+                    "access_token": "old_access_token_EXAMPLE",
+                    "refresh_token": "old_refresh_token_EXAMPLE",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "region": "us-east-1",
+                })),
+                ("kirocli:odic:device-registration", json.dumps({
+                    "client_id": "client_id_EXAMPLE",
+                    "client_secret": "client_secret_EXAMPLE",
+                    "region": "us-east-1",
+                })),
+            ])
+        conn.close()
+        manager = KiroAuthManager(sqlite_db=str(db_file))
+        assert manager.auth_type == AuthType.AWS_SSO_OIDC
+        manager.retire()
+        return manager
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get_access_token", "force_refresh"])
+    async def test_token_methods_raise_and_nothing_is_sent_or_saved(self, tmp_path, method):
+        """
+        What it does: calls get_access_token or force_refresh on a retired manager.
+        Purpose: both raise ValueError (http_client maps it to AccountAuthError), and no
+        refresh request, credentials reload or save happens.
+        """
+        manager = self._retired_sqlite_manager(tmp_path)
+
+        with patch.object(manager, "_post_refresh_request", new_callable=AsyncMock) as post, \
+                patch.object(manager, "_load_credentials_from_sqlite") as load, \
+                patch.object(manager, "_save_credentials_to_sqlite") as save_sqlite, \
+                patch.object(manager, "_save_credentials_to_file") as save_file:
+            with pytest.raises(ValueError, match="replaced by a new login"):
+                await getattr(manager, method)()
+
+        post.assert_not_awaited()
+        load.assert_not_called()
+        save_sqlite.assert_not_called()
+        save_file.assert_not_called()
+        assert not manager._lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_clears_tokens_and_is_safe_while_the_lock_is_held(self):
+        """
+        What it does: retires a manager whose lock is held by the caller.
+        Purpose: retire() never takes the lock (no deadlock) and clears both tokens.
+        """
+        manager = KiroAuthManager(
+            refresh_token="refresh_EXAMPLE", client_id="client_id_EXAMPLE",
+            client_secret="client_secret_EXAMPLE",
+        )
+        manager._access_token = "access_EXAMPLE"
+        manager._expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+
+        async def retire_under_lock() -> None:
+            async with manager._lock:
+                manager.retire()
+
+        await asyncio.wait_for(retire_under_lock(), 1.0)
+
+        assert (manager._access_token, manager._refresh_token, manager._expires_at) == (None, None, None)
+
+    @pytest.mark.parametrize("store", ["sqlite", "file"])
+    def test_save_methods_write_nothing(self, tmp_path, store):
+        """
+        What it does: calls both save methods directly after retire(), for a SQLite and a
+        JSON credentials store, with stale tokens put back in memory.
+        Purpose: the file on disk keeps its content, so this object never overwrites the
+        new credentials.
+        """
+        if store == "sqlite":
+            manager = self._retired_sqlite_manager(tmp_path)
+            path = tmp_path / "data.sqlite3"
+        else:
+            path = tmp_path / "creds.json"
+            path.write_text(json.dumps({"refreshToken": "new_refresh_EXAMPLE"}), encoding="utf-8")
+            manager = KiroAuthManager(creds_file=str(path))
+            manager.retire()
+        manager._access_token = "stale_access_EXAMPLE"
+        manager._refresh_token = "stale_refresh_EXAMPLE"
+        before = path.read_bytes()
+
+        with patch("kiro.auth.SQLITE_READONLY", False):
+            manager._save_credentials_to_sqlite()
+            manager._save_credentials_to_file()
+
+        assert path.read_bytes() == before
+
+
 class TestKiroAuthManagerProperties:
     """Tests for KiroAuthManager properties."""
     

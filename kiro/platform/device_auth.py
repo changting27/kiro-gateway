@@ -795,8 +795,11 @@ class DeviceFlowManager:
         While the file is written and replaced, the account's current auth
         manager (if initialized) has its lock held, so a refresh it has in
         flight saves to the old file first and cannot overwrite the new one.
-        A refresh waiting for the lock runs afterwards and reads the new file
-        when it reloads. The account is reinitialized after the lock is released.
+        After a successful write that auth manager is retired before the lock
+        is released: a token request or refresh waiting for the lock, or
+        arriving before reinitialization, raises ValueError (the request fails
+        over) and saves nothing. The account is reinitialized from the new
+        file after the lock is released.
 
         Args:
             flow: A reauth flow.
@@ -826,7 +829,10 @@ class DeviceFlowManager:
             return
         # Hold the old auth manager's lock while the file is replaced: a refresh
         # in flight would otherwise save the old tokens over the new file. Only
-        # the write runs under it, and the write never takes that lock.
+        # the write runs under it, and the write never takes that lock. Once the
+        # file holds the new login, the old auth manager is retired before the
+        # lock is released, so a refresh waiting for it (e.g. a force_refresh
+        # after a 403) raises instead of saving the old tokens.
         account = self._registry.manager.get_account(record.pool_id)
         auth_manager = account.auth_manager if account is not None else None
         old_tokens_lock = (
@@ -835,6 +841,8 @@ class DeviceFlowManager:
         try:
             async with old_tokens_lock:
                 written = await self._write_db(db_path, registration, tokens)
+                if written and auth_manager is not None:
+                    auth_manager.retire()
         except asyncio.CancelledError:
             # The write has ended; a removed account must not keep the new file
             if self._registry.get(record.id) is None:

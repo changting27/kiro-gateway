@@ -205,7 +205,9 @@ class KiroAuthManager:
         self._access_token: Optional[str] = None
         self._expires_at: Optional[datetime] = None
         self._lock = asyncio.Lock()
-        
+        # Set by retire(): the credentials were replaced and must not be used or saved
+        self._retired = False
+
         # Auth type will be determined after loading credentials
         self._auth_type: AuthType = AuthType.KIRO_DESKTOP
         
@@ -538,9 +540,10 @@ class KiroAuthManager:
         """
         Saves updated credentials to a JSON file.
         
-        Updates the existing file while preserving other fields.
+        Updates the existing file while preserving other fields. Does nothing
+        once retire() has been called.
         """
-        if not self._creds_file:
+        if not self._creds_file or self._retired:
             return
         
         try:
@@ -583,8 +586,9 @@ class KiroAuthManager:
         Unknown fields from kiro-cli are preserved, preventing data loss.
         
         Respects SQLITE_READONLY flag - when enabled, skips write-back entirely.
+        Does nothing once retire() has been called.
         """
-        if not self._sqlite_db:
+        if not self._sqlite_db or self._retired:
             return
         
         # Check read-only mode
@@ -996,9 +1000,11 @@ class KiroAuthManager:
             Valid access token
         
         Raises:
-            ValueError: If unable to obtain access token
+            ValueError: If unable to obtain access token, or retire() has been called
         """
         async with self._lock:
+            # Checked first: a retired object must not reload the replaced credentials
+            self._raise_if_retired()
             # Token is valid and not expiring soon - just return it
             if self._access_token and not self.is_token_expiring_soon():
                 return self._access_token
@@ -1054,10 +1060,44 @@ class KiroAuthManager:
         
         Returns:
             New access token
+
+        Raises:
+            ValueError: If retire() has been called, or the refresh returned no token
+            httpx.HTTPError: On HTTP request error
         """
         async with self._lock:
+            self._raise_if_retired()
             await self._refresh_token_request()
             return self._access_token
+
+    def retire(self) -> None:
+        """
+        Stop using this object's credentials: clear the in-memory access and
+        refresh tokens and refuse every later refresh or save.
+
+        Called when the credentials file was replaced by a new login, so a
+        refresh by this object cannot write the old tokens over the new ones.
+        After this, get_access_token() and force_refresh() raise ValueError and
+        the save methods do nothing; a new KiroAuthManager must be built from
+        the file. Synchronous and never takes self._lock, so a caller holding
+        that lock can call it.
+        """
+        self._retired = True
+        self._access_token = None
+        self._refresh_token = None
+        self._expires_at = None
+        logger.info("Auth manager retired: its credentials were replaced")
+
+    def _raise_if_retired(self) -> None:
+        """
+        Raises:
+            ValueError: If retire() has been called.
+        """
+        if self._retired:
+            raise ValueError(
+                "This account's credentials were replaced by a new login; "
+                "send the request again"
+            )
     
     @property
     def profile_arn(self) -> Optional[str]:
