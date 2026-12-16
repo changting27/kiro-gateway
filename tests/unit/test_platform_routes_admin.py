@@ -603,6 +603,36 @@ class TestAdminAccessErrors:
             for (method, _), dependency in ADMIN_ROUTE_DEPENDENCIES.items()
         )
 
+    def test_app_mounts_only_the_combined_admin_router(self, clean_app) -> None:
+        """
+        What it does: Collects every app route whose endpoint lives in an admin
+        route module (routes_admin or one of its part modules).
+        Purpose: main.py mounts only routes_admin.router. The part routers have
+        no prefix and no require_platform of their own, so mounting one directly
+        would add an unguarded copy of its routes; each admin route appears
+        exactly once, under /api/admin, with the admin router's dependencies.
+        """
+        admin_modules = {
+            "kiro.platform.routes_admin",
+            "kiro.platform.routes_admin_members",
+            "kiro.platform.routes_admin_accounts",
+            "kiro.platform.routes_admin_usage",
+        }
+        mounted: List[Tuple[str, str]] = []
+        dependencies: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
+        for route in clean_app.routes:
+            endpoint = getattr(route, "endpoint", None)
+            if getattr(endpoint, "__module__", None) not in admin_modules:
+                continue
+            for method in route.methods:
+                mounted.append((method, route.path))
+                dependencies[(method, route.path)] = tuple(
+                    d.dependency for d in route.dependencies
+                )
+
+        assert sorted(mounted) == sorted(ADMIN_ROUTE_DEPENDENCIES)
+        assert dependencies == _route_dependencies(admin_router)
+
 
 class TestMembersSuccess:
     """Creating, listing and changing members."""
