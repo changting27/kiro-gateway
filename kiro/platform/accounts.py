@@ -48,6 +48,7 @@ from kiro.account_manager import (
     _USAGE_POLL_ACCOUNT_PAUSE_RANGE,
     _has_auth_kv_table,
     _identity_key_for_path,
+    _open_readonly,
     _usage_poll_account_pause,
 )
 from kiro.auth import SQLITE_REGISTRATION_KEYS
@@ -293,8 +294,7 @@ def read_registration_expiry(db_path: Path) -> Optional[float]:
         JSON or format problem (a missing file is never created).
     """
     try:
-        uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = _open_readonly(Path(db_path))
     except (sqlite3.Error, OSError, ValueError):
         return None
     try:

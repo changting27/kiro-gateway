@@ -3054,6 +3054,36 @@ class TestAccountManagerIdentityDedup:
         assert hashlib.sha256(db.read_bytes()).hexdigest() == before
         assert db.stat().st_mtime_ns == mtime_before
 
+    def test_open_readonly_reads_but_never_creates_or_writes(self, tmp_path, monkeypatch):
+        """
+        What it does: Opens an existing, a missing and a relative-path database with _open_readonly.
+        Purpose: Reads work (also for a relative path, resolved first), a missing file
+                 raises sqlite3.OperationalError without being created, and a write
+                 is refused without changing the file.
+        """
+        db = _make_kiro_db(tmp_path / "a.sqlite3", refresh_token="rt-1")
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        missing = tmp_path / "missing.sqlite3"
+
+        conn = account_manager_module._open_readonly(db)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM auth_kv").fetchone() == (1,)
+            with pytest.raises(sqlite3.OperationalError):
+                conn.execute("DELETE FROM auth_kv")
+        finally:
+            conn.close()
+        with pytest.raises(sqlite3.OperationalError):
+            account_manager_module._open_readonly(missing)
+        monkeypatch.chdir(tmp_path)
+        relative = account_manager_module._open_readonly(Path("a.sqlite3"))
+        try:
+            assert relative.execute("SELECT COUNT(*) FROM auth_kv").fetchone() == (1,)
+        finally:
+            relative.close()
+
+        assert not missing.exists()
+        assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
 
 # Fixed stand-ins for the poller's random delays (distinct from POLL_INTERVAL)
 FIRST_POLL_DELAY = 5

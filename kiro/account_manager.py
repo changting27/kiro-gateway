@@ -165,6 +165,27 @@ def _is_parkable(snapshot: Optional[UsageSnapshot], now: float) -> bool:
     return reset_at is not None and now < reset_at <= now + _MAX_RESET_HORIZON_SECONDS
 
 
+def _open_readonly(path: Path) -> sqlite3.Connection:
+    """
+    Open a SQLite database read-only.
+
+    The database is opened through a ``mode=ro`` URI of its resolved path, so
+    a missing file is never created and nothing can be written.
+
+    Args:
+        path: Database file.
+
+    Returns:
+        An open connection; the caller closes it.
+
+    Raises:
+        sqlite3.Error: If SQLite cannot open the file.
+        OSError: If the path cannot be resolved.
+        ValueError: If the path cannot be expressed as a file URI.
+    """
+    return sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+
+
 def _hash_identity(identity: str) -> str:
     """
     Hash a login identity into the short key used for de-duplication and logs.
@@ -184,7 +205,7 @@ def _read_sqlite_refresh_token(path: Path) -> Optional[str]:
     
     Rows are checked in SQLITE_TOKEN_KEYS priority order; the first row whose
     JSON value has a non-empty string refresh_token wins. The database is
-    opened with mode=ro, so a missing file is never created and nothing is written.
+    opened with _open_readonly(), so a missing file is never created and nothing is written.
     
     Args:
         path: Path to the kiro-cli sqlite database
@@ -193,8 +214,7 @@ def _read_sqlite_refresh_token(path: Path) -> Optional[str]:
         The refresh token, or None if it cannot be read
     """
     try:
-        uri = f"{path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = _open_readonly(path)
     except (sqlite3.Error, OSError):
         return None
     try:
@@ -296,7 +316,7 @@ def _has_auth_kv_table(path: Path) -> bool:
         True if the file opens as SQLite and has an auth_kv table.
     """
     try:
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        conn = _open_readonly(path)
     except (sqlite3.Error, OSError, ValueError):
         return False
     try:
