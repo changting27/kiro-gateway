@@ -356,6 +356,29 @@ def _has_auth_kv_table(path: Path) -> bool:
     return row is not None
 
 
+def _inspect_runtime_db(path: str) -> Tuple[str, Optional[str]]:
+    """
+    Run add_account()'s file checks, read-only. Blocking: run it in a worker thread.
+
+    Args:
+        path: The entry's database path (``~`` is expanded).
+
+    Returns:
+        (account ID: the resolved path, login identity key or None).
+
+    Raises:
+        ValueError: If the file is missing or has no auth_kv table.
+        OSError: If the path cannot be checked (e.g. an unreadable directory).
+        sqlite3.Error: If SQLite cannot open or read the database.
+    """
+    db_path = Path(path).expanduser()
+    if not db_path.is_file():
+        raise ValueError(f"Credentials file not found: {path}")
+    if not _has_auth_kv_table(db_path):
+        raise ValueError(f"Not a kiro-cli database (no auth_kv table): {path}")
+    return str(db_path.resolve()), _identity_key_for_path(db_path, "sqlite")
+
+
 def _entry_is_for_account(entry: Dict[str, Any], account_id: str) -> bool:
     """
     Check whether a credentials entry describes exactly one account.
@@ -812,7 +835,8 @@ class AccountManager:
         Add a kiro-cli SQLite account to the pool at runtime.
 
         The entry is kept in memory only; credentials.json is never written.
-        The account starts uninitialized (lazy initialization applies).
+        The account starts uninitialized (lazy initialization applies). The
+        file checks run in a worker thread, off the event loop.
 
         Args:
             entry: {"type": "sqlite", "path": <file>} plus optional
@@ -843,13 +867,7 @@ class AccountManager:
                 raise ValueError(f"Account entry field '{key}' must be text")
 
         try:
-            db_path = Path(path).expanduser()
-            if not db_path.is_file():
-                raise ValueError(f"Credentials file not found: {path}")
-            if not _has_auth_kv_table(db_path):
-                raise ValueError(f"Not a kiro-cli database (no auth_kv table): {path}")
-            account_id = str(db_path.resolve())
-            identity_key = _identity_key_for_path(db_path, "sqlite")
+            account_id, identity_key = await asyncio.to_thread(_inspect_runtime_db, path)
         except (OSError, sqlite3.Error) as e:
             # e.g. PermissionError from stat() on an unreadable directory, or a
             # locked or unreadable database SQLite cannot open
@@ -979,7 +997,7 @@ class AccountManager:
         Drop an account's auth, model cache and resolver and initialize it again.
 
         Runs under the account's init lock; the network part of initialization
-        runs without self._lock.
+        runs without self._lock, and the identity read in a worker thread.
 
         Args:
             account_id: Account ID
@@ -997,7 +1015,7 @@ class AccountManager:
             entry = self.get_credentials_entry(account_id)
             cred_type = entry.get("type") if entry is not None else None
             identity_key = (
-                _identity_key_for_path(Path(account_id), cred_type)
+                await asyncio.to_thread(_identity_key_for_path, Path(account_id), cred_type)
                 if cred_type in ("sqlite", "json") else None
             )
             async with self._lock:

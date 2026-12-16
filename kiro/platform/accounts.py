@@ -726,7 +726,10 @@ class AccountRegistry:
         for pool_id in self.manager.account_ids():
             entry = _stored_entry(self.manager.get_credentials_entry(pool_id), pool_id)
             is_file = entry["type"] != "refresh_token"
-            expiry = read_registration_expiry(Path(pool_id)) if entry["type"] == "sqlite" else None
+            expiry = (
+                await asyncio.to_thread(read_registration_expiry, Path(pool_id))
+                if entry["type"] == "sqlite" else None
+            )
             rows.append((pool_id, json.dumps(entry), pool_id if is_file else None, expiry))
 
         def write(conn: sqlite3.Connection) -> List[AccountRecord]:
@@ -807,18 +810,17 @@ class AccountRegistry:
     # Adding accounts
     # ------------------------------------------------------------------
 
-    def _check_in_pool(self, db_path: Path) -> None:
+    def _check_in_pool(self, resolved: str, identity: Optional[str]) -> None:
         """
-        Refuse a database whose file or login is already in the pool.
+        Refuse a database whose file or login is already in the pool (in memory only).
 
         Args:
-            db_path: Candidate kiro-cli database (exists, has a token row).
+            resolved: Candidate kiro-cli database's resolved path.
+            identity: Its login identity key, or None.
 
         Raises:
             PlatformInputError: Same resolved path or same login identity.
         """
-        resolved = str(db_path.resolve())
-        identity = _identity_key_for_path(db_path, "sqlite")
         if (
             resolved in self._by_pool
             or self.manager.get_account(resolved) is not None
@@ -826,13 +828,68 @@ class AccountRegistry:
         ):
             raise PlatformInputError("This account is already in the pool")
 
+    def _inspect_admin_path(self, path: str) -> Tuple[Path, str, str]:
+        """
+        Run add_admin_path()'s file checks, read-only. Blocking: run it in a worker thread.
+
+        Args:
+            path: The admin's database path, stripped (``~`` is expanded).
+
+        Returns:
+            (expanded path, resolved path, login identity key).
+
+        Raises:
+            PlatformInputError: For the first failed check, in add_admin_path()'s order.
+            OSError: If the path cannot be checked.
+            sqlite3.Error: If SQLite cannot open or read the database.
+        """
+        db_path = Path(path).expanduser()
+        if not db_path.is_file():
+            raise PlatformInputError("Database file not found")
+        if not _has_auth_kv_table(db_path):
+            raise PlatformInputError("This file is not a kiro-cli database (no auth_kv table)")
+        identity = _identity_key_for_path(db_path, "sqlite")
+        if identity is None:
+            raise PlatformInputError("This database holds no login; log in with kiro-cli first")
+        if _is_inside(db_path, self._accounts_dir):
+            raise PlatformInputError(
+                "This file is in the gateway's own accounts directory and cannot be added by path"
+            )
+        return db_path, str(db_path.resolve()), identity
+
+    def _inspect_gateway_db(self, db_path: Path) -> Tuple[str, str]:
+        """
+        Run add_gateway_account()'s file checks, read-only. Blocking: run it in a worker thread.
+
+        Args:
+            db_path: The written kiro-cli database.
+
+        Returns:
+            (resolved path, login identity key).
+
+        Raises:
+            PlatformInputError: The file is outside <data_dir>/accounts/, missing,
+                or holds no login.
+            OSError: If the path cannot be checked.
+            sqlite3.Error: If SQLite cannot open or read the database.
+        """
+        if not _is_inside(db_path, self._accounts_dir) or not db_path.is_file():
+            raise PlatformInputError(
+                "Gateway account files must be in the gateway's accounts directory"
+            )
+        identity = _identity_key_for_path(db_path, "sqlite") if _has_auth_kv_table(db_path) else None
+        if identity is None:
+            raise PlatformInputError("The written account database holds no login")
+        return str(db_path.resolve()), identity
+
     async def add_admin_path(self, path: str, *, name: Optional[str], actor: str) -> AccountRecord:
         """
         Add an existing kiro-cli database by path (it is used in place, never copied).
 
         Checks, in order: the file exists; it is a SQLite database with an
         auth_kv table and a token row; it is not inside <data_dir>/accounts/;
-        it is not already in the pool (same resolved path or same login).
+        it is not already in the pool (same resolved path or same login). The
+        file checks run in a worker thread, off the event loop.
 
         Args:
             path: Database path on the gateway host.
@@ -849,23 +906,16 @@ class AccountRegistry:
             raise PlatformInputError(f"Enter a database file path (at most {MAX_PATH_LENGTH} characters)")
         label = _validate_name(name)
         try:
-            db_path = Path(path.strip()).expanduser()
-            if not db_path.is_file():
-                raise PlatformInputError("Database file not found")
-            if not _has_auth_kv_table(db_path):
-                raise PlatformInputError("This file is not a kiro-cli database (no auth_kv table)")
-            if _identity_key_for_path(db_path, "sqlite") is None:
-                raise PlatformInputError("This database holds no login; log in with kiro-cli first")
-            if _is_inside(db_path, self._accounts_dir):
-                raise PlatformInputError(
-                    "This file is in the gateway's own accounts directory and cannot be added by path"
-                )
-            self._check_in_pool(db_path)
+            db_path, resolved, identity = await asyncio.to_thread(
+                self._inspect_admin_path, path.strip()
+            )
         except (OSError, sqlite3.Error) as e:
             raise _unreadable(e) from None
+        self._check_in_pool(resolved, identity)
+        reauth_due_at = await asyncio.to_thread(read_registration_expiry, db_path)
         return await self._add(
             db_path, source=SOURCE_ADMIN_PATH, owner_member_id=None, name=label,
-            reauth_due_at=read_registration_expiry(db_path), actor=actor,
+            reauth_due_at=reauth_due_at, actor=actor,
         )
 
     async def add_gateway_account(
@@ -905,17 +955,12 @@ class AccountRegistry:
         ):
             raise PlatformInputError("Re-authorization time must be a finite number")
         label = _validate_name(name)
+        db_path = Path(db_path)
         try:
-            db_path = Path(db_path)
-            if not _is_inside(db_path, self._accounts_dir) or not db_path.is_file():
-                raise PlatformInputError(
-                    "Gateway account files must be in the gateway's accounts directory"
-                )
-            if not _has_auth_kv_table(db_path) or _identity_key_for_path(db_path, "sqlite") is None:
-                raise PlatformInputError("The written account database holds no login")
-            self._check_in_pool(db_path)
+            resolved, identity = await asyncio.to_thread(self._inspect_gateway_db, db_path)
         except (OSError, sqlite3.Error) as e:
             raise _unreadable(e) from None
+        self._check_in_pool(resolved, identity)
         return await self._add(
             db_path, source=source, owner_member_id=owner_member_id, name=label,
             reauth_due_at=reauth_due_at, actor=actor,
@@ -1270,7 +1315,10 @@ class AccountRegistry:
         changes: Dict[str, Any] = {}
         if ok:
             changes["reauth_needed"] = False
-            expiry = read_registration_expiry(Path(record.db_path)) if record.db_path else None
+            expiry = (
+                await asyncio.to_thread(read_registration_expiry, Path(record.db_path))
+                if record.db_path else None
+            )
             if expiry is not None:
                 changes["reauth_due_at"] = expiry
         now = self._clock()

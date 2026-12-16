@@ -12,12 +12,16 @@ call is made.
 import asyncio
 import contextlib
 import datetime
+import importlib
 import json
 import math
 import sqlite3
+import threading
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, AsyncIterator, ContextManager, Dict, Iterator, List, Optional, Tuple
+from typing import (
+    Any, AsyncIterator, Callable, ContextManager, Dict, Iterator, List, Optional, Tuple,
+)
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -1805,3 +1809,85 @@ class TestUnreadablePaths:
 
         assert manager.account_ids() == [] and registry.list_records() == []
         assert env.rows("SELECT id FROM accounts") == []
+
+
+def _thread_spy(
+    target: str, original: Callable[..., Any], calls: List[Tuple[str, int]]
+) -> Callable[..., Any]:
+    """
+    Wrap a function to record the thread of every call.
+
+    Args:
+        target: Dotted name recorded with each call.
+        original: The wrapped function.
+        calls: Receives (target, thread id) per call.
+
+    Returns:
+        The wrapper.
+    """
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append((target, threading.get_ident()))
+        return original(*args, **kwargs)
+
+    return spy
+
+
+@contextlib.contextmanager
+def _record_threads(*targets: str) -> Iterator[List[Tuple[str, int]]]:
+    """
+    Patch module-level functions with spies that record which thread calls them.
+
+    Args:
+        targets: Dotted names, as patch() takes them.
+
+    Yields:
+        (target, thread id) for every call, in call order.
+    """
+    calls: List[Tuple[str, int]] = []
+    with contextlib.ExitStack() as stack:
+        for target in targets:
+            module_name, attribute = target.rsplit(".", 1)
+            original = getattr(importlib.import_module(module_name), attribute)
+            stack.enter_context(patch(target, _thread_spy(target, original, calls)))
+        yield calls
+
+
+class TestSqliteChecksOffLoop:
+    """#79: the SQLite file checks of import, add and re-check run in a worker thread."""
+
+    CHECKS = (
+        "kiro.platform.accounts._has_auth_kv_table",
+        "kiro.platform.accounts._identity_key_for_path",
+        "kiro.platform.accounts.read_registration_expiry",
+        "kiro.account_manager._has_auth_kv_table",
+        "kiro.account_manager._identity_key_for_path",
+    )
+
+    @pytest.mark.asyncio
+    async def test_sqlite_checks_never_run_on_the_event_loop(self, env) -> None:
+        """
+        What it does: Imports one account, adds one by path and one gateway account,
+        then re-checks the path account, recording the thread of every SQLite check.
+        Purpose: Every check (auth_kv table, login identity, registration expiry, in
+        the registry and in the manager) ran, and none ran on the event loop's thread.
+        """
+        imported = _kiro_db(env.tmp_path / "imported.sqlite3", "rt-imported")
+        env.write_credentials([{"type": "sqlite", "path": str(imported)}])
+        manager = await env.manager()
+        path_db = _kiro_db(env.tmp_path / "a.sqlite3", "rt-a")
+        gateway = env.gateway_db("acct1", "rt-gateway")
+        loop_thread = threading.get_ident()
+
+        with _stub_network(manager), _record_threads(*self.CHECKS) as calls:
+            registry = await env.registry(manager)
+            path = await registry.add_admin_path(str(path_db), name=None, actor="admin")
+            await registry.add_gateway_account(
+                gateway, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+            await registry.recheck(path.id, actor="admin")
+
+        assert {target for target, _ in calls} == set(self.CHECKS)
+        assert [target for target, thread in calls if thread == loop_thread] == []
+        assert len(registry.list_records()) == 3
