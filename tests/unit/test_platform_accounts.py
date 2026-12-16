@@ -939,6 +939,86 @@ class TestAdminActions:
         assert not kept.exists() and (kept.parent / "notes.txt").exists()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing", ["unlink", "exists", "rmdir"])
+    async def test_remove_survives_file_errors(self, env, failing) -> None:
+        """
+        What it does: #75: deleting the token files raises PermissionError (from
+        unlink, from the existence check, or from removing the directory).
+        Purpose: remove() still succeeds: the row is removed and audited, the other
+        files are still deleted, and one WARNING names the account id only (no file
+        name, path or error text); the leftovers stay for the startup sweep.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        db = env.gateway_db("acct1", "rt-owned")
+        Path(f"{db}-wal").write_bytes(b"")
+        with _stub_network(manager):
+            record = await registry.add_gateway_account(
+                db, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+        denied = PermissionError(13, "Permission denied", str(db))
+        real_unlink, real_exists, real_rmdir = Path.unlink, Path.exists, Path.rmdir
+
+        def unlink(path: Path, missing_ok: bool = False) -> None:
+            if failing == "unlink" and path.name == "data.sqlite3":
+                raise denied
+            real_unlink(path, missing_ok=missing_ok)
+
+        def exists(path: Path) -> bool:
+            if failing == "exists" and path.name == "data.sqlite3":
+                raise denied
+            return real_exists(path)
+
+        def rmdir(path: Path) -> None:
+            if failing == "rmdir":
+                raise denied
+            real_rmdir(path)
+
+        with patch.object(Path, "unlink", unlink), patch.object(Path, "exists", exists), \
+                patch.object(Path, "rmdir", rmdir), _capture_logs() as logs:
+            await registry.remove(record.id, actor="admin")
+
+        assert registry.get(record.id) is None and manager.account_ids() == []
+        assert env.rows(
+            "SELECT removed_at IS NOT NULL FROM accounts WHERE id = ?", (record.id,)
+        ) == [(1,)]
+        assert env.rows("SELECT action FROM audit WHERE action = 'account.remove'") == [
+            ("account.remove",)
+        ]
+        assert not Path(f"{db}-wal").exists()
+        assert db.exists() is (failing != "rmdir")
+        warnings = [m for level, m in logs if level == "WARNING"]
+        assert len(warnings) == 1
+        assert f"account {record.id}" in warnings[0] and "startup" in warnings[0]
+        for leak in ("data.sqlite3", "acct1", str(env.tmp_path), "Permission denied"):
+            assert leak not in warnings[0], warnings[0]
+
+    @pytest.mark.asyncio
+    async def test_delete_gateway_files_survives_a_symlink_loop(self, env) -> None:
+        """
+        What it does: #75: the token file is a symlink loop, so resolving it raises
+        (RuntimeError before Python 3.13).
+        Purpose: delete_gateway_files never raises: it reports that something is left
+        and logs one WARNING with the account id.
+        """
+        directory = env.accounts_dir / ("ab" * 16)
+        directory.mkdir(parents=True)
+        first, second = directory / "data.sqlite3", directory / "loop"
+        try:
+            first.symlink_to(second)
+            second.symlink_to(first)
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not available")
+        registry = await env.registry(await env.manager())
+
+        with _capture_logs() as logs:
+            assert registry.delete_gateway_files(first, account_id=7) is False
+
+        assert [m for level, m in logs if level == "WARNING" and "account 7" in m]
+        assert second.is_symlink()
+
+    @pytest.mark.asyncio
     async def test_add_gateway_account_validation(self, env) -> None:
         """What it does: gateway accounts must live under <data_dir>/accounts/ and be unique."""
         owner, = await _members(env.store, "Owner")

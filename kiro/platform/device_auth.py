@@ -1249,7 +1249,7 @@ class DeviceFlowManager:
             f"Device flow {flow.id} ({flow.purpose}): account {account_id} was removed "
             f"while its tokens were written; deleting the new token file"
         )
-        self._registry.delete_gateway_files(db_path)
+        self._registry.delete_gateway_files(db_path, account_id=account_id)
         self._finish(flow, STATE_FAILED, ERROR_ACCOUNT_REMOVED)
 
     def _remove_flow_directory(self, directory: Path) -> None:

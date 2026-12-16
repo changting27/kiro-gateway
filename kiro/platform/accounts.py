@@ -1400,7 +1400,8 @@ class AccountRegistry:
         Requests already using the account finish normally. For a
         gateway-owned account the token file (and its -wal/-shm files and
         empty directory) under <data_dir>/accounts/ is deleted; nothing
-        outside that directory is ever deleted.
+        outside that directory is ever deleted. A file that cannot be
+        deleted is logged and left for the startup sweep; the removal stands.
 
         Args:
             account_id: Row id.
@@ -1426,7 +1427,7 @@ class AccountRegistry:
 
         self._remember(await self._store.run(write))
         if record.gateway_owned and record.db_path:
-            self.delete_gateway_files(Path(record.db_path))
+            self.delete_gateway_files(Path(record.db_path), account_id=account_id)
         logger.info(f"Account {account_id} removed from the pool by {actor}")
 
     def in_accounts_dir(self, path: Path) -> bool:
@@ -1440,30 +1441,42 @@ class AccountRegistry:
         """
         return _is_inside(Path(path), self._accounts_dir)
 
-    def delete_gateway_files(self, db_path: Path) -> None:
+    def delete_gateway_files(self, db_path: Path, *, account_id: int) -> bool:
         """
         Delete a gateway-owned token database, its -wal/-shm files and its
         directory once empty, but only paths that resolve inside
         <data_dir>/accounts/ (a symlink pointing elsewhere is never followed).
+
+        Never raises for a filesystem error: each file is tried on its own, and
+        one WARNING naming only the account id says that something is left;
+        the startup sweep deletes it later.
 
         Used by remove(), and by a re-authorization whose write finished after
         its account was removed.
 
         Args:
             db_path: The account's database file.
+            account_id: The account's row id (the only detail logged).
+
+        Returns:
+            True if nothing is left to delete (a file outside the accounts
+            directory is skipped, not left).
         """
+        left = 0
         for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
-            if not (candidate.exists() or candidate.is_symlink()):
-                continue
-            if not _is_inside(candidate, self._accounts_dir):
-                logger.warning(
-                    f"Not deleting {candidate.name}: it is outside the gateway's accounts directory"
-                )
-                continue
             try:
+                if not (candidate.exists() or candidate.is_symlink()):
+                    continue
+                if not _is_inside(candidate, self._accounts_dir):
+                    logger.warning(
+                        f"Not deleting a token file of account {account_id}: it is outside "
+                        f"the gateway's accounts directory"
+                    )
+                    continue
                 candidate.unlink()
-            except OSError as e:
-                logger.warning(f"Could not delete {candidate.name}: {e}")
+            except (OSError, RuntimeError):
+                # RuntimeError: Path.resolve() on a symlink loop (Python < 3.13)
+                left += 1
         directory = db_path.parent
         try:
             if (
@@ -1473,5 +1486,11 @@ class AccountRegistry:
                 and not any(directory.iterdir())
             ):
                 directory.rmdir()
-        except OSError as e:
-            logger.warning(f"Could not delete the account directory {directory.name}: {e}")
+        except (OSError, RuntimeError):
+            left += 1
+        if left:
+            logger.warning(
+                f"Could not delete every token file of account {account_id}; "
+                f"the startup sweep deletes what is left"
+            )
+        return left == 0
