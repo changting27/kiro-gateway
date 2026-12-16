@@ -300,22 +300,36 @@ class MemberService:
         """
         Make a key the member's one active key in memory.
 
+        Key ids grow with every key issued and issuing a key revokes the
+        member's older keys, so the highest id is the active one. A key older
+        than the indexed one is ignored: two concurrent issues for one member
+        can update the index in either order after their commits.
+
         Args:
             info: Key facts.
             key_hash: Hash of the key.
         """
+        current = self._key_info.get(info.member_id)
+        if current is not None and current.id > info.id:
+            return
         self._drop_key(info.member_id)
         self._index[key_hash] = (info.member_id, info.id)
         self._key_hash[info.member_id] = key_hash
         self._key_info[info.member_id] = info
 
-    def _drop_key(self, member_id: int) -> None:
+    def _drop_key(self, member_id: int, up_to_id: Optional[int] = None) -> None:
         """
         Remove a member's active key from memory.
 
         Args:
             member_id: Member id.
+            up_to_id: Remove the key only if its id is at most this one (keys a
+                revoke covered); a newer key, issued after the revoke, stays.
+                None removes any key.
         """
+        current = self._key_info.get(member_id)
+        if current is not None and up_to_id is not None and current.id > up_to_id:
+            return
         old = self._key_hash.pop(member_id, None)
         if old is not None:
             self._index.pop(old, None)
@@ -726,9 +740,16 @@ class MemberService:
             Number of keys revoked.
         """
         now = self._clock()
-        last4 = self._key_info[member_id].last4 if member_id in self._key_info else None
 
-        def write(conn: sqlite3.Connection) -> int:
+        def write(conn: sqlite3.Connection) -> Tuple[int, Optional[int]]:
+            newest = conn.execute(
+                "SELECT last4 FROM member_keys WHERE member_id = ? AND revoked_at IS NULL "
+                "ORDER BY id DESC LIMIT 1",
+                (member_id,),
+            ).fetchone()
+            last_id = conn.execute(
+                "SELECT MAX(id) FROM member_keys WHERE member_id = ?", (member_id,)
+            ).fetchone()[0]
             count = conn.execute(
                 "UPDATE member_keys SET revoked_at = ? WHERE member_id = ? "
                 "AND revoked_at IS NULL",
@@ -736,12 +757,20 @@ class MemberService:
             ).rowcount
             if count:
                 record_audit(
-                    conn, now, actor, "key.revoke", f"member:{member_id}", {"last4": last4}
+                    conn,
+                    now,
+                    actor,
+                    "key.revoke",
+                    f"member:{member_id}",
+                    {"last4": newest[0]},
                 )
-            return count
+            return count, last_id
 
-        count = await self._store.run(write)
-        self._drop_key(member_id)
+        count, last_id = await self._store.run(write)
+        # Every key up to last_id is revoked now; a key issued after the
+        # revoke committed has a higher id and stays in the index
+        if last_id is not None:
+            self._drop_key(member_id, up_to_id=last_id)
         return count
 
     async def ensure_bootstrap_admin(

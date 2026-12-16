@@ -4,7 +4,9 @@
 Unit tests for kiro.platform.members and kiro.platform.audit.
 """
 
+import asyncio
 import sqlite3
+from typing import Any, Callable, List
 
 import pytest
 import pytest_asyncio
@@ -37,6 +39,43 @@ async def _member(service: MemberService, name: str = "Alice"):
     return await service.create_member(
         name, allowance_credits=100.0, concurrency=3, actor="admin"
     )
+
+
+async def _active_key_ids(store: PlatformStore, member_id: int) -> List[int]:
+    """Ids of the member's non-revoked key rows, ascending."""
+    return await store.run(
+        lambda conn: [
+            r[0] for r in conn.execute(
+                "SELECT id FROM member_keys WHERE member_id = ? AND revoked_at IS NULL "
+                "ORDER BY id",
+                (member_id,),
+            )
+        ]
+    )
+
+
+def _resume_second_caller_first(store: PlatformStore, monkeypatch: Any) -> None:
+    """
+    Make the first of two concurrent store.run calls resume after the second.
+
+    The worker thread still commits them in call order; only the callers'
+    post-commit steps (the in-memory index updates) run in reverse order.
+    """
+    real_run = store.run
+    second_returned = asyncio.Event()
+    calls: List[int] = []
+
+    async def run(fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        order = len(calls)
+        calls.append(order)
+        result = await real_run(fn)
+        if order == 0:
+            await second_returned.wait()
+        else:
+            second_returned.set()
+        return result
+
+    monkeypatch.setattr(store, "run", run)
 
 
 class TestKeysSuccess:
@@ -103,6 +142,58 @@ class TestKeysSuccess:
             await second.close()
 
 
+class TestKeysConcurrency:
+    """The in-memory index follows the newest active key whatever the resume order."""
+
+    async def test_concurrent_issue_key_indexes_the_newest_active_key(
+        self, service, store, monkeypatch
+    ) -> None:
+        """
+        What it does: Issues two keys for one member at once; the first commit's
+            caller updates the index last.
+        Purpose: The index keeps the higher key id, which is the one active in the
+            database; the older key, revoked by the newer, does not resolve.
+        """
+        member = await _member(service)
+        _resume_second_caller_first(store, monkeypatch)
+
+        older, newer = await asyncio.gather(
+            service.issue_key(member.id, actor="admin"),
+            service.issue_key(member.id, actor="admin"),
+        )
+
+        active = await _active_key_ids(store, member.id)
+        assert len(active) == 1
+        assert service.key_info(member.id).id == active[0]
+        assert service.key_info(member.id).last4 == newer[-4:]
+        assert service.resolve(newer).key_id == active[0]
+        assert service.resolve(older) is None
+
+    async def test_revoke_racing_a_new_key_keeps_the_new_key(
+        self, service, store, monkeypatch
+    ) -> None:
+        """
+        What it does: Revokes a member's keys and issues a new key at once; the
+            revoke commits first but its caller updates the index last.
+        Purpose: The revoke drops only keys it revoked, so the new key, active in
+            the database, still resolves.
+        """
+        member = await _member(service)
+        old = await service.issue_key(member.id, actor="admin")
+        _resume_second_caller_first(store, monkeypatch)
+
+        revoked, new = await asyncio.gather(
+            service.revoke_keys(member.id, actor="admin"),
+            service.issue_key(member.id, actor="admin"),
+        )
+
+        active = await _active_key_ids(store, member.id)
+        assert revoked == 1
+        assert service.resolve(old) is None
+        assert service.resolve(new).key_id == active[0]
+        assert service.key_info(member.id).id == active[0]
+
+
 class TestKeysErrors:
     """Rejected keys."""
 
@@ -138,6 +229,30 @@ class TestKeysErrors:
         assert await service.revoke_keys(member.id, actor="admin") == 1
         assert service.resolve(key) is None
         assert service.key_info(member.id) is None
+
+    async def test_revoke_audits_last4_of_the_revoked_database_row(
+        self, service, store
+    ) -> None:
+        """
+        What it does: Changes the active key's last4 in the database only, so the
+            in-memory key facts are stale, then revokes.
+        Purpose: The audit row names the key that was revoked in the database.
+        """
+        member = await _member(service)
+        await service.issue_key(member.id, actor="admin")
+        await store.run(
+            lambda conn: conn.execute(
+                "UPDATE member_keys SET last4 = 'WXYZ' WHERE member_id = ? "
+                "AND revoked_at IS NULL",
+                (member.id,),
+            )
+        )
+
+        await service.revoke_keys(member.id, actor="admin")
+
+        latest = (await list_audit(store, limit=1))[0]
+        assert latest.action == "key.revoke"
+        assert latest.detail == {"last4": "WXYZ"}
 
     async def test_issue_key_for_missing_member(self, service) -> None:
         """
