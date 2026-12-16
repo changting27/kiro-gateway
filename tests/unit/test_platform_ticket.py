@@ -9,7 +9,7 @@ import contextlib
 import math
 import sqlite3
 import time
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -282,6 +282,91 @@ class TestSettle:
         errors = [msg for level, msg in logs if level == "ERROR"]
         assert len(errors) == 1
         assert "Alice" in errors[0]
+
+    async def test_request_during_slow_settle_write_is_admitted(
+        self, platform_runtime, monkeypatch
+    ) -> None:
+        """
+        What it does: A member with one slot finishes a request whose settle write is
+        slow; a second request arrives while the write runs.
+        Purpose: The slot is freed before the store write, so the second request is
+        admitted instead of getting a concurrency 429; the first write still lands.
+        """
+        runtime = platform_runtime
+        member, key_id = await _member_with_key(runtime, concurrency=1)
+        set_api_caller(ApiCaller(member=member, key_id=key_id))
+        with ticket_holder():
+            assert runtime.admit(model="m", stream=True, endpoint="/v1/messages") is None
+            first = current_ticket()
+        first.credits_by_account["acc-a"] = 1.0
+        write_started = asyncio.Event()
+        finish_write = asyncio.Event()
+        real_run = runtime.store.run
+
+        async def slow_run(fn: Callable[[sqlite3.Connection], Any]) -> Any:
+            """Hold the settle write until the test lets it run."""
+            write_started.set()
+            await finish_write.wait()
+            return await real_run(fn)
+
+        monkeypatch.setattr(runtime.store, "run", slow_run)
+        settle_task = asyncio.ensure_future(runtime.settle(first, 200, "completed"))
+        await asyncio.wait_for(write_started.wait(), 5)
+        with ticket_holder():
+            rejection = runtime.admit(model="m", stream=True, endpoint="/v1/messages")
+            second = current_ticket()
+        in_flight_during_write = runtime.limiter.in_flight(member.id)
+        finish_write.set()
+        await asyncio.wait_for(settle_task, 5)
+
+        assert rejection is None
+        assert second is not None and second.slot_held is True
+        assert in_flight_during_write == 1
+        assert _rows(runtime, "SELECT credits FROM usage") == [(1.0,)]
+        monkeypatch.setattr(runtime.store, "run", real_run)
+        await runtime.settle(second, 200, "completed")
+        assert runtime.limiter.in_flight(member.id) == 0
+
+    async def test_debit_applies_before_slow_settle_write(
+        self, platform_runtime, monkeypatch
+    ) -> None:
+        """
+        What it does: A request uses up the member's last credit; another request
+        arrives while its settle write is slow (the member has a free slot).
+        Purpose: The in-memory debit lands before the store write, so the second
+        request gets the allowance 429 instead of running on a stale balance.
+        """
+        runtime = platform_runtime
+        member, key_id = await _member_with_key(runtime, allowance=1.0, concurrency=2)
+        set_api_caller(ApiCaller(member=member, key_id=key_id))
+        with ticket_holder():
+            assert runtime.admit(model="m", stream=False, endpoint="/v1/messages") is None
+            first = current_ticket()
+        first.credits_by_account["acc-a"] = 1.0
+        write_started = asyncio.Event()
+        finish_write = asyncio.Event()
+        real_run = runtime.store.run
+
+        async def slow_run(fn: Callable[[sqlite3.Connection], Any]) -> Any:
+            """Hold the settle write until the test lets it run."""
+            write_started.set()
+            await finish_write.wait()
+            return await real_run(fn)
+
+        monkeypatch.setattr(runtime.store, "run", slow_run)
+        settle_task = asyncio.ensure_future(runtime.settle(first, 200, "completed"))
+        await asyncio.wait_for(write_started.wait(), 5)
+        with ticket_holder():
+            rejection = runtime.admit(model="m", stream=False, endpoint="/v1/messages")
+            assert current_ticket() is None
+        finish_write.set()
+        await asyncio.wait_for(settle_task, 5)
+
+        assert rejection is not None and rejection.status == 429
+        assert "Monthly credit allowance used up (1/1 credits)" in rejection.message
+        assert runtime.ledger.balance(member).used == 1.0
+        assert _rows(runtime, "SELECT used_credits FROM ledger") == [(1.0,)]
+        assert runtime.limiter.in_flight(member.id) == 0
 
 
 class TestAdmit:

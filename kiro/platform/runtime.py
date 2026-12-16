@@ -414,11 +414,13 @@ class PlatformRuntime:
         """
         Record a finished request and free its slot. A second call is a no-op.
 
-        One transaction adds the credits to the ledger and to account_usage
-        (for pool accounts known to the registry), writes one usage row and
-        stamps the key's last use. After the commit the registry's in-memory
-        per-account usage is updated. Afterwards the in-memory ledger is
-        debited and the slot released, also when the store write failed.
+        The in-memory ledger is debited and the slot released first, on the
+        event loop before the store write, so a request arriving during the
+        write sees the new balance and can take the slot. Then one transaction
+        adds the credits to the ledger and to account_usage (for pool accounts
+        known to the registry), writes one usage row and stamps the key's last
+        use. After the commit the registry's in-memory per-account usage is
+        updated. A failed write is logged; the in-memory debit stays.
 
         Args:
             ticket: The request's ticket.
@@ -431,6 +433,10 @@ class PlatformRuntime:
         total = math.fsum(ticket.credits_by_account.values())
         now = self.clock()
         request_id = get_request_id()
+        self.ledger.apply_debit(ticket.member_id, ticket.period, total)
+        if ticket.slot_held:
+            ticket.slot_held = False
+            self.limiter.release(ticket.member_id)
 
         def write(conn: sqlite3.Connection) -> None:
             pool_ids = [pool_id for pool_id in ticket.credits_by_account if pool_id is not None]
@@ -482,11 +488,6 @@ class PlatformRuntime:
                 for pool_id, credits in ticket.credits_by_account.items():
                     if pool_id is not None:
                         self.registry.apply_usage(pool_id, ticket.period, ticket.member_id, credits)
-        finally:
-            self.ledger.apply_debit(ticket.member_id, ticket.period, total)
-            if ticket.slot_held:
-                ticket.slot_held = False
-                self.limiter.release(ticket.member_id)
 
 
 async def start_platform(
