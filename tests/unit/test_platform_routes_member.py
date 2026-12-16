@@ -40,6 +40,7 @@ from kiro.platform.sessions import (
     THROTTLE_MEMBER,
     require_member,
     require_member_write,
+    require_platform,
     require_same_origin,
 )
 from kiro.usage_limits import UsageLimitsError
@@ -99,6 +100,42 @@ PUBLIC_ROUTES: List[Tuple[str, str]] = [
     ("GET", "/api/join/{token}"),
     *JOIN_MEMBER_ROUTES,
 ]
+
+# Each route's dependencies after the router-wide require_platform (Ruling R23)
+MEMBER_ROUTE_DEPENDENCIES: Dict[Tuple[str, str], Tuple[Any, ...]] = {
+    ("GET", "/api/me/usage"): (require_member,),
+    ("GET", "/api/me/key"): (require_member,),
+    ("POST", "/api/me/key/reset"): (require_member_write,),
+    ("GET", "/api/me/accounts"): (require_member,),
+    ("POST", "/api/me/accounts/{account_id}/pause"): (require_member_write,),
+    ("POST", "/api/me/accounts/{account_id}/resume"): (require_member_write,),
+    ("POST", "/api/me/accounts/{account_id}/reauth"): (require_member_write,),
+    ("GET", "/api/me/flows/{flow_id}"): (require_member,),
+    ("DELETE", "/api/me/accounts/{account_id}"): (require_member_write,),
+}
+PUBLIC_ROUTE_DEPENDENCIES: Dict[Tuple[str, str], Tuple[Any, ...]] = {
+    ("GET", "/api/invite/{token}"): (),
+    ("POST", "/api/invite/{token}/redeem"): (require_same_origin,),
+    ("GET", "/api/join/{token}"): (),
+    ("POST", "/api/join/{token}/start"): (require_member_write,),
+    ("GET", "/api/join/{token}/flows/{flow_id}"): (require_member,),
+}
+
+
+def _route_dependencies(router: Any) -> Dict[Tuple[str, str], Tuple[Any, ...]]:
+    """
+    Args:
+        router: An APIRouter.
+
+    Returns:
+        (method, path template) -> the route's dependencies, in order.
+    """
+    table: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
+    for route in router.routes:
+        for method in route.methods:
+            assert (method, route.path) not in table, f"{method} {route.path} twice"
+            table[(method, route.path)] = tuple(d.dependency for d in route.dependencies)
+    return table
 
 
 @pytest.fixture
@@ -632,32 +669,25 @@ class TestMemberAccessErrors:
 
     def test_every_route_has_its_dependency(self) -> None:
         """
-        What it does: Inspects both routers (Ruling R23).
-        Purpose: Member GETs depend on require_member and every other member method
-        on require_member_write; public POSTs check the Origin; the join start and
-        flow poll need a member session; the tables match the routers exactly.
+        What it does: Maps every (method, path) of both routers to its dependencies
+        (Ruling R23).
+        Purpose: Each route carries exactly require_platform and then its own check:
+        member GETs require_member and other member methods require_member_write; the
+        public invite redeem checks the Origin, the join start and flow poll need a
+        member session, and the two public GETs need nothing more. The tables match
+        the routers exactly.
         """
-        seen: Set[Tuple[str, str]] = set()
-        for route in member_router.routes:
-            dependencies = {d.dependency for d in route.dependencies}
-            for method in route.methods:
-                seen.add((method, route.path))
-                expected = require_member if method == "GET" else require_member_write
-                assert expected in dependencies, f"{method} {route.path}"
-        public_seen: Set[Tuple[str, str]] = set()
-        for route in public_router.routes:
-            dependencies = {d.dependency for d in route.dependencies}
-            for method in route.methods:
-                public_seen.add((method, route.path))
-                if route.path.endswith("/start"):
-                    assert require_member_write in dependencies, route.path
-                elif "/flows/" in route.path:
-                    assert require_member in dependencies, route.path
-                elif method != "GET":
-                    assert require_same_origin in dependencies, route.path
+        member = {k: (require_platform, *v) for k, v in MEMBER_ROUTE_DEPENDENCIES.items()}
+        public = {k: (require_platform, *v) for k, v in PUBLIC_ROUTE_DEPENDENCIES.items()}
 
-        assert seen == set(MEMBER_ROUTES)
-        assert public_seen == set(PUBLIC_ROUTES)
+        assert _route_dependencies(member_router) == member
+        assert _route_dependencies(public_router) == public
+        assert set(MEMBER_ROUTE_DEPENDENCIES) == set(MEMBER_ROUTES)
+        assert set(PUBLIC_ROUTE_DEPENDENCIES) == set(PUBLIC_ROUTES)
+        assert all(
+            v == ((require_member,) if m == "GET" else (require_member_write,))
+            for (m, _), v in MEMBER_ROUTE_DEPENDENCIES.items()
+        )
 
 
 class TestMyUsageSuccess:

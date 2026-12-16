@@ -32,7 +32,12 @@ from kiro.platform.invites import INVITE_TTL_SECONDS, redeem_member_invite
 from kiro.platform.members import MAX_CONCURRENCY
 from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.routes_admin import router as admin_router
-from kiro.platform.sessions import CSRF_HEADER, require_admin, require_admin_write
+from kiro.platform.sessions import (
+    CSRF_HEADER,
+    require_admin,
+    require_admin_write,
+    require_platform,
+)
 from kiro.usage_limits import UsageLimitsError, UsageSnapshot
 
 DAY = 86400.0
@@ -432,6 +437,51 @@ ADMIN_ROUTES: List[Tuple[str, str]] = [
 ]
 _ROUTE_IDS = [f"{method} {path}" for method, path in ADMIN_ROUTES]
 
+# Every admin route template and the dependency it carries after the
+# router-wide require_platform (Ruling R23)
+ADMIN_ROUTE_DEPENDENCIES: Dict[Tuple[str, str], Any] = {
+    ("GET", "/api/admin/overview"): require_admin,
+    ("GET", "/api/admin/members"): require_admin,
+    ("POST", "/api/admin/members"): require_admin_write,
+    ("PATCH", "/api/admin/members/{member_id}"): require_admin_write,
+    ("POST", "/api/admin/members/{member_id}/extra"): require_admin_write,
+    ("POST", "/api/admin/members/{member_id}/disable"): require_admin_write,
+    ("POST", "/api/admin/members/{member_id}/enable"): require_admin_write,
+    ("POST", "/api/admin/members/{member_id}/revoke-keys"): require_admin_write,
+    ("POST", "/api/admin/members/{member_id}/invite"): require_admin_write,
+    ("GET", "/api/admin/accounts"): require_admin,
+    ("POST", "/api/admin/accounts/path"): require_admin_write,
+    ("POST", "/api/admin/accounts/login"): require_admin_write,
+    ("GET", "/api/admin/flows/{flow_id}"): require_admin,
+    ("POST", "/api/admin/flows/{flow_id}/cancel"): require_admin_write,
+    ("POST", "/api/admin/accounts/owner-invite"): require_admin_write,
+    ("PATCH", "/api/admin/accounts/{account_id}"): require_admin_write,
+    ("POST", "/api/admin/accounts/{account_id}/reauth"): require_admin_write,
+    ("POST", "/api/admin/accounts/{account_id}/recheck"): require_admin_write,
+    ("DELETE", "/api/admin/accounts/{account_id}"): require_admin_write,
+    ("GET", "/api/admin/usage"): require_admin,
+    ("GET", "/api/admin/usage/recent"): require_admin,
+    ("GET", "/api/admin/audit"): require_admin,
+    ("GET", "/api/admin/settings"): require_admin,
+    ("PATCH", "/api/admin/settings"): require_admin_write,
+}
+
+
+def _route_dependencies(router: Any) -> Dict[Tuple[str, str], Tuple[Any, ...]]:
+    """
+    Args:
+        router: An APIRouter.
+
+    Returns:
+        (method, path template) -> the route's dependencies, in order.
+    """
+    table: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
+    for route in router.routes:
+        for method in route.methods:
+            assert (method, route.path) not in table, f"{method} {route.path} twice"
+            table[(method, route.path)] = tuple(d.dependency for d in route.dependencies)
+    return table
+
 
 def _member_client(app: Any, runtime: Any, run_sync: Any) -> Tuple[TestClient, str]:
     """
@@ -531,19 +581,23 @@ class TestAdminAccessErrors:
 
     def test_every_route_has_its_admin_dependency(self) -> None:
         """
-        What it does: Inspects the router (Ruling R23).
-        Purpose: GET routes depend on require_admin, every other method on
-        require_admin_write, and the table has no route the router lacks or vice versa.
+        What it does: Maps every (method, path) of the router to its dependencies
+        (Ruling R23).
+        Purpose: Each route carries exactly require_platform, then require_admin for
+        GET or require_admin_write for every other method; the router has no route
+        the table lacks or vice versa.
         """
-        seen = set()
-        for route in admin_router.routes:
-            dependencies = {d.dependency for d in route.dependencies}
-            for method in route.methods:
-                seen.add((method, route.path))
-                expected = require_admin if method == "GET" else require_admin_write
-                assert expected in dependencies, f"{method} {route.path}"
+        expected = {
+            key: (require_platform, dependency)
+            for key, dependency in ADMIN_ROUTE_DEPENDENCIES.items()
+        }
 
-        assert len(seen) == len(ADMIN_ROUTES)
+        assert _route_dependencies(admin_router) == expected
+        assert len(ADMIN_ROUTE_DEPENDENCIES) == len(ADMIN_ROUTES)
+        assert all(
+            (dependency is require_admin) == (method == "GET")
+            for (method, _), dependency in ADMIN_ROUTE_DEPENDENCIES.items()
+        )
 
 
 class TestMembersSuccess:
