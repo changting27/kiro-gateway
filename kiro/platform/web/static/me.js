@@ -137,10 +137,6 @@ async function accountsSection() {
 const SECTIONS = { usage: usageSection, key: keySection, accounts: accountsSection };
 const router = sectionRouter(SECTIONS);
 
-function route(id, userNavigated) {
-  router.show(id, userNavigated);
-}
-
 async function start() {
   setLoginReturn("/me");
   document.title = `${S.me.title} · ${S.common.brand}`;
@@ -155,7 +151,7 @@ async function start() {
     { id: "key", label: S.me.nav.key },
   ];
   if (session.member.is_owner) items.push({ id: "accounts", label: S.me.nav.accounts });
-  buildShell({ who: fmt(S.common.whoMember, { name: session.member.name }), items, onSelect: route });
+  buildShell({ who: fmt(S.common.whoMember, { name: session.member.name }), items, onSelect: router.show });
 }
 
 start().catch((error) => {
