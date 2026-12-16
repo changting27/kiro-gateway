@@ -1655,9 +1655,9 @@ class TestLifespanPlatform:
         """
         What it does: Starts the platform with different bind hosts, PLATFORM_TEAM_MODE and
         PLATFORM_ALLOW_PLAIN_HTTP, and DEBUG_MODE=all configured.
-        Purpose: The runtime's debug switch is built with team_mode_active(settings,
-        SERVER_HOST): in team mode (including a same-host TLS proxy, Ruling R38) debug
-        logging starts off whatever DEBUG_MODE says.
+        Purpose: The runtime's team_mode field and its debug switch get
+        team_mode_active(settings, SERVER_HOST): in team mode (including a same-host
+        TLS proxy, Ruling R38) debug logging starts off whatever DEBUG_MODE says.
         """
         import kiro.config
         from kiro.platform.active import get_active_runtime
@@ -1673,8 +1673,10 @@ class TestLifespanPlatform:
                 from main import lifespan, app
 
                 async with lifespan(app):
-                    control = get_active_runtime().debug_mode
+                    runtime = get_active_runtime()
+                    control = runtime.debug_mode
 
+        assert runtime.team_mode is expected
         assert control.team_mode is expected
         assert control.current() == ("off" if expected else "all")
 

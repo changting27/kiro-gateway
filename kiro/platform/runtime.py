@@ -90,9 +90,10 @@ class PlatformRuntime:
     """
     The platform services of one process.
 
-    ``registry`` and ``device_flows`` are None until attach_pool() connects
-    the account pool. ``maintenance_sleep`` waits between maintenance rounds
-    (tests replace it).
+    ``team_mode`` is the effective team mode (team_mode_active()), fixed at
+    start. ``registry`` and ``device_flows`` are None until attach_pool()
+    connects the account pool. ``maintenance_sleep`` waits between maintenance
+    rounds (tests replace it).
     """
 
     settings: PlatformSettings
@@ -104,6 +105,7 @@ class PlatformRuntime:
     sessions: SessionService
     throttle: LoginThrottle
     debug_mode: DebugModeControl
+    team_mode: bool = False
     clock: Callable[[], float] = field(default=time.time)
     maintenance_sleep: Callable[[float], Awaitable[None]] = field(
         default=asyncio.sleep, repr=False
@@ -171,6 +173,7 @@ class PlatformRuntime:
             sessions=sessions,
             throttle=LoginThrottle(clock),
             debug_mode=DebugModeControl(config.DEBUG_MODE, team_mode),
+            team_mode=team_mode,
             clock=clock,
         )
 

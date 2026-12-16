@@ -1596,11 +1596,10 @@ class TestOverviewAuditSettings:
         What it does: Reads settings over https while team mode is active through the
         bind address (PLATFORM_TEAM_MODE itself is off).
         Purpose: tls reflects the request scheme (direct TLS, or a declared TLS proxy
-        once uvicorn rewrote the scheme) and team_mode is the effective value.
+        once uvicorn rewrote the scheme) and team_mode is the runtime's effective
+        team_mode field (Task 10 minor: not read through the debug-mode control).
         """
-        from kiro.platform.team_mode import DebugModeControl
-
-        monkeypatch.setattr(platform_runtime, "debug_mode", DebugModeControl("off", True))
+        monkeypatch.setattr(platform_runtime, "team_mode", True)
         with TestClient(clean_app, base_url="https://testserver") as client:
             login = client.post(
                 "/api/login/admin", json={"secret": platform_runtime.settings.admin_secret}

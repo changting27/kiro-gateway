@@ -500,7 +500,7 @@ def _settings_view(runtime: PlatformRuntime, request: Request) -> Dict[str, Any]
         "debug_logging": _debug_logging(runtime),
         "data_dir": str(runtime.settings.data_dir),
         "version": config.APP_VERSION,
-        "team_mode": runtime.debug_mode.team_mode,
+        "team_mode": runtime.team_mode,
         "tls": is_secure_request(request, runtime.settings),
         "default_concurrency": runtime.settings.default_concurrency,
     }
