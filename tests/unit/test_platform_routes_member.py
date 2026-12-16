@@ -1156,6 +1156,40 @@ class TestInvites:
         assert env.runtime.members.key_info(bob.id) is None
         assert "set-cookie" not in redeem.headers
 
+    def test_log_lines_name_what_was_refused(self, env) -> None:
+        """
+        What it does: Peeks and redeems an invite of a disabled member, peeks a bad
+        token, then gets throttled on a token lookup and on a member login.
+        Purpose: A disabled member's invite is logged as such (not as unknown, used or
+        expired), and each throttle line says whether it refused a token lookup or a login.
+        """
+        bob, _ = env.member("Bob")
+        token = env.invite("member", bob.id)
+        env.run_sync(env.runtime.members.set_disabled(bob.id, True, actor="admin"))
+        browser = env.browser()
+        stranger = env.browser(ip=OTHER_IP)
+
+        with _capture_logs() as disabled_lines:
+            browser.get(f"/api/invite/{token}")
+            browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+        with _capture_logs() as unknown_lines:
+            browser.get("/api/invite/bad-token-EXAMPLE")
+        for index in range(LOGIN_FAILURE_LIMIT):
+            stranger.get(f"/api/invite/bad-{index}")
+        with _capture_logs() as lookup_lines:
+            _assert_error(stranger.get("/api/invite/bad-last"), 429, "too_many_attempts")
+        with _capture_logs() as login_lines:
+            refused = stranger.client.post("/api/login/member", json={"key": "sk-kg-EXAMPLE"})
+            _assert_error(refused, 429, "too_many_attempts")
+
+        disabled_text = "\n".join(disabled_lines)
+        assert disabled_text.count("member invite for a disabled member") == 2
+        assert "unknown, used or expired" not in disabled_text
+        assert "unknown, used or expired member invite" in "\n".join(unknown_lines)
+        assert f"Refused a token lookup from {OTHER_IP}" in "\n".join(lookup_lines)
+        assert "Refused a login" not in "\n".join(lookup_lines)
+        assert f"Refused a login from {OTHER_IP}" in "\n".join(login_lines)
+
     def test_account_invite_is_not_a_member_invite(self, env) -> None:
         """
         What it does: Peeks and redeems an account (join) invite on the invite routes.

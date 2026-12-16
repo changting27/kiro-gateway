@@ -57,6 +57,7 @@ from kiro.platform.invites import Invite, redeem_member_invite
 from kiro.platform.members import Member
 from kiro.platform.periods import next_reset_at, period_of
 from kiro.platform.route_helpers import (
+    ATTEMPT_TOKEN_LOOKUP,
     StrictBody,
     check_throttle,
     device_flows_of,
@@ -312,14 +313,37 @@ async def _lookup_invite(
         PlatformApiError: 429 too_many_attempts with Retry-After.
     """
     ip = client_ip(request, runtime.settings)
-    check_throttle(runtime, ip, THROTTLE_MEMBER)
+    check_throttle(runtime, ip, THROTTLE_MEMBER, ATTEMPT_TOKEN_LOOKUP)
     invite = await runtime.invites.peek(token, kind)
     member = runtime.members.get(invite.target_member_id) if invite is not None else None
-    if invite is None or member is None or member.disabled_at is not None:
+    problem = _invite_problem(kind, invite, member)
+    if problem is not None:
         runtime.throttle.record_failure(ip, THROTTLE_MEMBER)
-        logger.warning(f"Lookup of an unknown, used or expired {kind} invite from {ip}")
+        logger.warning(f"Lookup of {problem} from {ip}")
         return None, None
     return invite, member
+
+
+def _invite_problem(kind: str, invite: Optional[Invite], member: Optional[Member]) -> Optional[str]:
+    """
+    Name why an invite cannot be used, for a log line.
+
+    Args:
+        kind: "member" or "account".
+        invite: The invite peek found, or None.
+        member: The invite's member, or None.
+
+    Returns:
+        None for a usable invite; otherwise a phrase such as "an unknown, used
+        or expired member invite" or "a member invite for a disabled member".
+    """
+    if invite is None:
+        return f"an unknown, used or expired {kind} invite"
+    if member is None:
+        return f"a {kind} invite for a missing member"
+    if member.disabled_at is not None:
+        return f"a {kind} invite for a disabled member"
+    return None
 
 
 def _invite_invalid() -> PlatformApiError:
@@ -682,12 +706,16 @@ async def redeem_invite(
             unknown, used or expired token or a disabled member.
     """
     ip = client_ip(request, runtime.settings)
-    check_throttle(runtime, ip, THROTTLE_MEMBER)
+    check_throttle(runtime, ip, THROTTLE_MEMBER, ATTEMPT_TOKEN_LOOKUP)
     invite = await runtime.invites.peek(token, "member")
     result = await redeem_member_invite(runtime.invites, runtime.members, token)
     if result is None:
         runtime.throttle.record_failure(ip, THROTTLE_MEMBER)
-        logger.warning(f"Refused to redeem an unknown, used or expired member invite from {ip}")
+        invited = runtime.members.get(invite.target_member_id) if invite is not None else None
+        problem = _invite_problem("member", invite, invited)
+        logger.warning(
+            f"Refused to redeem {problem or 'an unknown, used or expired member invite'} from {ip}"
+        )
         raise _invite_invalid()
     member, key = result
     session = await start_session(request, response, runtime, member_id=member.id, is_admin=False)

@@ -47,6 +47,11 @@ from kiro.platform.sessions import (
 )
 
 
+# What check_throttle refused, as named in its log line.
+ATTEMPT_LOGIN = "login"
+ATTEMPT_TOKEN_LOOKUP = "token lookup"
+
+
 class StrictBody(BaseModel):
     """Base of every platform request body: unknown fields are rejected."""
 
@@ -102,7 +107,9 @@ def device_flows_of(runtime: PlatformRuntime) -> DeviceFlowManager:
     return runtime.device_flows
 
 
-def check_throttle(runtime: PlatformRuntime, ip: str, kind: str) -> None:
+def check_throttle(
+    runtime: PlatformRuntime, ip: str, kind: str, attempt: str = ATTEMPT_LOGIN
+) -> None:
     """
     Refuse a login or token lookup from an IP with too many recent failures
     of that kind.
@@ -111,13 +118,17 @@ def check_throttle(runtime: PlatformRuntime, ip: str, kind: str) -> None:
         runtime: The platform runtime.
         ip: Client IP.
         kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
+        attempt: What is refused, for the log line: ATTEMPT_LOGIN or
+            ATTEMPT_TOKEN_LOOKUP.
 
     Raises:
         PlatformApiError: 429 too_many_attempts with Retry-After.
     """
     retry = runtime.throttle.retry_after(ip, kind)
     if retry is not None:
-        logger.warning(f"Refused a login from {ip}: too many failed attempts (retry in {retry} s)")
+        logger.warning(
+            f"Refused a {attempt} from {ip}: too many failed attempts (retry in {retry} s)"
+        )
         raise too_many_attempts(retry)
 
 
