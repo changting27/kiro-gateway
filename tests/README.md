@@ -23,6 +23,10 @@ The suite is also isolated from real credentials and configuration. Before any `
 
 The suite must pass on Linux with Python 3.10 and on Windows with Python 3.13. `.github/workflows/tests.yml` runs both on every push and pull request to `main` and `develop`. Keep tests platform-neutral: build paths with `pathlib`, avoid characters Windows forbids in file names (`<>:"|?*`), and set both `HOME` and `USERPROFILE` when a test depends on `~`.
 
+### Web UI script tests (Node.js)
+
+Some tests in `tests/unit/test_platform_routes_web.py` run the team platform's page scripts (`kiro/platform/web/static/*.js`): all of `TestPageScripts` and the `TestScriptHelpers` tests marked `_needs_node`. Each copies the scripts and a small fake DOM (`dom.js`) into `tmp_path` and runs a probe module with `node`, which prints one JSON value for the test to check. These tests are skipped when `node` is not on `PATH`. `.github/workflows/tests.yml` installs Node.js 20 on both CI platforms, so CI always runs them; install Node.js locally to run them too. The tests that only read the script text run without Node.
+
 ### Installing Dependencies
 
 ```bash
@@ -80,7 +84,7 @@ tests/
 ├── unit/                            # Unit tests for individual components
 │   ├── test_account_errors.py      # Account System error classification (FATAL vs RECOVERABLE)
 │   ├── test_account_manager.py     # AccountManager tests (failover, Circuit Breaker, sticky behavior, state persistence)
-│   ├── test_auth_manager.py        # KiroAuthManager tests (including api_region parameter priority)
+│   ├── test_auth_manager.py        # KiroAuthManager tests (including api_region parameter priority, retire() after a re-authorization)
 │   ├── test_cache.py               # ModelInfoCache tests (is_valid_model, add_hidden_model)
 │   ├── test_config.py              # Configuration tests (SERVER_HOST, SERVER_PORT, LOG_LEVEL, Account System constants)
 │   ├── test_converters_anthropic.py # Anthropic Messages API → Kiro converter tests
@@ -92,8 +96,9 @@ tests/
 │   ├── test_exceptions.py          # Exception handlers tests (validation_exception_handler, sanitize_validation_errors)
 │   ├── test_http_client.py         # KiroHttpClient tests (including params parameter for Account System)
 │   ├── test_kiro_errors.py         # Kiro API error enhancement tests (CONTENT_LENGTH_EXCEEDS_THRESHOLD, unknown errors)
-│   ├── test_main_cli.py            # CLI argument parsing tests (--host, --port)
-│   ├── test_main_lifespan.py       # Application lifespan tests (Account System initialization, legacy migration, background tasks)
+│   ├── test_log_redaction.py       # Invite and join tokens cut out of request paths and log text, including encoded forms
+│   ├── test_main_cli.py            # CLI argument parsing tests (--host, --port), uvicorn options, serving checks and the half-TLS warning, log redaction
+│   ├── test_main_lifespan.py       # Application lifespan tests (Account System initialization, legacy migration, background tasks, platform startup steps)
 │   ├── test_mcp_tools.py           # MCP Tools tests (WebSearch: ID generation, MCP API calls, SSE emulation, query extraction)
 │   ├── test_web_search.py          # Gateway web_search continuation (injection, continuation payload, loop cap, failures)
 │   ├── test_account_scheduling.py  # Balanced scheduling helpers (session keys, credit metering, utilization)
@@ -107,17 +112,17 @@ tests/
 │   ├── test_parsers.py             # AwsEventStreamParser tests (JSON truncation diagnostics, truncation recovery integration, meteringEvent, UTF-8 chunk boundaries, reasoningContentEvent)
 │   ├── test_payload_guards.py      # Payload size guard (KIRO_MAX_PAYLOAD_BYTES, AUTO_TRIM_PAYLOAD)
 │   ├── test_reasoning_replay.py    # Reasoning replay helpers (real-signature check, extraction from thinking blocks, strip, oldest-first size cap)
-│   ├── test_platform_accounts.py               # Account registry: row sync with AccountManager, selection policy (pause, share cap, overage), owner usage
+│   ├── test_platform_accounts.py               # Account registry: row sync with AccountManager, selection policy (pause, share cap, overage), owner usage, startup sweep
 │   ├── test_platform_allowance.py              # UTC month helpers, monthly credit ledger, concurrency limiter
 │   ├── test_platform_api_auth.py               # Key check shared by both API surfaces (malformed keys get 401, platform-off behaviour unchanged)
-│   ├── test_platform_device_auth.py            # AWS device-code client, kiro-cli database writer, device-flow manager (expiry, retries)
+│   ├── test_platform_device_auth.py            # OIDC client (oidc.py), kiro-cli database writer (kiro_cli_db.py), device-flow manager (expiry, retries, cancellation, retire-on-reauth, re-exports)
 │   ├── test_platform_invites.py                # One-time invite tokens (create, peek, atomic consume, concurrent redeem)
 │   ├── test_platform_members.py                # Members, hashed keys, key reset and revoke, audit log
 │   ├── test_platform_routes_admin.py           # Admin JSON API (members, accounts, usage, audit, settings; routes_admin and its routes_admin_* parts)
 │   ├── test_platform_routes_member.py          # Member pages API, invite redemption, account owner join flow
-│   ├── test_platform_routes_web.py             # Sign-in and session endpoints, CSRF, Origin and Host checks, login throttle, pages and static files
+│   ├── test_platform_routes_web.py             # Sign-in and session endpoints, CSRF, Origin and Host checks, login throttle, pages and static files, Chinese text for every server error, web UI scripts in Node.js
 │   ├── test_platform_sessions.py               # Web sessions, login throttle, request helpers
-│   ├── test_platform_settings.py               # PlatformSettings from config and startup validation messages
+│   ├── test_platform_settings.py               # PlatformSettings from config, startup validation messages, Host name parsing (PLATFORM_ALLOWED_HOSTS)
 │   ├── test_platform_store.py                  # SQLite store on a worker thread: schema, migrations, snapshots, purge
 │   ├── test_platform_team_mode.py              # Loopback detection, serving checks (TLS, proxy), Host allow-list, debug-mode switch, daily maintenance
 │   ├── test_platform_ticket.py                 # Per-request ticket, PlatformMiddleware, admit and settle steps
