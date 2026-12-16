@@ -1490,8 +1490,9 @@ class TestUsage:
         What it does: Usage rows and per-account usage this month and last month, then
         reads this month, last month and the default period.
         Purpose: Members (all, zeros included, most credits first) and accounts (live
-        ones plus a removed one that has usage) for the chosen period; daily always
-        covers the 30 UTC days ending today.
+        ones plus a removed one that has usage) for the chosen period; removed tells
+        the removed account from the unnamed live one, though both names are null;
+        daily always covers the 30 UTC days ending today.
         """
         env = admin
         record_a, record_b = _ready(env)
@@ -1521,14 +1522,44 @@ class TestUsage:
         assert [row["id"] for row in body["members"]][:2] == [bob.id, alice.id]
         assert all(row["credits"] == 0.0 for row in body["members"][2:])
         assert body["accounts"] == [
-            {"id": record_b.id, "name": None, "credits": 7.0},
-            {"id": record_a.id, "name": None, "credits": 5.0},
+            {"id": record_b.id, "name": None, "credits": 7.0, "removed": True},
+            {"id": record_a.id, "name": None, "credits": 5.0, "removed": False},
         ]
         assert len(body["daily"]) == 30
         assert sum(credits for _, credits in body["daily"]) == pytest.approx(12.0)
         assert earlier.json()["period"] == period_of(now - 40 * DAY)
         assert {row["id"]: row["credits"] for row in earlier.json()["members"]}[bob.id] == 11.0
         assert earlier.json()["daily"] == body["daily"]
+
+    def test_usage_named_live_account_is_not_removed(self, admin) -> None:
+        """
+        What it does: Names one account and gives the other no usage, then reads usage.
+        Purpose: A live account is removed false with its name, also with zero credits.
+        """
+        env = admin
+        record_a, record_b = _ready(env)
+        env.send("PATCH", f"/accounts/{record_a.id}", {"name": "Team A"})
+        env.account_usage(record_a.id, env.member("Alice").id, 2.0)
+
+        accounts = env.get("/usage").json()["accounts"]
+
+        assert accounts == [
+            {"id": record_a.id, "name": "Team A", "credits": 2.0, "removed": False},
+            {"id": record_b.id, "name": None, "credits": 0.0, "removed": False},
+        ]
+
+    def test_usage_without_a_pool_marks_used_accounts_removed(self, admin_session) -> None:
+        """
+        What it does: Per-account usage while no account pool is attached.
+        Purpose: No account is live, so each used account is removed true (name null),
+        the same as the admin page shows it today.
+        """
+        env = admin_session
+        env.account_usage(4, env.member("Alice").id, 3.0)
+
+        accounts = env.get("/usage").json()["accounts"]
+
+        assert accounts == [{"id": 4, "name": None, "credits": 3.0, "removed": True}]
 
     def test_recent_usage_endpoint(self, admin_session) -> None:
         """

@@ -1038,8 +1038,10 @@ async def get_usage(
 
     Returns:
         {"period", "members": [{"id","name","requests","credits"}] (every
-        member, most credits first), "accounts": [{"id","name","credits"}]
-        (live accounts and removed ones with usage, most credits first),
+        member, most credits first), "accounts": [{"id","name","credits",
+        "removed"}] (live accounts and removed ones with usage, most credits
+        first; removed is true for an account with no live record, which is
+        every account while no pool is attached, and its name is null),
         "daily": [[date, credits]] for the 30 UTC days ending today}.
 
     Raises:
@@ -1063,7 +1065,12 @@ async def get_usage(
     if runtime.registry is not None:
         names = {record.id: record.name for record in runtime.registry.list_records()}
     account_rows = [
-        {"id": account_id, "name": names.get(account_id), "credits": accounts.get(account_id, 0.0)}
+        {
+            "id": account_id,
+            "name": names.get(account_id),
+            "credits": accounts.get(account_id, 0.0),
+            "removed": account_id not in names,
+        }
         for account_id in sorted(set(names) | set(accounts))
     ]
     return {
