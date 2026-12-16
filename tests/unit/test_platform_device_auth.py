@@ -476,6 +476,38 @@ class TestOidcClient:
                     await client.start_device_authorization(_registration(), START_URL)
             assert caught.value.code == code
 
+    @pytest.mark.parametrize(
+        "error_type",
+        [httpx.DecodingError, httpx.TooManyRedirects, httpx.UnsupportedProtocol, httpx.ReadTimeout],
+        ids=["decoding", "redirects", "protocol", "read-timeout"],
+    )
+    @pytest.mark.parametrize("operation", ["register", "authorize", "token"])
+    @pytest.mark.asyncio
+    async def test_every_request_error_maps_to_network(self, operation, error_type) -> None:
+        """
+        What it does: the post raises an httpx.RequestError that is not a TransportError
+        (decoding, redirects) or one that is (protocol, read timeout).
+        Purpose: every request failure is code network, named by its type only, so none
+        escapes as a crash of start() or of the poll task.
+        """
+
+        async def post(url: str, body: Dict[str, Any]) -> httpx.Response:
+            raise error_type(f"failed {DEVICE_CODE} (test)", request=httpx.Request("POST", url))
+
+        client = OidcClient(REGION, post=post, clock=_Clock(START))
+        calls = {
+            "register": client.register_client,
+            "authorize": lambda: client.start_device_authorization(_registration(), START_URL),
+            "token": lambda: client.create_token(_registration(), DEVICE_CODE),
+        }
+
+        with pytest.raises(DeviceAuthError) as caught:
+            await calls[operation]()
+
+        assert caught.value.code == "network"
+        assert error_type.__name__ in str(caught.value)
+        assert DEVICE_CODE not in str(caught.value)
+
     @pytest.mark.asyncio
     async def test_errors_and_reprs_hide_secrets(self) -> None:
         """

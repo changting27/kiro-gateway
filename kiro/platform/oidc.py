@@ -164,7 +164,7 @@ async def _default_post(url: str, body: Dict[str, Any]) -> httpx.Response:
         The HTTP response.
 
     Raises:
-        httpx.TransportError: When no response arrived.
+        httpx.RequestError: When no usable response arrived.
     """
     async with httpx.AsyncClient(
         timeout=_HTTP_TIMEOUT_SECONDS,
@@ -357,12 +357,13 @@ class OidcClient:
             The JSON object of a 2xx answer.
 
         Raises:
-            DeviceAuthError: network (no answer), server_error (5xx),
+            DeviceAuthError: network (any httpx.RequestError), server_error (5xx),
                 the OIDC ``error`` of a 4xx, or invalid_response.
         """
         try:
             response = await self._post(f"{self._base_url}{path}", body)
-        except httpx.TransportError as e:
+        except httpx.RequestError as e:
+            # Every failure to get an answer (transport, decoding, redirects) is network
             raise DeviceAuthError(
                 CODE_NETWORK, f"AWS {operation} could not be reached ({type(e).__name__})"
             ) from None
