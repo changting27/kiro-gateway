@@ -10,10 +10,13 @@ With the platform on, the key must resolve to a member.
 import hmac
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
+from kiro import config
 from kiro.platform.active import get_active_runtime
-from kiro.platform.members import Member
+
+if TYPE_CHECKING:
+    from kiro.platform.members import Member
 
 MAX_PRESENTED_KEY_LENGTH = 256
 _BEARER_PREFIX = "Bearer "
@@ -29,7 +32,7 @@ class ApiCaller:
         key_id: The member key id, or None when the platform is off.
     """
 
-    member: Optional[Member]
+    member: Optional["Member"]
     key_id: Optional[int]
 
 
@@ -59,6 +62,7 @@ def authenticate_api_key(presented: Optional[str]) -> Optional[ApiCaller]:
 
     The length cap applies only with the platform on; with it off, the shared
     PROXY_API_KEY is compared whatever its length, as before the platform.
+    PLATFORM_ENABLED and PROXY_API_KEY are read from kiro.config at call time.
 
     Args:
         presented: The key the client sent, or None.
@@ -68,8 +72,6 @@ def authenticate_api_key(presented: Optional[str]) -> Optional[ApiCaller]:
     """
     if not presented:
         return None
-    from kiro import config
-
     if not config.PLATFORM_ENABLED:
         try:
             ok = hmac.compare_digest(

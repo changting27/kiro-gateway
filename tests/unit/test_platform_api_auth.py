@@ -92,6 +92,7 @@ class TestPlatformOff:
         assert authenticate_api_key("") is None
         assert authenticate_api_key(None) is None
 
+
 class TestPlatformOn:
     """The member-key path."""
 

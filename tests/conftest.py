@@ -17,9 +17,24 @@ import threading
 from pathlib import Path
 import pytest
 import time
-from typing import Any, AsyncGenerator, Coroutine, Dict, List, Optional, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    Callable,
+    Coroutine,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    TypeVar,
+)
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from datetime import datetime, timezone
+
+if TYPE_CHECKING:
+    # Type checkers only: no kiro module may be imported before the isolation below
+    from kiro.platform.runtime import PlatformRuntime
 
 
 # =============================================================================
@@ -863,7 +878,7 @@ def low_cost_admin_secret_scrypt():
 
 
 @pytest.fixture
-def run_sync():
+def run_sync() -> Callable[[Coroutine[Any, Any, T]], T]:
     """
     Expose run_in_thread to tests (test modules must not import tests.conftest).
 
@@ -874,12 +889,18 @@ def run_sync():
 
 
 @pytest.fixture
-def platform_runtime(tmp_path, monkeypatch):
+def platform_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator["PlatformRuntime"]:
     """
     An active PlatformRuntime on tmp_path with PLATFORM_ENABLED on.
 
     Only kiro.config.PLATFORM_ENABLED (the request-path reader) is patched, so a
     test_client lifespan still starts the way main.PLATFORM_ENABLED says.
+
+    Args:
+        tmp_path: The test's temporary directory (the runtime's data lives under it).
+        monkeypatch: Patches kiro.config.PLATFORM_ENABLED for the test.
 
     Yields:
         The PlatformRuntime.

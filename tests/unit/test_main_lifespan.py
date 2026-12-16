@@ -15,6 +15,7 @@ import json
 import pytest
 import sys
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch, call
 from contextlib import asynccontextmanager
 
@@ -1148,45 +1149,95 @@ class TestLifespanUsagePoller:
 # =============================================================================
 
 class _PlatformMockAccountManager:
-    """Minimal AccountManager stand-in for platform lifespan tests."""
+    """
+    Minimal AccountManager stand-in for platform lifespan tests.
 
-    def __init__(self, credentials_file, state_file):
-        self._accounts = {"test": MagicMock()}
+    Attributes:
+        _accounts: Account id -> account double (one account, "test").
+        _current_account_index: Sticky index the lifespan starts from.
+        selection_policy: The policy the registry installed, or None.
+    """
+
+    def __init__(self, credentials_file: str, state_file: str) -> None:
+        """
+        Args:
+            credentials_file: Ignored (the lifespan passes credentials.json).
+            state_file: Ignored (the lifespan passes state.json).
+        """
+        self._accounts: Dict[str, Any] = {"test": MagicMock()}
         self._current_account_index = 0
-        self.selection_policy = None
+        self.selection_policy: Optional[Callable[[Any], bool]] = None
 
-    async def load_credentials(self):
-        pass
+    async def load_credentials(self) -> None:
+        """Load nothing; the account is already in place."""
 
-    def account_ids(self):
+    def account_ids(self) -> List[str]:
+        """
+        Returns:
+            The account ids in pool order.
+        """
         return list(self._accounts)
 
-    def get_account(self, account_id):
+    def get_account(self, account_id: str) -> Any:
+        """
+        Args:
+            account_id: Account id.
+
+        Returns:
+            The account double, or None.
+        """
         return self._accounts.get(account_id)
 
-    def get_credentials_entry(self, account_id):
+    def get_credentials_entry(self, account_id: str) -> Dict[str, str]:
+        """
+        Args:
+            account_id: Account id.
+
+        Returns:
+            A fictional refresh-token credentials entry.
+        """
         return {"type": "refresh_token", "refresh_token": "test-refresh-EXAMPLE"}
 
-    def set_selection_policy(self, policy):
+    def set_selection_policy(self, policy: Optional[Callable[[Any], bool]]) -> None:
+        """
+        Args:
+            policy: The registry's eligibility check (kept for assertions).
+        """
         self.selection_policy = policy
 
-    def set_auth_failure_listener(self, listener):
-        pass
+    def set_auth_failure_listener(
+        self, listener: Optional[Callable[[str, Optional[str]], None]]
+    ) -> None:
+        """
+        Args:
+            listener: Ignored.
+        """
 
-    async def load_state(self):
-        pass
+    async def load_state(self) -> None:
+        """Load no state."""
 
-    async def _initialize_account(self, account_id):
+    async def _initialize_account(self, account_id: str) -> bool:
+        """
+        Args:
+            account_id: Account id.
+
+        Returns:
+            True (every account initializes).
+        """
         return True
 
-    async def _save_state(self):
-        pass
+    async def _save_state(self) -> None:
+        """Save nothing."""
 
-    async def save_state_periodically(self):
+    async def save_state_periodically(self) -> None:
+        """Wait until the lifespan cancels this task."""
         await asyncio.sleep(1000)
 
-    async def poll_usage_periodically(self, *, min_accounts=2):
-        return
+    async def poll_usage_periodically(self, *, min_accounts: int = 2) -> None:
+        """
+        Args:
+            min_accounts: Ignored.
+        """
 
 
 class TestLifespanPlatform:
@@ -1253,7 +1304,6 @@ class TestLifespanPlatform:
                 mock_client_class.return_value = AsyncMock()
                 from main import lifespan, app
 
-                runtime = None
                 try:
                     async with lifespan(app):
                         runtime = get_active_runtime()
@@ -1267,10 +1317,12 @@ class TestLifespanPlatform:
                         )
                     assert get_active_runtime() is None
                 finally:
-                    # A failed assertion inside the lifespan skips its shutdown
-                    if get_active_runtime() is not None:
+                    # A failed assertion inside the lifespan skips its shutdown, so
+                    # clear and close whatever runtime is still active
+                    leaked = get_active_runtime()
+                    if leaked is not None:
                         set_active_runtime(None)
-                        await runtime.close()
+                        await leaked.close()
 
     @pytest.mark.asyncio
     async def test_platform_off_creates_no_runtime_and_no_data_dir(self, tmp_path, monkeypatch):
