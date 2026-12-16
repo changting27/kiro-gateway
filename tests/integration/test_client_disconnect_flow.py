@@ -26,9 +26,8 @@ Covered on OpenAI Chat, OpenAI Responses and Anthropic Messages:
 """
 
 import asyncio
-import json
 from contextlib import contextmanager
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Type
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -114,66 +113,6 @@ def _mock_kiro(upstream: _Upstream) -> Iterator[None]:
         yield
 
 
-class _AsgiCall:
-    """One HTTP request driven against the ASGI app with a controllable disconnect."""
-
-    def __init__(self, path: str, body: Dict[str, Any], api_key: str) -> None:
-        raw = json.dumps(body).encode("utf-8")
-        self.scope = {
-            "type": "http",
-            "asgi": {"version": "3.0", "spec_version": "2.3"},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "http",
-            "path": path,
-            "raw_path": path.encode("ascii"),
-            "query_string": b"",
-            "root_path": "",
-            "headers": [
-                (b"host", b"test"),
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(raw)).encode("ascii")),
-                (b"authorization", f"Bearer {api_key}".encode("ascii")),
-            ],
-            "client": ("127.0.0.1", 50000),
-            "server": ("test", 80),
-        }
-        self._body = raw
-        self._body_sent = False
-        self.disconnect = asyncio.Event()
-        self.messages: List[Dict[str, Any]] = []
-        self.body_received = asyncio.Event()
-
-    async def receive(self) -> Dict[str, Any]:
-        """Deliver the body once, then block until disconnect is requested."""
-        if not self._body_sent:
-            self._body_sent = True
-            return {"type": "http.request", "body": self._body, "more_body": False}
-        await self.disconnect.wait()
-        return {"type": "http.disconnect"}
-
-    async def send(self, message: Dict[str, Any]) -> None:
-        """Record response messages."""
-        self.messages.append(message)
-        if message["type"] == "http.response.body" and message.get("body"):
-            self.body_received.set()
-
-    @property
-    def status(self) -> Optional[int]:
-        """Response status, if a response was started."""
-        for message in self.messages:
-            if message["type"] == "http.response.start":
-                return message["status"]
-        return None
-
-    @property
-    def text(self) -> str:
-        """Concatenated response body."""
-        return b"".join(
-            m.get("body", b"") for m in self.messages if m["type"] == "http.response.body"
-        ).decode("utf-8")
-
-
 def _run(test_client, coro_fn) -> Any:
     """Run an async function on the TestClient's event loop (lifespan already up)."""
     return test_client.portal.call(coro_fn)
@@ -189,7 +128,7 @@ def _recorded_metrics() -> Iterator[List[RequestMetrics]]:
 
 @pytest.mark.parametrize(("path", "body"), SURFACES, ids=SURFACE_IDS)
 def test_streaming_client_disconnect_is_recorded_and_upstream_closed(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any]
+    test_client, valid_proxy_api_key: str, asgi_call: Type[Any], path: str, body: Dict[str, Any]
 ) -> None:
     """What it does: a client leaving a stream is recorded as client_disconnected.
 
@@ -197,7 +136,7 @@ def test_streaming_client_disconnect_is_recorded_and_upstream_closed(
     to log and record such streams as 'completed'.
     """
     upstream = _Upstream(stall=None)
-    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": True}, valid_proxy_api_key)
 
     async def scenario() -> None:
         app_task = asyncio.ensure_future(test_client.app(call.scope, call.receive, call.send))
@@ -216,7 +155,7 @@ def test_streaming_client_disconnect_is_recorded_and_upstream_closed(
 
 @pytest.mark.parametrize(("path", "body"), SURFACES, ids=SURFACE_IDS)
 def test_nonstreaming_client_disconnect_cancels_upstream(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any]
+    test_client, valid_proxy_api_key: str, asgi_call: Type[Any], path: str, body: Dict[str, Any]
 ) -> None:
     """What it does: a client leaving a non-streaming request stops the upstream read.
 
@@ -224,7 +163,7 @@ def test_nonstreaming_client_disconnect_cancels_upstream(
     client had already abandoned after its own request timeout.
     """
     upstream = _Upstream(stall=None)
-    call = _AsgiCall(path, {**body, "stream": False}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": False}, valid_proxy_api_key)
 
     async def scenario() -> None:
         app_task = asyncio.ensure_future(test_client.app(call.scope, call.receive, call.send))
@@ -243,14 +182,14 @@ def test_nonstreaming_client_disconnect_cancels_upstream(
 
 @pytest.mark.parametrize(("path", "body"), SURFACES, ids=SURFACE_IDS)
 def test_nonstreaming_without_disconnect_still_completes(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any]
+    test_client, valid_proxy_api_key: str, asgi_call: Type[Any], path: str, body: Dict[str, Any]
 ) -> None:
     """What it does: the disconnect watch does not affect a normal non-streaming call.
 
     Purpose: regression guard for the success path through the new watcher.
     """
     upstream = _Upstream(stall=0.05)
-    call = _AsgiCall(path, {**body, "stream": False}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": False}, valid_proxy_api_key)
 
     async def scenario() -> None:
         await asyncio.wait_for(
@@ -275,7 +214,12 @@ def test_nonstreaming_without_disconnect_still_completes(
     ids=SURFACE_IDS,
 )
 def test_streaming_silence_emits_keepalive_and_keeps_content(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any], keepalive: str
+    test_client,
+    valid_proxy_api_key: str,
+    asgi_call: Type[Any],
+    path: str,
+    body: Dict[str, Any],
+    keepalive: str,
 ) -> None:
     """What it does: a silent upstream gap produces keepalive frames on every surface.
 
@@ -284,7 +228,7 @@ def test_streaming_silence_emits_keepalive_and_keeps_content(
     minutes while it streams a large tool-call argument.
     """
     upstream = _Upstream(stall=0.3)
-    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": True}, valid_proxy_api_key)
 
     async def scenario() -> None:
         await asyncio.wait_for(
@@ -305,14 +249,14 @@ def test_streaming_silence_emits_keepalive_and_keeps_content(
 
 @pytest.mark.parametrize(("path", "body"), SURFACES, ids=SURFACE_IDS)
 def test_streaming_keepalive_disabled_sends_none(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any]
+    test_client, valid_proxy_api_key: str, asgi_call: Type[Any], path: str, body: Dict[str, Any]
 ) -> None:
     """What it does: STREAMING_KEEPALIVE_INTERVAL=0 emits no keepalive frames.
 
     Purpose: operators can restore the previous stream byte-for-byte.
     """
     upstream = _Upstream(stall=0.2)
-    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": True}, valid_proxy_api_key)
 
     async def scenario() -> None:
         await asyncio.wait_for(
@@ -338,7 +282,12 @@ def test_streaming_keepalive_disabled_sends_none(
     ids=SURFACE_IDS,
 )
 def test_streaming_upstream_cut_ends_response_cleanly(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any], terminal_frame: str
+    test_client,
+    valid_proxy_api_key: str,
+    asgi_call: Type[Any],
+    path: str,
+    body: Dict[str, Any],
+    terminal_frame: str,
 ) -> None:
     """What it does: a mid-stream upstream disconnect ends the client stream cleanly.
 
@@ -348,7 +297,7 @@ def test_streaming_upstream_cut_ends_response_cleanly(
     chunk, so clients saw a truncated chunked body instead of the error frame.
     """
     upstream = _CutUpstream()
-    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": True}, valid_proxy_api_key)
     escaped: List[BaseException] = []
 
     async def scenario() -> None:
@@ -437,7 +386,12 @@ class _SilentThenAnswering:
     ids=SURFACE_IDS[1:],
 )
 def test_first_token_retry_sends_the_opening_frame_once(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any], opening_frame: str
+    test_client,
+    valid_proxy_api_key: str,
+    asgi_call: Type[Any],
+    path: str,
+    body: Dict[str, Any],
+    opening_frame: str,
 ) -> None:
     """What it does: after a first-token timeout and retry, the stream opens exactly once.
 
@@ -450,7 +404,7 @@ def test_first_token_retry_sends_the_opening_frame_once(
     transport.is_closed = False
     transport.build_request = Mock(side_effect=lambda *args, **kwargs: Mock())
     transport.send = AsyncMock(side_effect=upstream.response)
-    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": True}, valid_proxy_api_key)
 
     async def scenario() -> None:
         await asyncio.wait_for(
@@ -536,6 +490,7 @@ def _captured_error_logs() -> Iterator[List[str]]:
 def test_streaming_silent_tool_cut_is_diagnosed(
     test_client,
     valid_proxy_api_key: str,
+    asgi_call: Type[Any],
     path: str,
     body: Dict[str, Any],
     terminal_frame: str,
@@ -552,7 +507,7 @@ def test_streaming_silent_tool_cut_is_diagnosed(
     them the diagnosis is in the gateway log only.
     """
     upstream = _SilentToolCutUpstream()
-    call = _AsgiCall(path, {**body, "stream": True}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": True}, valid_proxy_api_key)
 
     async def scenario() -> None:
         await asyncio.wait_for(
@@ -579,7 +534,7 @@ def test_streaming_silent_tool_cut_is_diagnosed(
 
 @pytest.mark.parametrize(("path", "body"), SURFACES, ids=SURFACE_IDS)
 def test_nonstreaming_silent_tool_cut_returns_diagnosis(
-    test_client, valid_proxy_api_key: str, path: str, body: Dict[str, Any]
+    test_client, valid_proxy_api_key: str, asgi_call: Type[Any], path: str, body: Dict[str, Any]
 ) -> None:
     """What it does: a non-streaming request whose upstream is cut after a long
     silence during a tool call (on the retry too) returns a 502 that explains
@@ -589,7 +544,7 @@ def test_nonstreaming_silent_tool_cut_returns_diagnosis(
     instead of only suggesting a retry.
     """
     upstream = _SilentToolCutUpstream()
-    call = _AsgiCall(path, {**body, "stream": False}, valid_proxy_api_key)
+    call = asgi_call(path, {**body, "stream": False}, valid_proxy_api_key)
 
     async def scenario() -> None:
         await asyncio.wait_for(

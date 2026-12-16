@@ -139,15 +139,6 @@ def _member_key(
     return member, key
 
 
-def _rows(runtime, sql: str) -> List[tuple]:
-    """Read rows with a separate connection."""
-    conn = sqlite3.connect(str(runtime.store.db_path))
-    try:
-        return [tuple(r) for r in conn.execute(sql)]
-    finally:
-        conn.close()
-
-
 def _message(endpoint: str, payload: Dict[str, Any]) -> str:
     """Extract the error message from the surface's error envelope."""
     if endpoint == "/v1/messages":
@@ -162,6 +153,7 @@ def _message(endpoint: str, payload: Dict[str, Any]) -> str:
 def test_member_request_debits_metered_credits(
     test_client,
     platform_runtime,
+    platform_rows,
     run_sync,
     two_account_pool,
     kiro_upstream,
@@ -195,20 +187,19 @@ def test_member_request_debits_metered_credits(
 
     assert response.status_code == 200, response.text
     assert platform_runtime.ledger.balance(member).used == 1.5
-    assert _rows(platform_runtime, "SELECT member_id, used_credits FROM ledger") == [
+    assert platform_rows("SELECT member_id, used_credits FROM ledger") == [
         (member.id, 1.5)
     ]
-    assert _rows(
-        platform_runtime,
+    assert platform_rows(
         "SELECT member_id, account_id, api, model, stream, status, outcome, credits FROM usage",
     ) == [
         (member.id, None, _API_LABELS[endpoint], "claude-sonnet-4-5", int(body["stream"]),
          200, "completed", 1.5)
     ]
-    request_ids = _rows(platform_runtime, "SELECT request_id FROM usage")
+    request_ids = platform_rows("SELECT request_id FROM usage")
     assert request_ids[0][0] == response.headers["x-kiro-gateway-request-id"]
-    assert _rows(platform_runtime, "SELECT last_used_at FROM member_keys WHERE revoked_at IS NULL "
-                 f"AND member_id = {member.id}")[0][0] is not None
+    assert platform_rows("SELECT last_used_at FROM member_keys WHERE revoked_at IS NULL "
+                         f"AND member_id = {member.id}")[0][0] is not None
     assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
@@ -216,6 +207,7 @@ def test_member_request_debits_metered_credits(
 def test_exhausted_member_gets_member_429(
     test_client,
     platform_runtime,
+    platform_rows,
     run_sync,
     two_account_pool,
     mock_kiro_transport,
@@ -250,7 +242,7 @@ def test_exhausted_member_gets_member_429(
     reset_day = time.strftime("%Y-%m-%d", time.gmtime(next_reset_at(now)))
     assert f"It resets on {reset_day} 00:00 UTC." in message
     assert "Earliest recovery" not in message
-    assert _rows(platform_runtime, "SELECT id FROM usage") == []
+    assert platform_rows("SELECT id FROM usage") == []
     assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
@@ -258,6 +250,7 @@ def test_exhausted_member_gets_member_429(
 def test_concurrency_limit_returns_429(
     test_client,
     platform_runtime,
+    platform_rows,
     run_sync,
     two_account_pool,
     kiro_upstream,
@@ -305,7 +298,7 @@ def test_concurrency_limit_returns_429(
     assert calls[2].status == 200, calls[2].text
     assert transport.send.await_count == 2
     assert platform_runtime.ledger.balance(member).used == 2.0
-    assert len(_rows(platform_runtime, "SELECT id FROM usage")) == 2
+    assert len(platform_rows("SELECT id FROM usage")) == 2
     assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
@@ -313,6 +306,7 @@ def test_concurrency_limit_returns_429(
 def test_cancelled_stream_debits_metered_credits_and_releases_slot(
     test_client,
     platform_runtime,
+    platform_rows,
     run_sync,
     two_account_pool,
     kiro_upstream,
@@ -350,8 +344,8 @@ def test_cancelled_stream_debits_metered_credits_and_releases_slot(
     assert call.status == expected_status
     upstream.response.aclose.assert_awaited()
     assert platform_runtime.ledger.balance(member).used == 2.0
-    assert _rows(platform_runtime, "SELECT used_credits FROM ledger") == [(2.0,)]
-    assert _rows(platform_runtime, "SELECT status, outcome, credits FROM usage") == [
+    assert platform_rows("SELECT used_credits FROM ledger") == [(2.0,)]
+    assert platform_rows("SELECT status, outcome, credits FROM usage") == [
         (expected_status, "client_disconnected", 2.0)
     ]
     assert platform_runtime.limiter.in_flight(member.id) == 0
@@ -361,6 +355,7 @@ def test_cancelled_stream_debits_metered_credits_and_releases_slot(
 def test_platform_off_has_no_admission(
     test_client,
     platform_runtime,
+    platform_rows,
     two_account_pool,
     kiro_upstream,
     mock_kiro_transport,
@@ -385,13 +380,13 @@ def test_platform_off_has_no_admission(
 
     assert response.status_code == 200, response.text
     for table in ("usage", "ledger", "account_usage"):
-        assert _rows(platform_runtime, f"SELECT * FROM {table}") == []
+        assert platform_rows(f"SELECT * FROM {table}") == []
     for member in platform_runtime.members.list_members():
         assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
 def test_non_generation_endpoints_skip_admission(
-    test_client, platform_runtime, run_sync
+    test_client, platform_runtime, platform_rows, run_sync
 ) -> None:
     """What it does: a member at no remaining allowance calls /v1/models and count_tokens.
 
@@ -410,7 +405,7 @@ def test_non_generation_endpoints_skip_admission(
 
     assert models.status_code == 200, models.text
     assert tokens.status_code == 200, tokens.text
-    assert _rows(platform_runtime, "SELECT id FROM usage") == []
+    assert platform_rows("SELECT id FROM usage") == []
     assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
@@ -436,7 +431,7 @@ def _native_web_search_body(stream: bool) -> Dict[str, Any]:
 
 @pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
 def test_native_web_search_exhausted_member_gets_member_429(
-    test_client, platform_runtime, run_sync, stream: bool
+    test_client, platform_runtime, platform_rows, run_sync, stream: bool
 ) -> None:
     """What it does: a member with no allowance left sends a native web search request.
 
@@ -465,7 +460,7 @@ def test_native_web_search_exhausted_member_gets_member_429(
     assert payload["error"]["type"] == "rate_limit_error"
     assert "Monthly credit allowance used up (10/10 credits)" in _message("/v1/messages", payload)
     assert abs(int(response.headers["Retry-After"]) - math.ceil(next_reset_at(now) - now)) <= 2
-    assert _rows(platform_runtime, "SELECT id FROM usage") == []
+    assert platform_rows("SELECT id FROM usage") == []
     assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
@@ -495,7 +490,7 @@ def test_native_web_search_concurrency_limit_returns_429(
 
 @pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
 def test_native_web_search_member_request_is_recorded(
-    test_client, platform_runtime, run_sync, stream: bool
+    test_client, platform_runtime, platform_rows, run_sync, stream: bool
 ) -> None:
     """What it does: an allowed member sends a native web search request.
 
@@ -520,10 +515,65 @@ def test_native_web_search_member_request_is_recorded(
     assert response.json() == {"ok": True}
     handler.assert_awaited_once()
     assert seen == [(1, True)]
-    assert _rows(
-        platform_runtime,
+    assert platform_rows(
         "SELECT member_id, api, model, stream, status, outcome, credits FROM usage",
     ) == [(member.id, "messages", "claude-sonnet-4-5", int(stream), 200, "completed", 0.0)]
+    assert platform_runtime.limiter.in_flight(member.id) == 0
+
+
+def test_native_web_search_stream_holds_the_slot_until_the_body_ends(
+    test_client, platform_runtime, platform_rows, run_sync, asgi_call
+) -> None:
+    """What it does: a native web search stream whose patched handler returns a real
+    streamed body (an SSE StreamingResponse) that pauses after its first event.
+
+    Purpose: Path A's member slot stays held, and nothing is settled, while the
+    body is still streaming; the slot is freed and one usage row written only
+    once the last chunk was sent, so a long search stream counts against the
+    member's concurrency for its whole length.
+    """
+    from fastapi.responses import StreamingResponse
+
+    member, key = _member_key(platform_runtime, run_sync, concurrency=1)
+    first_event = b'event: message_start\ndata: {"type": "message_start"}\n\n'
+    last_event = b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+    finish_body = asyncio.Event()
+
+    async def body() -> Any:
+        """Send the first event, wait for the test, then send the last one."""
+        yield first_event
+        await finish_body.wait()
+        yield last_event
+
+    async def handle(*args: Any, **kwargs: Any) -> StreamingResponse:
+        """Answer like handle_native_web_search does for a streaming request."""
+        return StreamingResponse(body(), media_type="text/event-stream")
+
+    call = asgi_call("/v1/messages", _native_web_search_body(True), key)
+    app = test_client.app
+    mid_stream: Dict[str, Any] = {}
+
+    async def scenario() -> None:
+        """Read the slot and usage rows mid-body, then let the body end."""
+        app_task = asyncio.ensure_future(app(call.scope, call.receive, call.send))
+        await asyncio.wait_for(call.body_received.wait(), TEST_TIMEOUT_SECONDS)
+        mid_stream["in_flight"] = platform_runtime.limiter.in_flight(member.id)
+        mid_stream["usage"] = platform_rows("SELECT id FROM usage")
+        finish_body.set()
+        await asyncio.wait_for(app_task, TEST_TIMEOUT_SECONDS)
+
+    handler = AsyncMock(side_effect=handle)
+    with patch("kiro.routes_anthropic.handle_native_web_search", new=handler):
+        test_client.portal.call(scenario)
+
+    assert call.status == 200, call.text
+    assert call.text == (first_event + last_event).decode("utf-8")
+    handler.assert_awaited_once()
+    assert mid_stream["in_flight"] == 1
+    assert mid_stream["usage"] == []
+    assert platform_rows(
+        "SELECT member_id, api, model, stream, status, outcome, credits FROM usage",
+    ) == [(member.id, "messages", "claude-sonnet-4-5", 1, 200, "completed", 0.0)]
     assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
@@ -665,7 +715,7 @@ def test_share_cap_does_not_limit_owner(
 
 @pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
 def test_all_accounts_ineligible_returns_503(
-    test_client, platform_runtime, run_sync, two_account_pool, mock_kiro_transport,
+    test_client, platform_runtime, platform_rows, run_sync, two_account_pool, mock_kiro_transport,
     tmp_path: Path, endpoint: str, body: Dict[str, Any],
 ) -> None:
     """What it does: both pool accounts are paused.
@@ -683,7 +733,7 @@ def test_all_accounts_ineligible_returns_503(
     assert response.status_code == 503, response.text
     assert transport.send.await_count == 0
     assert "No available accounts for this model." in _message(endpoint, response.json())
-    assert _rows(platform_runtime, "SELECT status, credits FROM usage") == [(503, 0.0)]
+    assert platform_rows("SELECT status, credits FROM usage") == [(503, 0.0)]
     assert platform_runtime.limiter.in_flight(member.id) == 0
 
 
@@ -717,7 +767,7 @@ def test_empty_pool_returns_503_with_admin_hint(
 
 @pytest.mark.parametrize(("endpoint", "body"), _SURFACES, ids=_SURFACE_IDS)
 def test_settle_writes_account_usage(
-    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    test_client, platform_runtime, platform_rows, run_sync, two_account_pool, kiro_upstream,
     mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any],
 ) -> None:
     """What it does: B serves a request whose upstream meters 1.5 credits.
@@ -735,10 +785,10 @@ def test_settle_writes_account_usage(
 
     assert response.status_code == 200, response.text
     period = period_of(time.time())
-    assert _rows(platform_runtime, "SELECT account_id, period, member_id, credits FROM account_usage") == [
+    assert platform_rows("SELECT account_id, period, member_id, credits FROM account_usage") == [
         (b.id, period, member.id, 1.5)
     ]
-    assert _rows(platform_runtime, "SELECT account_id, credits FROM usage") == [(b.id, 1.5)]
+    assert platform_rows("SELECT account_id, credits FROM usage") == [(b.id, 1.5)]
     assert platform_runtime.registry.shared_credits(b.pool_id, period) == 1.5
     assert platform_runtime.registry.shared_credits(a.pool_id, period) == 0.0
 
@@ -886,7 +936,7 @@ def _exhausted_snapshot() -> UsageSnapshot:
     ids=["openai-chat-nonstreaming", "openai-responses-streaming", "anthropic-messages-streaming"],
 )
 def test_pool_exhausted_429_does_not_charge_the_member(
-    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    test_client, platform_runtime, platform_rows, run_sync, two_account_pool, kiro_upstream,
     mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any], cause: str,
 ) -> None:
     """What it does: a member with 2 credits already used this month sends a request
@@ -936,11 +986,11 @@ def test_pool_exhausted_429_does_not_charge_the_member(
     assert "Monthly credit allowance" not in message
     assert "Too many concurrent requests" not in message
     assert platform_runtime.ledger.balance(member).used == 2.0
-    assert _rows(platform_runtime, "SELECT member_id, period, used_credits FROM ledger") == [
+    assert platform_rows("SELECT member_id, period, used_credits FROM ledger") == [
         (member.id, period, 2.0)
     ]
-    assert _rows(platform_runtime, "SELECT member_id, status, credits FROM usage") == [
+    assert platform_rows("SELECT member_id, status, credits FROM usage") == [
         (member.id, 429, 0.0)
     ]
-    assert _rows(platform_runtime, "SELECT credits FROM account_usage") == []
+    assert platform_rows("SELECT credits FROM account_usage") == []
     assert platform_runtime.limiter.in_flight(member.id) == 0

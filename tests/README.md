@@ -172,6 +172,7 @@ Test modules must never import from a `conftest` file (`from conftest import ...
 
 - `platform_runtime`: a sync fixture that builds an active `PlatformRuntime` on `tmp_path` (fictional settings from `PlatformSettings.for_tests`), turns `kiro.config.PLATFORM_ENABLED` on for the test, and deactivates and closes the runtime afterwards. Only `kiro.config.PLATFORM_ENABLED` is patched, so a `test_client` lifespan still follows `main.PLATFORM_ENABLED`.
 - `run_sync`: runs a coroutine to completion on a fresh event loop in a worker thread, so sync fixtures and tests can drive async setup without touching the test's own loop.
+- `platform_rows`: `platform_rows(sql)` runs one SELECT on the `platform_runtime` database with its own connection and returns the rows as tuples.
 - The test sandbox points `PLATFORM_DATA_DIR` at a temporary directory and protects the real platform data directories.
 - `low_cost_admin_secret_scrypt` (session, autouse): lowers the scrypt cost of new admin-secret fingerprints (`kiro.platform.sessions.FINGERPRINT_SCRYPT_N`) from 2**14 to 2**4, so runtime starts stay fast. Stored values verify with the cost they record.
 

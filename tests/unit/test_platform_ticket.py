@@ -82,15 +82,6 @@ def _ticket(member, key_id: int, **fields: Any) -> RequestTicket:
     return RequestTicket(**defaults)
 
 
-def _rows(runtime, sql: str) -> List[tuple]:
-    """Read rows with a fresh connection (the store's thread is not needed)."""
-    conn = sqlite3.connect(str(runtime.store.db_path))
-    try:
-        return [tuple(r) for r in conn.execute(sql)]
-    finally:
-        conn.close()
-
-
 async def _add_account_row(runtime, pool_id: str) -> int:
     """Insert an accounts row and return its id."""
 
@@ -167,7 +158,9 @@ class TestRecordTicketCredits:
 class TestSettle:
     """Writing a finished request's usage."""
 
-    async def test_settle_writes_usage_ledger_and_key_use(self, platform_runtime) -> None:
+    async def test_settle_writes_usage_ledger_and_key_use(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: Settles a ticket with credits on a known and an unknown account.
         Purpose: One usage row, the ledger, account_usage and last_used_at are written
@@ -186,8 +179,7 @@ class TestSettle:
         finally:
             obs.request_id_var.reset(token)
 
-        usage = _rows(
-            runtime,
+        usage = platform_rows(
             "SELECT period, member_id, account_id, api, model, stream, status, outcome, "
             "credits, request_id, ts FROM usage",
         )
@@ -197,20 +189,22 @@ class TestSettle:
             "completed", 1.5, "rid-settle01",
         )
         assert usage[0][10] >= before
-        assert _rows(runtime, "SELECT member_id, period, used_credits, extra_credits FROM ledger") == [
+        assert platform_rows("SELECT member_id, period, used_credits, extra_credits FROM ledger") == [
             (member.id, ticket.period, 1.5, 0.0)
         ]
-        assert _rows(runtime, "SELECT account_id, period, member_id, credits FROM account_usage") == [
+        assert platform_rows("SELECT account_id, period, member_id, credits FROM account_usage") == [
             (account_row, ticket.period, member.id, 1.0)
         ]
-        last_used = _rows(runtime, f"SELECT last_used_at FROM member_keys WHERE id = {key_id}")
+        last_used = platform_rows(f"SELECT last_used_at FROM member_keys WHERE id = {key_id}")
         assert last_used[0][0] >= before
         assert runtime.members.key_info(member.id).last_used_at == last_used[0][0]
         assert runtime.ledger.balance(member).used == 1.5
         assert runtime.limiter.in_flight(member.id) == 0
         assert ticket.settled is True
 
-    async def test_settle_accumulates_across_requests(self, platform_runtime) -> None:
+    async def test_settle_accumulates_across_requests(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: Settles two tickets for one member.
         Purpose: The ledger row is upserted (summed), never replaced.
@@ -221,11 +215,13 @@ class TestSettle:
             ticket = _ticket(member, key_id)
             ticket.credits_by_account["acc-a"] = credits
             await runtime.settle(ticket, 200, "completed")
-        assert _rows(runtime, "SELECT used_credits FROM ledger") == [(3.5,)]
-        assert len(_rows(runtime, "SELECT id FROM usage")) == 2
+        assert platform_rows("SELECT used_credits FROM ledger") == [(3.5,)]
+        assert len(platform_rows("SELECT id FROM usage")) == 2
         assert runtime.ledger.balance(member).used == 3.5
 
-    async def test_settle_without_credits_records_zero(self, platform_runtime) -> None:
+    async def test_settle_without_credits_records_zero(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: Settles a ticket that metered nothing (an upstream error).
         Purpose: The request still appears in usage, with 0 credits.
@@ -233,12 +229,12 @@ class TestSettle:
         runtime = platform_runtime
         member, key_id = await _member_with_key(runtime)
         await runtime.settle(_ticket(member, key_id, stream=False), 502, "error")
-        assert _rows(runtime, "SELECT stream, status, outcome, credits FROM usage") == [
+        assert platform_rows("SELECT stream, status, outcome, credits FROM usage") == [
             (0, 502, "error", 0.0)
         ]
         assert runtime.ledger.balance(member).used == 0.0
 
-    async def test_settle_twice_is_noop(self, platform_runtime) -> None:
+    async def test_settle_twice_is_noop(self, platform_runtime, platform_rows) -> None:
         """
         What it does: Settles the same ticket twice.
         Purpose: A second call writes nothing and releases no second slot.
@@ -253,7 +249,7 @@ class TestSettle:
         await runtime.settle(ticket, 200, "completed")
         await runtime.settle(ticket, 200, "completed")
 
-        assert len(_rows(runtime, "SELECT id FROM usage")) == 1
+        assert len(platform_rows("SELECT id FROM usage")) == 1
         assert runtime.ledger.balance(member).used == 1.0
         assert runtime.limiter.in_flight(member.id) == 1
 
@@ -284,7 +280,7 @@ class TestSettle:
         assert "Alice" in errors[0]
 
     async def test_request_during_slow_settle_write_is_admitted(
-        self, platform_runtime, monkeypatch
+        self, platform_runtime, platform_rows, monkeypatch
     ) -> None:
         """
         What it does: A member with one slot finishes a request whose settle write is
@@ -322,13 +318,13 @@ class TestSettle:
         assert rejection is None
         assert second is not None and second.slot_held is True
         assert in_flight_during_write == 1
-        assert _rows(runtime, "SELECT credits FROM usage") == [(1.0,)]
+        assert platform_rows("SELECT credits FROM usage") == [(1.0,)]
         monkeypatch.setattr(runtime.store, "run", real_run)
         await runtime.settle(second, 200, "completed")
         assert runtime.limiter.in_flight(member.id) == 0
 
     async def test_debit_applies_before_slow_settle_write(
-        self, platform_runtime, monkeypatch
+        self, platform_runtime, platform_rows, monkeypatch
     ) -> None:
         """
         What it does: A request uses up the member's last credit; another request
@@ -365,7 +361,7 @@ class TestSettle:
         assert rejection is not None and rejection.status == 429
         assert "Monthly credit allowance used up (1/1 credits)" in rejection.message
         assert runtime.ledger.balance(member).used == 1.0
-        assert _rows(runtime, "SELECT used_credits FROM ledger") == [(1.0,)]
+        assert platform_rows("SELECT used_credits FROM ledger") == [(1.0,)]
         assert runtime.limiter.in_flight(member.id) == 0
 
 
@@ -677,7 +673,9 @@ class TestPlatformMiddleware:
         await PlatformMiddleware(app)({"type": "lifespan"}, _receive, _Sent())
         assert seen == [False]
 
-    async def test_request_without_ticket_writes_nothing(self, platform_runtime) -> None:
+    async def test_request_without_ticket_writes_nothing(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: Runs a request that never binds a ticket (like /v1/models).
         Purpose: Nothing is settled or written.
@@ -688,9 +686,11 @@ class TestPlatformMiddleware:
             await _respond(send, 200)
 
         await PlatformMiddleware(app)(_scope("/v1/models"), _receive, _Sent())
-        assert _rows(platform_runtime, "SELECT id FROM usage") == []
+        assert platform_rows("SELECT id FROM usage") == []
 
-    async def test_settles_on_completion_with_metrics_outcome(self, platform_runtime) -> None:
+    async def test_settles_on_completion_with_metrics_outcome(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: Runs Observability -> Platform -> app; the app admits, meters
         credits and marks the metrics outcome.
@@ -711,11 +711,13 @@ class TestPlatformMiddleware:
         with patch.object(obs, "record_request", side_effect=records.append):
             await stack(_scope(), _receive, _Sent())
 
-        rows = _rows(runtime, "SELECT status, outcome, credits, request_id FROM usage")
+        rows = platform_rows("SELECT status, outcome, credits, request_id FROM usage")
         assert rows == [(200, "client_disconnected", 1.5, records[0].request_id)]
         assert runtime.limiter.in_flight(member.id) == 0
 
-    async def test_settles_with_status_outcome_without_metrics(self, platform_runtime) -> None:
+    async def test_settles_with_status_outcome_without_metrics(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: Runs the middleware without Observability; the app answers 429.
         Purpose: Without a metrics record the outcome comes from the status.
@@ -729,11 +731,11 @@ class TestPlatformMiddleware:
             await _respond(send, 503)
 
         await PlatformMiddleware(app)(_scope("/v1/messages"), _receive, _Sent())
-        assert _rows(runtime, "SELECT api, status, outcome, request_id FROM usage") == [
+        assert platform_rows("SELECT api, status, outcome, request_id FROM usage") == [
             ("messages", 503, "error", "-")
         ]
 
-    async def test_settles_when_app_raises(self, platform_runtime) -> None:
+    async def test_settles_when_app_raises(self, platform_runtime, platform_rows) -> None:
         """
         What it does: The app binds a ticket and raises.
         Purpose: The error propagates, but the request is settled and the slot freed.
@@ -750,12 +752,12 @@ class TestPlatformMiddleware:
         with pytest.raises(RuntimeError, match="boom"):
             await PlatformMiddleware(app)(_scope("/v1/responses"), _receive, _Sent())
 
-        assert _rows(runtime, "SELECT status, outcome, credits FROM usage") == [
+        assert platform_rows("SELECT status, outcome, credits FROM usage") == [
             (None, "error", 0.5)
         ]
         assert runtime.limiter.in_flight(member.id) == 0
 
-    async def test_settles_when_cancelled(self, platform_runtime) -> None:
+    async def test_settles_when_cancelled(self, platform_runtime, platform_rows) -> None:
         """
         What it does: Cancels the request task while the app is waiting.
         Purpose: Cancellation cannot skip settle: credits are debited, the slot freed.
@@ -778,13 +780,15 @@ class TestPlatformMiddleware:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert _rows(runtime, "SELECT status, outcome, credits FROM usage") == [
+        assert platform_rows("SELECT status, outcome, credits FROM usage") == [
             (200, "client_disconnected", 2.0)
         ]
         assert runtime.ledger.balance(member).used == 2.0
         assert runtime.limiter.in_flight(member.id) == 0
 
-    async def test_settle_is_shielded_from_cancel_scope(self, platform_runtime) -> None:
+    async def test_settle_is_shielded_from_cancel_scope(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: Cancels an anyio task group around the request (Starlette's
         way of cancelling); anyio keeps re-delivering the cancellation at every await.
@@ -808,13 +812,15 @@ class TestPlatformMiddleware:
             await asyncio.wait_for(waiting.wait(), 5)
             group.cancel_scope.cancel()
 
-        assert _rows(runtime, "SELECT outcome, credits FROM usage") == [
+        assert platform_rows("SELECT outcome, credits FROM usage") == [
             ("client_disconnected", 1.0)
         ]
-        assert _rows(runtime, "SELECT used_credits FROM ledger") == [(1.0,)]
+        assert platform_rows("SELECT used_credits FROM ledger") == [(1.0,)]
         assert runtime.limiter.in_flight(member.id) == 0
 
-    async def test_status_is_the_first_response_start(self, platform_runtime) -> None:
+    async def test_status_is_the_first_response_start(
+        self, platform_runtime, platform_rows
+    ) -> None:
         """
         What it does: The app sends a response start twice (a misbehaving app).
         Purpose: The recorded status is the one the client saw first.
@@ -829,4 +835,4 @@ class TestPlatformMiddleware:
             await send({"type": "http.response.start", "status": 500, "headers": []})
 
         await PlatformMiddleware(app)(_scope(), _receive, _Sent())
-        assert _rows(runtime, "SELECT status FROM usage") == [(200,)]
+        assert platform_rows("SELECT status FROM usage") == [(200,)]

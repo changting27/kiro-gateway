@@ -8,6 +8,7 @@ All tests MUST be completely isolated from the network.
 """
 
 import asyncio
+import functools
 import json
 import os
 import shutil
@@ -27,6 +28,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Tuple,
     TypeVar,
 )
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -919,6 +921,45 @@ def platform_runtime(
     finally:
         set_active_runtime(None)
         run_in_thread(runtime.close())
+
+
+def _platform_db_rows(runtime: "PlatformRuntime", sql: str) -> List[Tuple[Any, ...]]:
+    """
+    Read rows from a runtime's platform.db with a separate connection.
+
+    The store's worker thread is not involved, so the read works from any
+    thread and loop, and sees every committed write.
+
+    Args:
+        runtime: The runtime whose database to read.
+        sql: A SELECT statement.
+
+    Returns:
+        The result rows as tuples.
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(str(runtime.store.db_path))
+    try:
+        return [tuple(row) for row in conn.execute(sql)]
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def platform_rows(
+    platform_runtime: "PlatformRuntime",
+) -> Callable[[str], List[Tuple[Any, ...]]]:
+    """
+    Read rows from the platform_runtime database (usage: ``platform_rows(sql)``).
+
+    Args:
+        platform_runtime: The test's active runtime.
+
+    Returns:
+        A function running one SELECT on its platform.db with its own connection.
+    """
+    return functools.partial(_platform_db_rows, platform_runtime)
 
 
 # =============================================================================
