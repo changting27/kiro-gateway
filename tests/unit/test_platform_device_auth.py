@@ -1742,6 +1742,58 @@ class TestDeviceFlows:
         assert flow.state == "succeeded"
         assert [r.id for r in env.registry.list_records()] == [flow.result_account_id]
 
+    @pytest.mark.parametrize("hang", ["before_row", "after_row"])
+    @pytest.mark.asyncio
+    async def test_close_cancels_a_finishing_flow_after_the_wait(self, flow_env, hang) -> None:
+        """
+        What it does: a signed-in owner join's add never finishes, either before its row is
+        written (the add itself hangs) or after (the first usage query hangs); close() runs
+        with the finishing wait lowered to 0.05 s.
+        Purpose: close() returns after the wait instead of hanging and cancels the flow, and
+        the cleanup still runs: before the row, the flow reads cancelled, its directory is
+        gone and the invite is unused; after the row, the account stays with its directory
+        and used invite, and the flow reads succeeded. No task is left pending.
+        """
+        env = flow_env
+        owner = await env.member("Owner")
+        token = (await env.runtime.invites.create("account", owner, actor="admin")).token
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hang_forever(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            await release.wait()
+            raise PlatformInputError("released by the test")
+
+        target = (env.registry, "add_gateway_account") if hang == "before_row" else (env.manager, "refresh_usage")
+        try:
+            with patch.object(*target, side_effect=hang_forever), \
+                    patch("kiro.platform.device_auth.FINISHING_CLOSE_WAIT_SECONDS", 0.05):
+                flow = await flows.start(
+                    purpose="owner_join", actor=f"member:{owner}", owner_member_id=owner, invite_token=token
+                )
+                task = flows._tasks[flow.id]
+                await asyncio.wait_for(entered.wait(), 5.0)
+                written = env.account_dirs()
+                await asyncio.wait_for(flows.close(), 5.0)
+        finally:
+            release.set()
+
+        assert len(written) == 1 and task.cancelled()
+        assert flows._tasks == {} and flows._finishing == set()
+        invite_unused = await env.runtime.invites.peek(token, "account") is not None
+        if hang == "before_row":
+            assert (flow.state, flow.result_account_id) == ("cancelled", None)
+            assert env.account_dirs() == []
+            assert invite_unused
+            assert env.registry.list_records() == [] and env.manager.account_ids() == []
+        else:
+            (record,) = env.registry.list_records()
+            assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+            assert env.account_dirs() == written and Path(record.db_path).exists()
+            assert not invite_unused
+
     @pytest.mark.asyncio
     async def test_public_dict_has_no_secrets(self, flow_env) -> None:
         """What it does: public_dict() has exactly the seven public keys and no secret value."""

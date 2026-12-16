@@ -50,7 +50,12 @@ from kiro.platform.accounts import (
     AccountRegistry,
     validate_account_name,
 )
-from kiro.platform.errors import AccountAlreadyInPoolError, OwnerMissingError, PlatformInputError
+from kiro.platform.errors import (
+    AccountAlreadyInPoolError,
+    InviteUsedError,
+    OwnerMissingError,
+    PlatformInputError,
+)
 from kiro.platform.invites import InviteService
 
 # Moved out of this module; every public name is re-exported so existing
@@ -82,6 +87,8 @@ from kiro.platform.store import PlatformStoreError
 SLOW_DOWN_STEP_SECONDS = 5
 MAX_PENDING_FLOWS = 10
 FINISHED_FLOW_TTL_SECONDS = 3600
+# close() waits this long for flows that are adding their account, then cancels them
+FINISHING_CLOSE_WAIT_SECONDS = 15.0
 
 NOT_CONFIGURED_MESSAGE = (
     "Device login is not configured: set PLATFORM_SSO_START_URL, "
@@ -215,8 +222,9 @@ class DeviceFlowManager:
 
     Tasks are created in start() on the running loop, never in __init__.
     Once a login has its tokens, the flow is finishing: cancel() no longer
-    stops it, and close() waits for it, so a written account is never left
-    half added.
+    stops it, and close() waits for it for at most
+    FINISHING_CLOSE_WAIT_SECONDS before cancelling it. A cancelled add still
+    cleans up, so a written account is never left half added.
     """
 
     def __init__(
@@ -587,14 +595,21 @@ class DeviceFlowManager:
         """
         Write a new account under <data_dir>/accounts/<uuid>/ and add it to the pool.
 
-        On any failure the new directory is deleted and the flow fails. A
-        refused add fails it with already_in_pool (a duplicate), owner_missing
-        (no such member) or add_failed (any other refusal).
+        An owner join's invite is used inside the transaction that writes the
+        account row, so it is used exactly when the account is added. On any
+        failure the new directory is deleted and the flow fails. A refused add
+        fails it with invite_used, already_in_pool (a duplicate),
+        owner_missing (no such member) or add_failed (any other refusal). A
+        cancelled add deletes the directory unless the row was already
+        written (see _settle_cancelled_add).
 
         Args:
             flow: An admin_add or owner_join flow.
             registration: The flow's client.
             tokens: The login's tokens.
+
+        Raises:
+            asyncio.CancelledError: When cancelled while adding, after cleaning up.
         """
         directory = self._accounts_dir / uuid.uuid4().hex
         if not await self._write_db(directory / ACCOUNT_DB_NAME, registration, tokens):
@@ -603,12 +618,6 @@ class DeviceFlowManager:
             return
         owner_join = flow.purpose == PURPOSE_OWNER_JOIN
         try:
-            if owner_join:
-                invite = await self._invites.consume(flow._invite_token or "", "account")
-                if invite is None or invite.target_member_id != flow.owner_member_id:
-                    self._remove_flow_directory(directory)
-                    self._finish(flow, STATE_FAILED, ERROR_INVITE_USED)
-                    return
             record = await self._registry.add_gateway_account(
                 directory / ACCOUNT_DB_NAME,
                 source=SOURCE_OWNER_LOGIN if owner_join else SOURCE_ADMIN_LOGIN,
@@ -616,7 +625,15 @@ class DeviceFlowManager:
                 name=flow.name,
                 reauth_due_at=registration.expires_at,
                 actor=flow.actor,
+                claim=self._invite_claim(flow) if owner_join else None,
             )
+        except asyncio.CancelledError:
+            self._settle_cancelled_add(flow, directory)
+            raise
+        except InviteUsedError:
+            self._remove_flow_directory(directory)
+            self._finish(flow, STATE_FAILED, ERROR_INVITE_USED)
+            return
         except AccountAlreadyInPoolError:
             self._remove_flow_directory(directory)
             self._finish(flow, STATE_FAILED, ERROR_ALREADY_IN_POOL)
@@ -641,6 +658,55 @@ class DeviceFlowManager:
             self._finish(flow, STATE_FAILED, ERROR_INTERNAL)
             return
         self._finish(flow, STATE_SUCCEEDED, account_id=record.id)
+
+    def _invite_claim(self, flow: DeviceFlow) -> Callable[[sqlite3.Connection, float], bool]:
+        """
+        Args:
+            flow: An owner_join flow.
+
+        Returns:
+            A claim for add_gateway_account that uses the flow's invite inside
+            the account row's transaction. It returns True only when the invite
+            was usable and names the joining member; on False the transaction
+            rolls back, so the invite stays unused.
+        """
+        token = flow._invite_token or ""
+        member_id = flow.owner_member_id
+        invites = self._invites
+
+        def claim(conn: sqlite3.Connection, now: float) -> bool:
+            invite = invites.claim_in(conn, token, "account", now)
+            return invite is not None and invite.target_member_id == member_id
+
+        return claim
+
+    def _settle_cancelled_add(self, flow: DeviceFlow, directory: Path) -> None:
+        """
+        Settle a new account whose add was cancelled.
+
+        When the registry already holds the account's row (the cancellation
+        came during its initialization), the account stays and the flow
+        succeeds. Otherwise nothing was committed, the invite is still unused,
+        and the directory is deleted.
+
+        Args:
+            flow: The flow, still pending.
+            directory: The flow's new <data_dir>/accounts/<uuid hex>/ directory.
+        """
+        for record in self._registry.list_records():
+            if record.gateway_owned and record.db_path and Path(record.db_path).parent.name == directory.name:
+                logger.info(
+                    f"Device flow {flow.id} ({flow.purpose}): stopped after account {record.id} was "
+                    f"added; the account stays"
+                )
+                self._finish(flow, STATE_SUCCEEDED, account_id=record.id)
+                return
+        logger.info(
+            f"Device flow {flow.id} ({flow.purpose}): stopped before its account was added; "
+            f"deleting the new token file"
+        )
+        self._remove_flow_directory(directory)
+        self._finish(flow, STATE_CANCELLED)
 
     async def _complete_reauth(
         self, flow: DeviceFlow, registration: ClientRegistration, tokens: TokenSet
@@ -787,16 +853,29 @@ class DeviceFlowManager:
         """
         Cancel every pending flow and wait for every poll task. Safe to call twice.
 
-        Flows already writing their account are waited for, not cancelled.
+        A flow already adding its account is waited for up to
+        FINISHING_CLOSE_WAIT_SECONDS, then cancelled. Its cleanup still runs,
+        so no token directory or used invite is left without an account.
         """
         self._closed = True
         tasks = list(self._tasks.values())
+        finishing = []
         for flow_id, task in list(self._tasks.items()):
             if flow_id in self._finishing:
+                finishing.append(task)
                 continue
             flow = self._flows.get(flow_id)
             if flow is not None:
                 self._finish(flow, STATE_CANCELLED)
             task.cancel()
+        if finishing:
+            wait = FINISHING_CLOSE_WAIT_SECONDS
+            _, late = await asyncio.wait(finishing, timeout=wait)
+            if late:
+                logger.warning(
+                    f"{len(late)} device login(s) still adding an account after {wait:g}s; cancelling"
+                )
+                for task in late:
+                    task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

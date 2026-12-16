@@ -33,3 +33,7 @@ class AccountAlreadyInPoolError(PlatformInputError):
 
 class OwnerMissingError(PlatformInputError):
     """An owner login names no member, or a member that does not exist."""
+
+
+class InviteUsedError(PlatformInputError):
+    """The invite an account was added with is used, expired or for another member."""

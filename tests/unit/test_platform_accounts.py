@@ -57,8 +57,13 @@ from kiro.platform.accounts import (
     account_status,
     read_registration_expiry,
 )
-from kiro.platform.audit import list_audit
-from kiro.platform.errors import AccountAlreadyInPoolError, OwnerMissingError, PlatformInputError
+from kiro.platform.audit import list_audit, record_audit
+from kiro.platform.errors import (
+    AccountAlreadyInPoolError,
+    InviteUsedError,
+    OwnerMissingError,
+    PlatformInputError,
+)
 from kiro.platform.members import MemberService
 from kiro.platform.store import PlatformStore
 from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_holder
@@ -1111,6 +1116,46 @@ class TestAdminActions:
         assert (record.source, record.owner_member_id, record.gateway_owned) == ("owner_login", owner, True)
         assert manager.account_ids() == [record.pool_id]
         assert len(env.rows("SELECT id FROM accounts")) == 1
+
+    @pytest.mark.asyncio
+    async def test_add_gateway_account_claim_commits_only_with_the_row(self, env) -> None:
+        """
+        What it does: adds a gateway account with a claim that writes a row and refuses,
+        then with one that writes and accepts.
+        Purpose: a refusing claim raises InviteUsedError, and its write, the account row and
+        the manager entry are all rolled back; an accepting claim commits with the row. The
+        claim gets the registry's current time.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        db = env.gateway_db("acct1", "rt-owned")
+        times: List[float] = []
+
+        def claim(accept: bool) -> Callable[[sqlite3.Connection, float], bool]:
+            def run(conn: sqlite3.Connection, now: float) -> bool:
+                times.append(now)
+                record_audit(conn, now, "test", "test.claim")
+                return accept
+            return run
+
+        with _stub_network(manager):
+            with pytest.raises(InviteUsedError):
+                await registry.add_gateway_account(
+                    db, source="admin_login", owner_member_id=None, name=None,
+                    reauth_due_at=None, actor="admin", claim=claim(False),
+                )
+            refused = (env.rows("SELECT id FROM accounts"), manager.account_ids(),
+                       env.rows("SELECT id FROM audit WHERE action = 'test.claim'"))
+            record = await registry.add_gateway_account(
+                db, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin", claim=claim(True),
+            )
+
+        assert refused == ([], [], [])
+        assert isinstance(InviteUsedError("x"), PlatformInputError)
+        assert manager.account_ids() == [record.pool_id]
+        assert len(env.rows("SELECT id FROM audit WHERE action = 'test.claim'")) == 1
+        assert times == [env.clock(), env.clock()]
 
     @pytest.mark.asyncio
     async def test_duplicate_joining_meanwhile_is_already_in_pool(self, env) -> None:

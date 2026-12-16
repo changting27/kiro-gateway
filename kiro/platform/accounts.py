@@ -59,7 +59,12 @@ from kiro.account_manager import (
 )
 from kiro.auth import SQLITE_REGISTRATION_KEYS
 from kiro.platform.audit import record_audit
-from kiro.platform.errors import AccountAlreadyInPoolError, OwnerMissingError, PlatformInputError
+from kiro.platform.errors import (
+    AccountAlreadyInPoolError,
+    InviteUsedError,
+    OwnerMissingError,
+    PlatformInputError,
+)
 from kiro.platform.periods import period_of
 from kiro.platform.store import PlatformStore
 from kiro.platform.ticket import current_ticket
@@ -1155,6 +1160,7 @@ class AccountRegistry:
         name: Optional[str],
         reauth_due_at: Optional[float],
         actor: str,
+        claim: Optional[Callable[[sqlite3.Connection, float], bool]] = None,
     ) -> AccountRecord:
         """
         Add a database the gateway wrote under <data_dir>/accounts/ (device login).
@@ -1166,6 +1172,9 @@ class AccountRegistry:
             name: Label, or None.
             reauth_due_at: Registration expiry, or None.
             actor: Audit actor.
+            claim: Runs inside the row's transaction with the connection and
+                the current time, for example to use an owner's invite; False
+                refuses the add. Whatever it wrote commits only with the row.
 
         Returns:
             The new record (uninitialized if initialization failed).
@@ -1174,6 +1183,7 @@ class AccountRegistry:
             AccountAlreadyInPoolError: The account or its login is already in the pool.
             OwnerMissingError: An owner login without its member, or with a
                 member that does not exist.
+            InviteUsedError: The claim returned False.
             PlatformInputError: For a bad source, a file outside
                 <data_dir>/accounts/, unreadable or without a login, or another
                 invalid argument.
@@ -1195,7 +1205,7 @@ class AccountRegistry:
         self._check_in_pool(resolved, identity)
         return await self._add(
             db_path, source=source, owner_member_id=owner_member_id, name=label,
-            reauth_due_at=reauth_due_at, actor=actor,
+            reauth_due_at=reauth_due_at, actor=actor, claim=claim,
         )
 
     async def _add(
@@ -1207,6 +1217,7 @@ class AccountRegistry:
         name: Optional[str],
         reauth_due_at: Optional[float],
         actor: str,
+        claim: Optional[Callable[[sqlite3.Connection, float], bool]] = None,
     ) -> AccountRecord:
         """
         Add a checked database to the manager, write its row, then initialize it
@@ -1222,6 +1233,7 @@ class AccountRegistry:
             name: Validated label, or None.
             reauth_due_at: Registration expiry, or None.
             actor: Audit actor.
+            claim: Runs first inside the row's transaction; False refuses the add.
 
         Returns:
             The committed record.
@@ -1229,6 +1241,7 @@ class AccountRegistry:
         Raises:
             AccountAlreadyInPoolError: The account or its login joined the pool meanwhile.
             OwnerMissingError: The owner does not exist.
+            InviteUsedError: The claim returned False.
             PlatformInputError: The manager refused the entry, or the file
                 cannot be resolved.
         """
@@ -1248,6 +1261,8 @@ class AccountRegistry:
         action = "account.join" if source == SOURCE_OWNER_LOGIN else "account.add"
 
         def write(conn: sqlite3.Connection) -> AccountRecord:
+            if claim is not None and not claim(conn, now):
+                raise InviteUsedError("The invite is no longer usable")
             if owner_member_id is not None and conn.execute(
                 "SELECT 1 FROM members WHERE id = ?", (owner_member_id,)
             ).fetchone() is None:
