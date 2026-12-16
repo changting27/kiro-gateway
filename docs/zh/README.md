@@ -469,7 +469,7 @@ PROXY_API_KEY="your-own-gateway-password"
 
 网页界面（`/admin`、`/me`、`/login`、`/invite`、`/join`、`/api/...`、`/static/...`）和 `/metrics` 只响应允许的主机名。这是为了防止 DNS 重绑定：恶意网页把自己的域名解析到您网关的地址上，浏览器就会把网关当成那个网页所在站点的一部分。`/v1/...` API 和 `/health` 从不检查。
 
-- **不在团队模式时**，允许的主机名是 `localhost`、`127.0.0.1`、`[::1]` 和 `SERVER_HOST`（此时它是回环地址），无需设置。
+- **不在团队模式时**，允许的主机名是 `localhost`、`127.0.0.1`、`[::1]` 和 `SERVER_HOST`（此时它是回环地址），再加上 `PLATFORM_ALLOWED_HOSTS` 里列出的名称。无需设置。
 - **团队模式下**，请列出大家打开网关时使用的主机名，用逗号分隔，不带协议和路径：
 
   ```env

@@ -694,6 +694,35 @@ class TestHostAllowList:
 
         _assert_error(response, 401, "login_required")
 
+    def test_loopback_deployment_honours_the_configured_names(
+        self, test_client, platform_runtime, monkeypatch
+    ) -> None:
+        """
+        What it does: Builds the allow-list as startup does for a loopback deployment
+                      outside team mode (SERVER_HOST=127.0.0.1) with
+                      PLATFORM_ALLOWED_HOSTS=gw.example.test, then sends /api/session with
+                      that name, a loopback name and a hostile name.
+        Purpose: The configured name is accepted outside team mode too (the 421 text
+                 recommends the setting); a name that is not listed still gets 421.
+        """
+        import dataclasses
+
+        from kiro.platform.team_mode import allowed_hosts
+
+        configured = dataclasses.replace(platform_runtime.settings, allowed_hosts=("gw.example.test",))
+        monkeypatch.setattr(
+            platform_runtime, "allowed_hosts", allowed_hosts(configured, "127.0.0.1", False)
+        )
+
+        named = self._get(test_client, "/api/session", "gw.example.test")
+        loopback = self._get(test_client, "/api/session", "127.0.0.1:8000")
+        hostile = self._get(test_client, "/api/session", "attacker.example")
+
+        _assert_error(named, 401, "login_required")
+        _assert_error(loopback, 401, "login_required")
+        _assert_error(hostile, 421, "bad_host")
+        assert "PLATFORM_ALLOWED_HOSTS" in hostile.json()["message"]
+
     @pytest.mark.parametrize(
         "host", ["127.0.0.2", "[::2]:8000", "localhost.attacker.example", "gw.example.com.evil",
                  "", "gw.example.com:notaport", "[::1", "localhost.", "localhost.:8000",

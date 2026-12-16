@@ -998,8 +998,9 @@ PLATFORM_ALLOW_PLAIN_HTTP: bool = os.getenv(
     "PLATFORM_ALLOW_PLAIN_HTTP", "false"
 ).lower() in ("true", "1", "yes")
 
-# Host names the web UI and /metrics answer to in team mode, comma-separated
-# (localhost, 127.0.0.1 and [::1] are always allowed). Empty: not checked.
+# Host names the web UI and /metrics answer to, comma-separated (localhost,
+# 127.0.0.1 and [::1] are always allowed; outside team mode so is a loopback
+# SERVER_HOST). Empty in team mode: not checked.
 PLATFORM_ALLOWED_HOSTS: List[str] = [
     entry.strip() for entry in os.getenv("PLATFORM_ALLOWED_HOSTS", "").split(",") if entry.strip()
 ]

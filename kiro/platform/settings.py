@@ -64,8 +64,8 @@ class PlatformSettings:
             kiro.config kept it within 1..64; validated at startup.
         usage_retention_days: Days of usage rows to keep.
         snapshot_keep: Daily database snapshots to keep (0 = none).
-        allowed_hosts: PLATFORM_ALLOWED_HOSTS entries as set (team mode Host
-            allow-list); validated at startup.
+        allowed_hosts: PLATFORM_ALLOWED_HOSTS entries as set (added to the
+            Host allow-list in and outside team mode); validated at startup.
     """
 
     data_dir: Path

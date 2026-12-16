@@ -117,10 +117,10 @@ def allowed_hosts(
     """
     Build the Host allow-list of the web UI and /metrics (DNS rebinding).
 
-    Outside team mode: the loopback names plus the bind address (unless it
-    is a wildcard). In team mode: PLATFORM_ALLOWED_HOSTS plus the loopback
-    names; when that setting is empty the check is off and a WARNING
-    recommends it.
+    Outside team mode: the loopback names, the bind address (unless it is a
+    wildcard) and the names in PLATFORM_ALLOWED_HOSTS. In team mode:
+    PLATFORM_ALLOWED_HOSTS plus the loopback names; when that setting is
+    empty the check is off and a WARNING recommends it.
 
     Args:
         settings: Validated platform settings.
@@ -130,16 +130,16 @@ def allowed_hosts(
     Returns:
         The allowed host names (host_name() forms), or None when the check is off.
     """
+    configured = frozenset(
+        name for name in (host_name(entry) for entry in settings.allowed_hosts) if name
+    )
     if team_mode:
-        configured = frozenset(
-            name for name in (host_name(entry) for entry in settings.allowed_hosts) if name
-        )
         if not configured:
             logger.warning(NO_ALLOWED_HOSTS_MESSAGE)
             return None
         return LOOPBACK_HOST_NAMES | configured
     bound = host_name(host) if host not in _WILDCARD_HOSTS else None
-    return LOOPBACK_HOST_NAMES | ({bound} if bound else set())
+    return LOOPBACK_HOST_NAMES | configured | ({bound} if bound else set())
 
 
 def _trusts_every_proxy(value: str) -> bool:

@@ -489,7 +489,7 @@ Debug logging writes request bodies to disk, so in team mode it is off on every 
 
 The web UI (`/admin`, `/me`, `/login`, `/invite`, `/join`, `/api/...`, `/static/...`) and `/metrics` answer only to allowed host names. This stops DNS rebinding, where a hostile web page points its own domain at your gateway's address so that the browser treats the gateway as part of that page's site. The `/v1/...` API and `/health` are never checked.
 
-- **Outside team mode** the allowed names are `localhost`, `127.0.0.1`, `[::1]` and `SERVER_HOST` (a loopback address there). Nothing needs to be set.
+- **Outside team mode** the allowed names are `localhost`, `127.0.0.1`, `[::1]` and `SERVER_HOST` (a loopback address there), plus any names listed in `PLATFORM_ALLOWED_HOSTS`. Nothing needs to be set.
 - **In team mode** list the names people use to open the gateway, separated by commas, without a scheme or path:
 
   ```env

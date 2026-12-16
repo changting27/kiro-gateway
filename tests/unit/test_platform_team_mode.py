@@ -143,12 +143,35 @@ class TestAllowedHosts:
     ) -> None:
         """
         What it does: Builds the list outside team mode for loopback and wildcard binds,
-                      with PLATFORM_ALLOWED_HOSTS set.
+                      with PLATFORM_ALLOWED_HOSTS empty.
         Purpose: localhost, 127.0.0.1 and [::1] plus the bind address (never a wildcard);
-                 the configured list applies only in team mode; nothing is logged.
+                 the check stays on and nothing is logged.
+        """
+        messages, sink_id = _capture("WARNING")
+        try:
+            result = allowed_hosts(settings, host, False)
+        finally:
+            logger.remove(sink_id)
+
+        assert result == LOOPBACK_HOST_NAMES | extra
+        assert LOOPBACK_HOST_NAMES == {"localhost", "127.0.0.1", "[::1]"}
+        assert messages == []
+
+    @pytest.mark.parametrize(
+        ("host", "extra"),
+        [("127.0.0.1", set()), ("127.0.0.2", {"127.0.0.2"}), ("0.0.0.0", set())],
+    )
+    def test_outside_team_mode_adds_the_configured_names(
+        self, settings: PlatformSettings, host: str, extra: set
+    ) -> None:
+        """
+        What it does: Builds the list outside team mode with PLATFORM_ALLOWED_HOSTS set
+                      (mixed case, a port, IPv6).
+        Purpose: The setting means the same as in team mode: its names (normalized) are
+                 added to the loopback names and the bind address; nothing is logged.
         """
         configured = PlatformSettings.for_tests(
-            settings.data_dir, allowed_hosts=("gw.example.com",)
+            settings.data_dir, allowed_hosts=("GW.example.test:8443", "2001:db8::1")
         )
         messages, sink_id = _capture("WARNING")
         try:
@@ -156,8 +179,8 @@ class TestAllowedHosts:
         finally:
             logger.remove(sink_id)
 
-        assert result == LOOPBACK_HOST_NAMES | extra
-        assert LOOPBACK_HOST_NAMES == {"localhost", "127.0.0.1", "[::1]"}
+        assert result == LOOPBACK_HOST_NAMES | extra | {"gw.example.test", "[2001:db8::1]"}
+        assert "attacker.example" not in result
         assert messages == []
 
     def test_team_mode_uses_the_configured_list(self, settings: PlatformSettings) -> None:

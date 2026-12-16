@@ -1807,11 +1807,11 @@ class TestLifespanPlatform:
         ("host", "team_mode", "configured", "expected"),
         [
             ("127.0.0.1", False, [], set()),
-            ("127.0.0.2", False, ["gw.example.com"], {"127.0.0.2"}),
+            ("127.0.0.2", False, ["gw.example.com"], {"127.0.0.2", "gw.example.com"}),
             ("0.0.0.0", False, ["GW.example.com:443"], {"gw.example.com"}),
             ("127.0.0.1", True, [], None),
         ],
-        ids=["loopback", "loopback-ignores-list", "team-mode-list", "team-mode-empty"],
+        ids=["loopback", "loopback-adds-list", "team-mode-list", "team-mode-empty"],
     )
     async def test_runtime_gets_the_host_allow_list(
         self, tmp_path, monkeypatch, host, team_mode, configured, expected
@@ -1820,8 +1820,9 @@ class TestLifespanPlatform:
         What it does: Starts the platform with different bind hosts, team modes and
         PLATFORM_ALLOWED_HOSTS values.
         Purpose: The runtime's allowed_hosts is team_mode.allowed_hosts(settings,
-        SERVER_HOST, team mode): loopback names plus a loopback bind address outside
-        team mode (0.0.0.0 is team mode by itself), the configured list plus loopback
+        SERVER_HOST, team mode): loopback names plus a loopback bind address and the
+        configured list outside team mode (0.0.0.0 is team mode by itself), the
+        configured list plus loopback
         names in team mode, and None (no Host check) in team mode with an empty list.
         """
         import kiro.config
