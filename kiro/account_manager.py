@@ -77,7 +77,7 @@ from kiro.kiro_errors import format_duration as _format_duration
 from kiro.network_errors import describe_exception
 from kiro import config as kiro_config
 from kiro.account_scheduling import utilization as _utilization
-from kiro.platform.store import wait_done
+from kiro.async_utils import wait_done
 
 
 # Account scheduling modes (ACCOUNT_SCHEDULING)

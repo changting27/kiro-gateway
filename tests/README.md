@@ -102,6 +102,7 @@ tests/
 │   ├── test_mcp_tools.py           # MCP Tools tests (WebSearch: ID generation, MCP API calls, SSE emulation, query extraction)
 │   ├── test_web_search.py          # Gateway web_search continuation (injection, continuation payload, loop cap, failures)
 │   ├── test_account_scheduling.py  # Balanced scheduling helpers (session keys, credit metering, utilization)
+│   ├── test_async_utils.py         # Generic asyncio helpers (wait_done holds a cancellation until the job ends)
 │   ├── test_client_profile.py      # kiro-cli / IDE request profile (headers, effort mapping, model allow rule)
 │   ├── test_model_resolver.py      # Dynamic Model Resolution System tests
 │   ├── test_models_anthropic.py    # Anthropic Pydantic models tests (all content blocks, tools, streaming, server-side tools)

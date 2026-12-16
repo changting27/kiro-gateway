@@ -33,9 +33,12 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence, Tuple, TypeVar
+from typing import Callable, List, Optional, Sequence, Tuple, TypeVar
 
 from loguru import logger
+
+# Re-exported: wait_done moved to kiro.async_utils; kiro.platform.store.wait_done keeps working
+from kiro.async_utils import wait_done
 
 T = TypeVar("T")
 
@@ -115,33 +118,6 @@ def _schema_version(migrations: Sequence[Tuple[int, Tuple[str, ...]]]) -> int:
 
 
 SCHEMA_VERSION = _schema_version(_MIGRATIONS)
-
-
-async def wait_done(future: "asyncio.Future[Any]") -> bool:
-    """
-    Wait until a worker-thread job's future is done, through cancellation.
-
-    A thread cannot be stopped, so a caller that is cancelled while its job
-    runs would otherwise go on while the job still writes. Here the future is
-    never cancelled and the wait does not end early: each cancellation of the
-    caller is held until the future is done. The caller then reads the
-    future's outcome, settles it, and raises asyncio.CancelledError when this
-    returns True.
-
-    Args:
-        future: The job's future, e.g. from PlatformStore.submit() or
-            loop.run_in_executor().
-
-    Returns:
-        True if the caller was cancelled while waiting.
-    """
-    cancelled = False
-    while not future.done():
-        try:
-            await asyncio.wait({future})
-        except asyncio.CancelledError:
-            cancelled = True
-    return cancelled
 
 
 class PlatformStoreError(RuntimeError):

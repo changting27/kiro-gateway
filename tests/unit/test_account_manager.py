@@ -4888,3 +4888,80 @@ class TestRuntimeAccountChanges:
             await manager.add_account({"type": "sqlite", "path": str(copy)})
         assert await manager.add_account({"type": "sqlite", "path": str(old_login)})
         assert manager.account_with_identity(_expected_key("rt-relogin")) == ids[0]
+
+
+# Runs in a clean interpreter. kiro/__init__.py imports the OpenAI routes, which
+# load kiro.platform, so the package object is stubbed: only account_manager's
+# own imports run. Prints the kiro.platform modules loaded by importing
+# kiro.account_manager, then (as a control) after importing kiro.platform.store.
+_PLATFORM_FREE_PROBE = r"""
+import json
+import sys
+import types
+from pathlib import Path
+
+package = types.ModuleType("kiro")
+package.__path__ = [str(Path(sys.argv[1]) / "kiro")]
+sys.modules["kiro"] = package
+
+
+def platform_modules():
+    return sorted(m for m in sys.modules if m == "kiro.platform" or m.startswith("kiro.platform."))
+
+
+import kiro.account_manager
+
+after_manager = platform_modules()
+helper_loaded = "kiro.async_utils" in sys.modules
+import kiro.platform.store
+
+print("PROBE=" + json.dumps({
+    "after_manager": after_manager,
+    "helper_loaded": helper_loaded,
+    "manager_file": kiro.account_manager.__file__,
+    "control": platform_modules(),
+}))
+"""
+
+
+class TestAccountManagerImports:
+    """kiro.account_manager does not depend on the team platform package."""
+
+    def test_import_loads_no_platform_module(self, tmp_path):
+        """
+        What it does: imports kiro.account_manager in a sandboxed subprocess (no dotenv,
+        HOME and every path in a temp directory) and lists the kiro.platform modules loaded.
+        Purpose: none are loaded by the account manager's own imports (wait_done comes from
+        kiro.async_utils); the control import of kiro.platform.store shows the probe would
+        notice one.
+        """
+        import os
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[2]
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHON_DOTENV_DISABLED": "1",
+            "ACCOUNTS_CONFIG_FILE": str(tmp_path / "credentials.json"),
+            "ACCOUNTS_STATE_FILE": str(tmp_path / "state.json"),
+            "OBSERVABILITY_JSONL_ENABLED": "false",
+            "HOME": str(tmp_path),
+            "USERPROFILE": str(tmp_path),
+        }
+        if os.name == "nt":
+            env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", _PLATFORM_FREE_PROBE, str(repo_root)], cwd=tmp_path,
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+
+        assert result.returncode == 0, result.stderr[-2000:]
+        (line,) = [l for l in result.stdout.splitlines() if l.startswith("PROBE=")]
+        probe = json.loads(line[len("PROBE="):])
+        assert probe["after_manager"] == []
+        assert probe["helper_loaded"] is True
+        assert Path(probe["manager_file"]).resolve() == repo_root / "kiro" / "account_manager.py"
+        assert probe["control"] == ["kiro.platform", "kiro.platform.store"]
+        assert sorted(p.name for p in tmp_path.iterdir()) == []
