@@ -283,23 +283,32 @@ class TestModelsEndpointIntegration:
         """
         What it does: Checks models caching behavior.
         Goal: Ensure repeated requests work correctly.
+
+        Each model's ``created`` field is stamped from ``time.time()`` when the
+        response is built (kiro.models_openai.OpenAIModel), so two requests on
+        either side of a second boundary differed there and the test flaked. The
+        clock that field reads is pinned, so the whole lists still have to match.
         """
+        frozen_now = 1797000000.5
         print("First models request...")
-        response1 = test_client.get(
-            "/v1/models",
-            headers={"Authorization": f"Bearer {valid_proxy_api_key}"}
-        )
+        with patch("kiro.models_openai.time.time", return_value=frozen_now):
+            response1 = test_client.get(
+                "/v1/models",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"}
+            )
         assert response1.status_code == 200
-        
+
         print("Second models request...")
-        response2 = test_client.get(
-            "/v1/models",
-            headers={"Authorization": f"Bearer {valid_proxy_api_key}"}
-        )
+        with patch("kiro.models_openai.time.time", return_value=frozen_now):
+            response2 = test_client.get(
+                "/v1/models",
+                headers={"Authorization": f"Bearer {valid_proxy_api_key}"}
+            )
         assert response2.status_code == 200
-        
+
         # Responses should be identical
         assert response1.json()["data"] == response2.json()["data"]
+        assert {m["created"] for m in response1.json()["data"]} == {int(frozen_now)}
         print("Caching works correctly")
 
 
