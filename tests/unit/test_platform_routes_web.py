@@ -2032,6 +2032,26 @@ class TestPagesEdgeCases:
         assert unused == []
         assert {"admin.status", "audit.actions", "flow.errors", "errors.reasons"} <= keyed
 
+    def test_quiet_accounts_fallback_is_one_helper(self) -> None:
+        """
+        What it does: Reads admin.js.
+        Purpose: The accounts list that may fail quietly is fetched in one place.
+        """
+        text = (_STATIC_DIR / "admin.js").read_text(encoding="utf-8")
+
+        assert text.count('api("/api/admin/accounts", { quiet: true })') == 1
+        assert text.count("return { items: [] };") == 1
+
+    def test_card_helper_is_shared(self) -> None:
+        """
+        What it does: Reads the invite and join scripts.
+        Purpose: Both pages draw their card with common.js's card().
+        """
+        for name in ("invite.js", "join.js"):
+            text = (_STATIC_DIR / name).read_text(encoding="utf-8")
+            assert "function card(" not in text, name
+            assert re.search(r"import \{[^}]*\bcard\b[^}]*\} from \"\./common\.js\"", text), name
+
     def test_join_page_sections_have_no_admin_rule_terms(self) -> None:
         """
         What it does: Reads every strings section the join page draws from.
@@ -2061,8 +2081,14 @@ class TestPagesEdgeCases:
 
 # Paths a link or a redirect may use, and ones that would leave the origin:
 # "//host" and "/\host" are other hosts, and browsers drop tab and newline
-# from URLs, so "/\t/host" becomes "//host".
-_SAME_ORIGIN_PATHS = ("/me", "/me#accounts", "/admin?tab=1", "/join/abc")
+# from URLs, so "/\t/host" becomes "//host". The encoded "/%2F/host" and
+# "/%5Chost" are accepted on purpose: browsers do not decode %2F or %5C when
+# they resolve a path, so both stay on this origin, and the server builds its
+# next paths from fixed strings, never from a decoded one.
+_SAME_ORIGIN_PATHS = (
+    "/me", "/me#accounts", "/admin?tab=1", "/join/abc",
+    "/%2F/evil.example.com", "/%5Cevil.example.com",
+)
 _OTHER_PATHS = (
     "//evil.example.com", "/\\evil.example.com", "/\\/evil.example.com",
     "/\t/evil.example.com", "/\n/evil.example.com", "/x\u0000", "/x\u001f", "/x\u007f",
@@ -2532,26 +2558,6 @@ console.log(JSON.stringify([first, titles()]));
             ["Laptop", "已移除的账号 #2", "未命名账号"],
             ["Laptop", "已移除的账号 #2", "未命名账号"],
         ]
-
-    def test_quiet_accounts_fallback_is_one_helper(self) -> None:
-        """
-        What it does: Reads admin.js.
-        Purpose: The accounts list that may fail quietly is fetched in one place.
-        """
-        text = (_STATIC_DIR / "admin.js").read_text(encoding="utf-8")
-
-        assert text.count('api("/api/admin/accounts", { quiet: true })') == 1
-        assert text.count("return { items: [] };") == 1
-
-    def test_card_helper_is_shared(self) -> None:
-        """
-        What it does: Reads the invite and join scripts.
-        Purpose: Both pages draw their card with common.js's card().
-        """
-        for name in ("invite.js", "join.js"):
-            text = (_STATIC_DIR / name).read_text(encoding="utf-8")
-            assert "function card(" not in text, name
-            assert re.search(r"import \{[^}]*\bcard\b[^}]*\} from \"\./common\.js\"", text), name
 
     def test_login_form_has_a_hidden_username_field(self, tmp_path) -> None:
         """
