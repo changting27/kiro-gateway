@@ -1389,9 +1389,8 @@ def _platform_sources() -> str:
 
 # Service errors whose sentence the web UI never shows: guards against a
 # programming error (the routes never send a role, purpose, actor or invite
-# kind), sentences raised while a device flow adds its account (the flow then
-# ends with a flow error code, see flow.errors), and INVITE_INVALID, which the
-# routes turn into 410 invite_invalid.
+# kind) and sentences raised while a device flow adds its account (the flow
+# then ends with a flow error code, see flow.errors).
 _INTERNAL_SERVICE_MESSAGES = frozenset({
     "A device login needs an actor",
     "An owner login needs its member",
@@ -1404,8 +1403,11 @@ _INTERNAL_SERVICE_MESSAGES = frozenset({
     "Re-authorization time must be a finite number",
     "The invite is no longer usable",
     "The written account database holds no login",
-    "invite_invalid",
 })
+# Service errors whose text is an error code, not a sentence: the routes catch
+# them and answer with that code (INVITE_INVALID becomes 410 invite_invalid),
+# so the page shows the code's text, never an invalid_input message.
+_CODE_SERVICE_MESSAGES = frozenset({"invite_invalid"})
 _SERVICE_ERRORS = frozenset({
     "PlatformInputError", "AccountAlreadyInPoolError", "OwnerMissingError", "InviteUsedError",
 })
@@ -2330,7 +2332,9 @@ class TestScriptHelpers:
         sentence the platform can send (_server_error_texts).
         Purpose: errorText finds Chinese text for each, so a new reason, code or
                  sentence cannot reach the page in English or as the generic
-                 text alone; only the listed internal sentences are exempt.
+                 text alone; only the listed internal sentences are exempt, and a
+                 service error whose text is a code must be a code the
+                 server sends (so the code check gives it Chinese text).
         """
         strings = _strings()["errors"]
         server = _server_error_texts()
@@ -2339,6 +2343,7 @@ class TestScriptHelpers:
         assert {"This key is already in use", "Key must be 1 to 256 characters",
                 "The database file cannot be read (x)"} <= set(server["messages"])
         assert _INTERNAL_SERVICE_MESSAGES <= set(server["messages"])
+        assert _CODE_SERVICE_MESSAGES <= set(server["messages"]) & server["codes"]
 
         for reason in server["reasons"]:
             assert reason in strings["reasons"], reason
@@ -2347,7 +2352,8 @@ class TestScriptHelpers:
         assert {"body", "(unknown field)"} == set(strings["fields"])
         for code in server["codes"]:
             assert isinstance(strings.get(code), str), code
-        for message in set(server["messages"]) - _INTERNAL_SERVICE_MESSAGES:
+        exempt = _INTERNAL_SERVICE_MESSAGES | _CODE_SERVICE_MESSAGES
+        for message in set(server["messages"]) - exempt:
             keys = _known_message_keys(message)
             assert any(key in strings["messages"] for key in keys), message
 
