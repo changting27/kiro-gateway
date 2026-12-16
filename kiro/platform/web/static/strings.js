@@ -80,6 +80,8 @@ export const S = {
       "invalid_response": "AWS 返回了无法识别的结果，请稍后重试。",
       "invite_used": "这个邀请已经用过了。",
       "already_in_pool": "这个账号已经在团队账号池里。",
+      "owner_missing": "邀请的成员不存在或已停用，请联系管理员重新发送邀请。",
+      "add_failed": "账号没能加入账号池，请稍后重试或联系管理员。",
       "account_removed": "这个账号已被移除。",
       "write_failed": "网关没能保存登录凭据，请联系管理员。",
       "internal_error": "网关内部出错，请稍后重试。",
