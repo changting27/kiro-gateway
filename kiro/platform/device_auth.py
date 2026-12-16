@@ -634,24 +634,55 @@ class DeviceFlowManager:
         Raises:
             asyncio.CancelledError: When cancelled, once the write thread has ended.
         """
+        written, cancelled = await self._write_db_settled(path, registration, tokens)
+        if cancelled:
+            raise asyncio.CancelledError()
+        return written
+
+    async def _write_db_settled(
+        self, path: Path, registration: ClientRegistration, tokens: TokenSet
+    ) -> Tuple[bool, bool]:
+        """
+        Write a token database off the event loop, reporting a cancellation instead of raising it.
+
+        Like _write_db, a cancellation is held until the write thread has
+        ended; the caller then settles what the write did and raises
+        asyncio.CancelledError itself.
+
+        Args:
+            path: Database file.
+            registration: The login's client.
+            tokens: The login's tokens.
+
+        Returns:
+            (written, cancelled): written is True when the file was replaced
+            (it holds the new tokens); cancelled is True when the caller was
+            cancelled during the write.
+
+        Raises:
+            Exception: An unexpected error of the write (not OSError or
+                sqlite3.Error), when not cancelled.
+        """
         job = asyncio.get_running_loop().run_in_executor(None, functools.partial(
             write_kiro_cli_db, path, registration=registration, tokens=tokens,
             region=self._settings.sso_region, start_url=self._settings.sso_start_url,
             profile_arn=self._settings.profile_arn,
         ))
         cancelled = await wait_done(job)
-        error = None if job.cancelled() else job.exception()
-        if cancelled or job.cancelled():
-            raise asyncio.CancelledError()
+        if job.cancelled():
+            return False, True
+        error = job.exception()
+        if cancelled:
+            return error is None, True
         if isinstance(error, (OSError, sqlite3.Error)):
             logger.error(
                 f"Could not write the account database {path.parent.name}/{path.name}: "
                 f"{type(error).__name__}"
             )
-            return False
+            return False, False
         if error is not None:
             raise error
-        return True
+        return True, False
 
     async def _complete_add(
         self, flow: DeviceFlow, registration: ClientRegistration, tokens: TokenSet
@@ -790,7 +821,9 @@ class DeviceFlowManager:
         then cannot delete the directory, which still holds the temp file);
         in that case the new file is deleted here, so no live token stays on
         disk for an account that is gone. That holds when the task is
-        cancelled during the write too (the write ends first).
+        cancelled during the write too (the write ends first). A reauth of a
+        live account cancelled after the file was replaced still retires the
+        old auth manager and reinitializes the account.
 
         While the file is written and replaced, the account's current auth
         manager (if initialized) has its lock held, so a refresh it has in
@@ -842,15 +875,30 @@ class DeviceFlowManager:
         )
         try:
             async with old_tokens_lock:
-                written = await self._write_db(db_path, registration, tokens)
+                written, cancelled = await self._write_db_settled(db_path, registration, tokens)
                 if written and auth_manager is not None:
                     auth_manager.retire()
         except asyncio.CancelledError:
-            # The write has ended; a removed account must not keep the new file
+            # Cancelled while waiting for the lock, so nothing was written; a
+            # removed account must not keep its token file
             if self._registry.get(record.id) is None:
                 self._discard_reauth_write(flow, record.id, db_path)
             raise
-        if self._registry.get(record.id) is None:
+        removed = self._registry.get(record.id) is None
+        if cancelled:
+            # The write has ended. A removed account must not keep the new
+            # file; a live one is reinitialized from it (the old auth manager
+            # was retired above).
+            if removed:
+                self._discard_reauth_write(flow, record.id, db_path)
+            elif written:
+                logger.info(
+                    f"Device flow {flow.id} ({flow.purpose}): stopped after account {record.id}'s "
+                    f"new token file was written; reinitializing the account"
+                )
+                await self._reinitialize_after_reauth(flow, record.id, record.pool_id)
+            raise asyncio.CancelledError()
+        if removed:
             self._discard_reauth_write(flow, record.id, db_path)
             return
         if not written:

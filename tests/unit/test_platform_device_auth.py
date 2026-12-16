@@ -1618,6 +1618,71 @@ class TestDeviceFlows:
         assert old._refresh_token is None and not old._lock.locked()
         assert env.manager.get_account(record.pool_id).auth_manager is not old
 
+    @pytest.mark.parametrize("write", ["replaced", "failed"])
+    @pytest.mark.asyncio
+    async def test_reauth_cancelled_during_the_write_settles_the_old_auth_manager(
+        self, flow_env, write
+    ) -> None:
+        """
+        What it does: the poll task is cancelled from outside while the re-authorization
+        writes the token file; the write then replaces the file, or fails before replacing it.
+        Purpose: the task ends cancelled either way. When the file was replaced, the old auth
+        manager is retired (under its lock) and the account is reinitialized from the new
+        file; when it was not, the old auth manager stays live and nothing is reinitialized.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        db_path = Path(record.db_path)
+        old = KiroAuthManager(sqlite_db=str(db_path))
+        env.manager.get_account(record.pool_id).auth_manager = old
+        env.network.inits.clear()
+        env.network.real_auth = True
+        real_replace = os.replace
+        started, release = threading.Event(), threading.Event()
+        lock_held: List[bool] = []
+
+        def paused_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path:
+                started.set()
+                release.wait(5)
+                if write == "failed":
+                    raise OSError("disk full (test)")
+            real_replace(src, dst)
+
+        real_retire = KiroAuthManager.retire
+
+        def recording_retire(manager: KiroAuthManager) -> None:
+            lock_held.append(manager._lock.locked())
+            real_retire(manager)
+
+        env.fake.token_script = ["success"]
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=paused_replace), \
+                patch.object(KiroAuthManager, "retire", recording_retire):
+            flow = await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+            task = flows._tasks[flow.id]
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert ended_early is False and task.cancelled() and flow.state == "cancelled"
+        assert not old._lock.locked()
+        current = env.manager.get_account(record.pool_id).auth_manager
+        if write == "replaced":
+            assert old.retired is True and lock_held == [True]
+            assert isinstance(current, KiroAuthManager) and current is not old
+            assert current.retired is False and current._refresh_token == f"{REFRESH_TOKEN}-2"
+            assert env.network.inits == [record.pool_id]
+        else:
+            assert old.retired is False and lock_held == []
+            assert current is old and env.network.inits == []
+            assert KiroAuthManager(sqlite_db=str(db_path))._refresh_token == f"{REFRESH_TOKEN}-1"
     @pytest.mark.asyncio
     async def test_reauth_whose_row_update_fails_reinitializes_the_account(self, flow_env) -> None:
         """
