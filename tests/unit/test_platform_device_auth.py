@@ -1683,6 +1683,154 @@ class TestDeviceFlows:
             assert old.retired is False and lock_held == []
             assert current is old and env.network.inits == []
             assert KiroAuthManager(sqlite_db=str(db_path))._refresh_token == f"{REFRESH_TOKEN}-1"
+
+    @pytest.mark.asyncio
+    async def test_reauth_locks_the_auth_manager_that_replaced_the_one_it_waited_for(
+        self, flow_env
+    ) -> None:
+        """
+        What it does: the account's auth manager A is busy (its lock held) when the
+        re-authorization gets its tokens; while the re-authorization waits for A's lock, the
+        pool replaces A with B, then A's lock is released.
+        Purpose: the re-authorization notices the swap, releases A's lock and writes the file
+        under B's lock instead; after the write both A and B are retired, so neither can save
+        the old tokens over the new file.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        db_path = Path(record.db_path)
+        account = env.manager.get_account(record.pool_id)
+        first, second = KiroAuthManager(sqlite_db=str(db_path)), KiroAuthManager(sqlite_db=str(db_path))
+        account.auth_manager = first
+        real_replace = os.replace
+        locks_during_write: List[Tuple[bool, bool]] = []
+
+        def recording_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path:
+                locks_during_write.append((first._lock.locked(), second._lock.locked()))
+            real_replace(src, dst)
+
+        env.fake.token_script = ["success"]
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=recording_replace):
+            await first._lock.acquire()
+            flow = await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+            for _ in range(200):
+                if flow.id in flows._finishing:
+                    break
+                await asyncio.sleep(0)
+            for _ in range(5):
+                await asyncio.sleep(0)
+            waiting = flow.id in flows._finishing and not locks_during_write
+            account.auth_manager = second
+            first._lock.release()
+            await _settle(flows, flow)
+
+        assert waiting is True
+        assert locks_during_write == [(False, True)]
+        assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+        assert first.retired is True and second.retired is True
+        assert not first._lock.locked() and not second._lock.locked()
+
+    @pytest.mark.asyncio
+    async def test_reauth_gives_up_on_a_lock_that_keeps_changing_after_three_tries(
+        self, flow_env
+    ) -> None:
+        """
+        What it does: every time the re-authorization takes the current auth manager's lock,
+        the pool has already swapped in another auth manager.
+        Purpose: it tries at most three locks, then writes under the third one; after the
+        write every auth manager it saw, and the current one, is retired, and every lock
+        is released.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        account = env.manager.get_account(record.pool_id)
+        fakes: List[MagicMock] = []
+        acquired: List[int] = []
+
+        class _SwappingLock(asyncio.Lock):
+            """A lock that swaps in the next auth manager whenever it is taken."""
+
+            def __init__(self, index: int) -> None:
+                super().__init__()
+                self.index = index
+
+            async def acquire(self) -> bool:
+                taken = await super().acquire()
+                acquired.append(self.index)
+                account.auth_manager = fakes[self.index + 1]
+                return taken
+
+        for index in range(5):
+            fake = MagicMock()
+            fake._lock = _SwappingLock(index)
+            fakes.append(fake)
+        account.auth_manager = fakes[0]
+        held_during_write: List[List[bool]] = []
+        real_replace = os.replace
+        db_path = Path(record.db_path)
+
+        def recording_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path:
+                held_during_write.append([fake._lock.locked() for fake in fakes])
+            real_replace(src, dst)
+
+        env.fake.token_script = ["success"]
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=recording_replace):
+            flow = await _settle(
+                flows, await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+            )
+
+        assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+        assert acquired == [0, 1, 2]
+        assert held_during_write == [[False, False, True, False, False]]
+        assert [fake.retire.call_count for fake in fakes] == [1, 1, 1, 1, 0]
+        assert not any(fake._lock.locked() for fake in fakes)
+
+    @pytest.mark.asyncio
+    async def test_reauth_retires_an_auth_manager_created_during_the_write(self, flow_env) -> None:
+        """
+        What it does: the account has no auth manager when the re-authorization starts its
+        write, and one is created (from the old file) while the write runs.
+        Purpose: the new auth manager is retired after the write and the account is
+        reinitialized from the new file, so the old tokens it loaded are never used or saved.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        db_path = Path(record.db_path)
+        account = env.manager.get_account(record.pool_id)
+        account.auth_manager = None
+        early = KiroAuthManager(sqlite_db=str(db_path))
+        env.network.inits.clear()
+        env.network.real_auth = True
+        real_replace = os.replace
+
+        def replace_after_init(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path:
+                account.auth_manager = early
+            real_replace(src, dst)
+
+        env.fake.token_script = ["success"]
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=replace_after_init):
+            flow = await _settle(
+                flows, await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+            )
+
+        assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+        assert early.retired is True
+        current = account.auth_manager
+        assert isinstance(current, KiroAuthManager) and current is not early
+        assert current.retired is False and current._refresh_token == f"{REFRESH_TOKEN}-2"
+        assert env.network.inits == [record.pool_id]
     @pytest.mark.asyncio
     async def test_reauth_whose_row_update_fails_reinitializes_the_account(self, flow_env) -> None:
         """

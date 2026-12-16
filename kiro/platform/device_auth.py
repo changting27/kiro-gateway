@@ -34,7 +34,6 @@ an exception by its type only, never by its text.
 """
 
 import asyncio
-import contextlib
 import functools
 import secrets
 import sqlite3
@@ -42,10 +41,11 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from loguru import logger
 
+from kiro.auth import KiroAuthManager
 from kiro.platform.accounts import (
     SOURCE_ADMIN_LOGIN,
     SOURCE_OWNER_LOGIN,
@@ -141,6 +141,9 @@ MAX_PENDING_FLOWS = 10
 FINISHED_FLOW_TTL_SECONDS = 3600
 # close() waits this long for flows that are adding their account, then cancels them
 FINISHING_CLOSE_WAIT_SECONDS = 15.0
+# A reauth takes the account's current auth manager's lock at most this many
+# times when the pool keeps swapping the auth manager while it waits
+_REAUTH_LOCK_ATTEMPTS = 3
 
 NOT_CONFIGURED_MESSAGE = (
     "Device login is not configured: set PLATFORM_SSO_START_URL, "
@@ -831,7 +834,10 @@ class DeviceFlowManager:
         After a successful write that auth manager is retired before the lock
         is released: a token request or refresh waiting for the lock, or
         arriving before reinitialization, raises ValueError (the request fails
-        over) and saves nothing. The account is reinitialized from the new
+        over) and saves nothing. When the pool swaps the auth manager while
+        its lock is awaited, the new one's lock is taken instead (see
+        _lock_current_auth_manager); every auth manager seen, and one created
+        during the write, is retired. The account is reinitialized from the new
         file after the lock is released: by replace_gateway_tokens, or here
         when that fails, is cancelled or raises, so the pool never keeps the
         retired auth manager.
@@ -867,23 +873,24 @@ class DeviceFlowManager:
         # the write runs under it, and the write never takes that lock. Once the
         # file holds the new login, the old auth manager is retired before the
         # lock is released, so a refresh waiting for it (e.g. a force_refresh
-        # after a 403) raises instead of saving the old tokens.
-        account = self._registry.manager.get_account(record.pool_id)
-        auth_manager = account.auth_manager if account is not None else None
-        old_tokens_lock = (
-            auth_manager._lock if auth_manager is not None else contextlib.nullcontext()
-        )
+        # after a 403) raises instead of saving the old tokens. Every other auth
+        # manager seen for the account (the pool swapped it while the lock was
+        # awaited, or created one during the write) is retired too.
         try:
-            async with old_tokens_lock:
-                written, cancelled = await self._write_db_settled(db_path, registration, tokens)
-                if written and auth_manager is not None:
-                    auth_manager.retire()
+            held, seen = await self._lock_current_auth_manager(flow, record.pool_id)
         except asyncio.CancelledError:
             # Cancelled while waiting for the lock, so nothing was written; a
             # removed account must not keep its token file
             if self._registry.get(record.id) is None:
                 self._discard_reauth_write(flow, record.id, db_path)
             raise
+        try:
+            written, cancelled = await self._write_db_settled(db_path, registration, tokens)
+            if written:
+                self._retire_auth_managers(flow, record.pool_id, seen)
+        finally:
+            if held is not None:
+                held._lock.release()
         removed = self._registry.get(record.id) is None
         if cancelled:
             # The write has ended. A removed account must not keep the new
@@ -930,6 +937,87 @@ class DeviceFlowManager:
             if not settled and self._registry.get(record.id) is not None:
                 await self._reinitialize_after_reauth(flow, record.id, record.pool_id)
         self._finish(flow, STATE_SUCCEEDED, account_id=record.id)
+
+    def _current_auth_manager(self, pool_id: str) -> Optional[KiroAuthManager]:
+        """
+        Get the auth manager an account has in the pool right now.
+
+        Args:
+            pool_id: The account's id in the pool.
+
+        Returns:
+            The auth manager, or None when the account is not initialized or not in the pool.
+        """
+        account = self._registry.manager.get_account(pool_id)
+        return account.auth_manager if account is not None else None
+
+    async def _lock_current_auth_manager(
+        self, flow: DeviceFlow, pool_id: str
+    ) -> Tuple[Optional[KiroAuthManager], List[KiroAuthManager]]:
+        """
+        Take the lock of an account's current auth manager, for a reauth's write.
+
+        The pool can swap the auth manager while the lock is awaited. After
+        each acquisition the current one is read again; when it changed, the
+        lock is released and the new one's lock is taken instead, at most
+        _REAUTH_LOCK_ATTEMPTS times. After the last attempt the reauth goes on
+        under the lock it holds (the caller retires every auth manager seen).
+
+        Args:
+            flow: The reauth flow.
+            pool_id: The account's id in the pool.
+
+        Returns:
+            (held, seen): the auth manager whose lock is now held (None when
+            the account had none, so no lock is held), and every auth manager
+            seen for the account, oldest first.
+
+        Raises:
+            asyncio.CancelledError: When cancelled while waiting; no lock is held then.
+        """
+        seen: List[KiroAuthManager] = []
+        while True:
+            auth_manager = self._current_auth_manager(pool_id)
+            if auth_manager is None:
+                return None, seen
+            seen.append(auth_manager)
+            await auth_manager._lock.acquire()
+            if (
+                self._current_auth_manager(pool_id) is auth_manager
+                or len(seen) >= _REAUTH_LOCK_ATTEMPTS
+            ):
+                return auth_manager, seen
+            auth_manager._lock.release()
+            logger.debug(
+                f"Device flow {flow.id} ({flow.purpose}): the account's auth manager changed "
+                f"while its lock was awaited; taking the new one's lock"
+            )
+
+    def _retire_auth_managers(
+        self, flow: DeviceFlow, pool_id: str, seen: List[KiroAuthManager]
+    ) -> None:
+        """
+        Retire every auth manager a reauth saw for an account, and the current one.
+
+        Called once the account's token file holds the new login. The current
+        auth manager can differ from every one seen: the pool may have created
+        it (from the old file) during the write.
+
+        Args:
+            flow: The reauth flow.
+            pool_id: The account's id in the pool.
+            seen: The auth managers seen while taking the lock.
+        """
+        current = self._current_auth_manager(pool_id)
+        retiring = list(seen)
+        if current is not None and all(current is not auth_manager for auth_manager in seen):
+            logger.info(
+                f"Device flow {flow.id} ({flow.purpose}): the account got a new auth manager "
+                f"during the write; retiring it too"
+            )
+            retiring.append(current)
+        for auth_manager in retiring:
+            auth_manager.retire()
 
     async def _reinitialize_after_reauth(self, flow: DeviceFlow, account_id: int, pool_id: str) -> None:
         """
