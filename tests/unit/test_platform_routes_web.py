@@ -549,10 +549,23 @@ class TestSecurityHeaders:
         [
             ("/static/app.css", True),
             ("/admin", True),
+            ("/admin/", True),
+            ("/me", True),
+            ("/login", True),
+            ("/invite/abc", True),
+            ("/join/abc", True),
             ("/api/admin/members", True),
             ("/v1/models", False),
             ("/v1/admin", False),
             ("/health", False),
+            ("/metrics", False),
+            ("/memberz", False),
+            ("/administrator", False),
+            ("/loginx", False),
+            ("/invites", False),
+            ("/joined/abc", False),
+            ("/api", False),
+            ("/staticfile", False),
         ],
     )
     async def test_middleware_replaces_app_set_headers(

@@ -94,7 +94,11 @@ LOGIN_WINDOW_SECONDS = 60
 THROTTLE_MAX_IPS = 10000
 THROTTLE_ADMIN = "admin"
 THROTTLE_MEMBER = "member"
-UI_PATH_PREFIXES = ("/admin", "/me", "/login", "/invite", "/join", "/api/", "/static/")
+# Page paths match as whole segments (the path itself or the path plus "/...");
+# the API and static trees match any path under them.
+_UI_PAGE_PATHS = ("/admin", "/me", "/login", "/invite", "/join")
+_UI_TREE_PREFIXES = ("/api/", "/static/")
+UI_PATH_PREFIXES = _UI_PAGE_PATHS + _UI_TREE_PREFIXES
 
 # token_urlsafe(32) is 43 characters; anything far longer is not a session id.
 _MAX_SESSION_ID_LENGTH = 128
@@ -823,6 +827,25 @@ def security_headers() -> List[Tuple[bytes, bytes]]:
         (name, value) pairs added to every UI response; names are lowercase.
     """
     return list(_SECURITY_HEADERS)
+
+
+def is_ui_path(path: str) -> bool:
+    """
+    Tell whether a request path belongs to the web UI.
+
+    Page paths (/admin, /me, /login, /invite, /join) match only as whole
+    segments, so /metrics or /memberz are not UI paths; anything under
+    /api/ or /static/ is.
+
+    Args:
+        path: The request path, without the query string.
+
+    Returns:
+        True for a web UI path.
+    """
+    if path.startswith(_UI_TREE_PREFIXES):
+        return True
+    return any(path == page or path.startswith(page + "/") for page in _UI_PAGE_PATHS)
 
 
 def too_many_attempts(retry_after: int) -> PlatformApiError:

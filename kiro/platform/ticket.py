@@ -46,7 +46,7 @@ from kiro.observability import (
     outcome_from_status,
 )
 from kiro.platform.active import get_active_runtime
-from kiro.platform.sessions import UI_PATH_PREFIXES, security_headers
+from kiro.platform.sessions import is_ui_path, security_headers
 
 
 @dataclass
@@ -214,7 +214,7 @@ def _with_security_headers(headers: Any) -> List[Tuple[bytes, bytes]]:
 class PlatformMiddleware:
     """
     Pure-ASGI middleware that settles every admitted member request and adds
-    the security headers to web UI responses (paths under UI_PATH_PREFIXES).
+    the security headers to web UI responses (paths is_ui_path accepts).
 
     Install it inside ObservabilityMiddleware, so the request id and metrics
     record are bound when settle runs.
@@ -246,7 +246,7 @@ class PlatformMiddleware:
             return
 
         status: Optional[int] = None
-        ui_path = str(scope.get("path", "")).startswith(UI_PATH_PREFIXES)
+        ui_path = is_ui_path(str(scope.get("path", "")))
 
         async def send_wrapper(message: Dict[str, Any]) -> None:
             """Remember the first response status; add UI security headers."""
