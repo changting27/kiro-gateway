@@ -2229,3 +2229,30 @@ class TestModuleSplit:
             "_TIMESTAMP_FORMAT", "_OAUTH_FLOW", "_TOKEN_KEY", "_REGISTRATION_KEY", "_PROFILE_STATE_KEY",
         ):
             assert not hasattr(device_auth_module, name), name
+
+    def test_all_lists_own_and_reexported_public_names(self) -> None:
+        """
+        What it does: compares device_auth.__all__ with the names the module defines and re-exports.
+        Purpose: every public flow name and every moved name is declared, and nothing else.
+        """
+        import ast
+
+        import kiro.platform.device_auth as device_auth_module
+
+        declared = device_auth_module.__all__
+        tree = ast.parse(Path(device_auth_module.__file__).read_text(encoding="utf-8"))
+        defined: List[str] = []
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined.append(node.name)
+            elif isinstance(node, ast.Assign):
+                defined += [target.id for target in node.targets if isinstance(target, ast.Name)]
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                defined.append(node.target.id)
+        own = {name for name in defined if not name.startswith("_")}
+        moved = {name for names in _MOVED_PUBLIC_NAMES.values() for name in names}
+
+        assert len(declared) == len(set(declared))
+        assert all(hasattr(device_auth_module, name) for name in declared)
+        assert {"DeviceFlow", "DeviceFlowManager", "PURPOSE_REAUTH", "ERROR_ADD_FAILED"} <= own
+        assert set(declared) == own | moved
