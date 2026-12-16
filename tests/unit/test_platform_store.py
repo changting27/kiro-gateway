@@ -9,9 +9,10 @@ import datetime
 import os
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator, Set, Tuple
+from typing import Any, AsyncIterator, List, Set, Tuple
 
 import pytest
 import pytest_asyncio
@@ -515,3 +516,43 @@ class TestPlatformStoreEdgeCases:
 
         await store.close()
         await store.close()
+
+    async def test_wait_done_holds_cancellation_until_the_job_ends(self, store) -> None:
+        """
+        What it does: a caller waits on a submitted transaction blocked in the worker
+        thread, is cancelled twice, then the transaction is released.
+        Purpose: the caller does not end while the transaction runs; wait_done() then
+        reports the cancellation, the future was never cancelled and the row committed.
+        Not-open stores refuse submit() like run().
+        """
+        started, release = threading.Event(), threading.Event()
+
+        def write(conn: sqlite3.Connection) -> str:
+            started.set()
+            release.wait(5)
+            conn.execute("INSERT INTO settings VALUES ('held', '1')")
+            return "written"
+
+        job = store.submit(write)
+        outcome: List[Any] = []
+
+        async def caller() -> None:
+            outcome.append(await store_module.wait_done(job))
+
+        task = asyncio.ensure_future(caller())
+        assert await asyncio.to_thread(started.wait, 5)
+        for _ in range(2):
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+        ended_early = task.done()
+        release.set()
+        await asyncio.wait_for(task, 5.0)
+        row = await store.run(lambda c: c.execute("SELECT value FROM settings WHERE key='held'").fetchone())
+
+        assert (ended_early, outcome, job.cancelled(), job.result()) == (False, [True], False, "written")
+        assert row == ("1",)
+        assert await store_module.wait_done(store.submit(lambda c: None)) is False
+        closed = PlatformStore(store.db_path.parent / "other.db")
+        with pytest.raises(PlatformStoreError, match="not open"):
+            closed.submit(lambda c: None)

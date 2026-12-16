@@ -1157,6 +1157,51 @@ class TestAdminActions:
         assert len(env.rows("SELECT id FROM audit WHERE action = 'test.claim'")) == 1
         assert times == [env.clock(), env.clock()]
 
+    @pytest.mark.parametrize("accept", [True, False])
+    @pytest.mark.asyncio
+    async def test_add_cancelled_during_its_row_write_settles_first(self, env, accept) -> None:
+        """
+        What it does: cancels add_gateway_account while its row's transaction is blocked in
+        the worker thread, then lets the transaction commit (claim accepts) or roll back
+        (claim refuses).
+        Purpose: the cancellation is raised only after the transaction ended. A committed
+        row stays remembered and in the manager (uninitialized); a rolled-back one leaves
+        the manager. Memory, manager and database never disagree.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        db = env.gateway_db("acct1", "rt-owned")
+        started, release = threading.Event(), threading.Event()
+
+        def claim(conn: sqlite3.Connection, now: float) -> bool:
+            started.set()
+            release.wait(5)
+            return accept
+
+        with _stub_network(manager) as network:
+            task = asyncio.ensure_future(registry.add_gateway_account(
+                db, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin", claim=claim,
+            ))
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5.0)
+
+        rows = env.rows("SELECT id, pool_id FROM accounts WHERE removed_at IS NULL")
+        assert ended_early is False
+        if accept:
+            ((row_id, pool_id),) = rows
+            assert registry.get(row_id).pool_id == pool_id
+            assert manager.account_ids() == [pool_id]
+            assert (network.inits, network.fetches) == ([], 0)
+        else:
+            assert rows == [] and registry.list_records() == [] and manager.account_ids() == []
+
     @pytest.mark.asyncio
     async def test_duplicate_joining_meanwhile_is_already_in_pool(self, env) -> None:
         """

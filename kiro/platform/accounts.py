@@ -66,7 +66,7 @@ from kiro.platform.errors import (
     PlatformInputError,
 )
 from kiro.platform.periods import period_of
-from kiro.platform.store import PlatformStore
+from kiro.platform.store import PlatformStore, PlatformStoreError, wait_done
 from kiro.platform.ticket import current_ticket
 from kiro.usage_limits import USAGE_LIMITS_TIMEOUT_SECONDS
 
@@ -1242,6 +1242,10 @@ class AccountRegistry:
             AccountAlreadyInPoolError: The account or its login joined the pool meanwhile.
             OwnerMissingError: The owner does not exist.
             InviteUsedError: The claim returned False.
+            asyncio.CancelledError: When cancelled. A cancellation during the
+                row's transaction is raised once it has ended: a committed row
+                is kept (remembered, still in the manager), an uncommitted
+                one leaves the manager.
             PlatformInputError: The manager refused the entry, or the file
                 cannot be resolved.
         """
@@ -1297,14 +1301,27 @@ class AccountRegistry:
             )
 
         try:
-            record = await self._store.run(write)
-        except BaseException:
+            job = self._store.submit(write)
+        except PlatformStoreError:
+            self._pending.discard(pool_id)
             await self.manager.remove_account(pool_id)
             raise
-        finally:
-            self._pending.discard(pool_id)
+        # The transaction cannot be stopped once queued: a cancellation waits
+        # for it, so a committed row is never dropped from memory and the
+        # manager, and an uncommitted one never stays in the manager
+        cancelled = await wait_done(job)
+        self._pending.discard(pool_id)
+        error = None if job.cancelled() else job.exception()
+        if job.cancelled() or error is not None:
+            await self.manager.remove_account(pool_id)
+            if cancelled or error is None:
+                raise asyncio.CancelledError()
+            raise error
+        record = job.result()
         self._remember(record)
         logger.info(f"Account {record.id} added to the pool ({source})")
+        if cancelled:
+            raise asyncio.CancelledError()
 
         if not await self.manager.reinitialize_account(pool_id):
             logger.warning(f"Account {record.id} could not be initialized; it stays uninitialized")

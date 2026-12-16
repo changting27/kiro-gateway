@@ -1442,6 +1442,47 @@ class TestDeviceFlows:
         assert env.registry.get(account_id) is None
 
     @pytest.mark.asyncio
+    async def test_reauth_cancelled_while_racing_removal_leaves_no_token_file(self, flow_env) -> None:
+        """
+        What it does: the account is removed while its re-authorization writes the
+        database, and the poll task is cancelled from outside before the write ends.
+        Purpose: the task waits for the write, then deletes the new file through the
+        registry's confined deleter; the flow reads account_removed, the directory is gone
+        and the task ends cancelled.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        account_id = joined.result_account_id
+        db_path = Path(env.registry.get(account_id).db_path)
+        real_replace = os.replace
+        started, release = threading.Event(), threading.Event()
+
+        def paused_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path:
+                started.set()
+                release.wait(5)
+            real_replace(src, dst)
+
+        env.fake.token_script = ["success"]
+        with patch("kiro.platform.kiro_cli_db.os.replace", side_effect=paused_replace):
+            flow = await flows.start(purpose="reauth", actor="admin", account_id=account_id)
+            task = flows._tasks[flow.id]
+            assert await asyncio.to_thread(started.wait, 5)
+            await env.registry.remove(account_id, actor="admin")
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert ended_early is False and task.cancelled()
+        assert (flow.state, flow.error) == ("failed", "account_removed")
+        assert not db_path.exists() and env.account_dirs() == []
+
+    @pytest.mark.asyncio
     async def test_reauth_refused_after_write_deletes_the_new_file(self, flow_env) -> None:
         """
         What it does: the write finishes, then replace_gateway_tokens finds the account gone
@@ -1793,6 +1834,142 @@ class TestDeviceFlows:
             assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
             assert env.account_dirs() == written and Path(record.db_path).exists()
             assert not invite_unused
+
+    async def _owner_join(self, env: _FlowEnv, flows: DeviceFlowManager) -> Tuple[DeviceFlow, str]:
+        """Start an owner join with a fresh member and invite; returns the flow and invite token."""
+        owner = await env.member("Owner")
+        token = (await env.runtime.invites.create("account", owner, actor="admin")).token
+        flow = await flows.start(
+            purpose="owner_join", actor=f"member:{owner}", owner_member_id=owner, invite_token=token
+        )
+        return flow, token
+
+    @staticmethod
+    def _pending_tasks() -> List["asyncio.Task[Any]"]:
+        """Tasks on the loop that are not done, besides the test's own."""
+        return [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_during_create_token_leaves_nothing(self, flow_env) -> None:
+        """
+        What it does: cancels an owner join's poll task from outside while CreateToken is
+        in flight.
+        Purpose: the flow reads cancelled, nothing is written under <data_dir>/accounts/,
+        the invite is still unused and no task is left pending.
+        """
+        env = flow_env
+        in_flight = asyncio.Event()
+        real_post = env.fake.post
+
+        async def hanging_post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
+            if url.endswith("/token"):
+                in_flight.set()
+                await asyncio.get_running_loop().create_future()
+            return await real_post(url, body, timeout)
+
+        env.fake.post = hanging_post
+        flows = env.flows()
+        flow, token = await self._owner_join(env, flows)
+        task = flows._tasks[flow.id]
+        await asyncio.wait_for(in_flight.wait(), 5.0)
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        assert task.cancelled() and flow.state == "cancelled"
+        assert env.account_dirs() == [] and env.registry.list_records() == []
+        assert await env.runtime.invites.peek(token, "account") is not None
+        assert flows._tasks == {} and self._pending_tasks() == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_during_the_db_write_deletes_what_it_wrote(self, flow_env) -> None:
+        """
+        What it does: cancels an owner join's poll task from outside while the token
+        database is being written (the writer thread is blocked on an event).
+        Purpose: the task does not end while the thread writes; once it has, the new
+        directory is deleted, the flow reads cancelled, the invite is unused, nothing
+        joins the pool and no task is left pending.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        started, release, done = threading.Event(), threading.Event(), threading.Event()
+
+        def blocked_write(*args: Any, **kwargs: Any) -> None:
+            started.set()
+            try:
+                release.wait(5)
+                write_kiro_cli_db(*args, **kwargs)
+            finally:
+                done.set()
+
+        flows = env.flows()
+        with patch("kiro.platform.device_auth.write_kiro_cli_db", side_effect=blocked_write):
+            flow, token = await self._owner_join(env, flows)
+            task = flows._tasks[flow.id]
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            assert await asyncio.to_thread(done.wait, 5)
+
+        assert ended_early is False
+        assert task.cancelled() and (flow.state, flow.result_account_id) == ("cancelled", None)
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == [] and env.manager.account_ids() == []
+        assert await env.runtime.invites.peek(token, "account") is not None
+        assert flows._tasks == {} and flows._finishing == set() and self._pending_tasks() == []
+
+    @pytest.mark.parametrize("commits", [True, False])
+    @pytest.mark.asyncio
+    async def test_cancelled_during_the_account_row_write_settles_both_ways(
+        self, flow_env, commits
+    ) -> None:
+        """
+        What it does: cancels an owner join's poll task from outside while the transaction
+        that uses the invite and writes the account row is blocked; that transaction then
+        commits, or finds the invite gone and rolls back.
+        Purpose: the outcome matches the database. Committed: the account stays with its
+        directory, the invite is used and the flow reads succeeded. Rolled back: the
+        directory is deleted, the invite is unused and the flow reads cancelled. Either
+        way the task ends cancelled and no task is left pending.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        started, release = threading.Event(), threading.Event()
+        real_claim = env.runtime.invites.claim_in
+
+        def blocked_claim(conn: sqlite3.Connection, token: str, kind: str, now: float) -> Any:
+            started.set()
+            release.wait(5)
+            return real_claim(conn, token, kind, now) if commits else None
+
+        flows = env.flows()
+        with patch.object(env.runtime.invites, "claim_in", side_effect=blocked_claim):
+            flow, token = await self._owner_join(env, flows)
+            task = flows._tasks[flow.id]
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert ended_early is False and task.cancelled()
+        invite_unused = await env.runtime.invites.peek(token, "account") is not None
+        if commits:
+            (record,) = env.registry.list_records()
+            assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+            assert env.manager.account_ids() == [record.pool_id]
+            assert env.account_dirs() == [Path(record.db_path).parent] and not invite_unused
+        else:
+            assert (flow.state, flow.result_account_id) == ("cancelled", None)
+            assert env.account_dirs() == [] and invite_unused
+            assert env.registry.list_records() == [] and env.manager.account_ids() == []
+        assert flows._tasks == {} and flows._finishing == set() and self._pending_tasks() == []
 
     @pytest.mark.asyncio
     async def test_public_dict_has_no_secrets(self, flow_env) -> None:

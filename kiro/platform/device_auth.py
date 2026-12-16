@@ -34,6 +34,7 @@ an exception by its type only, never by its text.
 """
 
 import asyncio
+import functools
 import secrets
 import sqlite3
 import time
@@ -82,7 +83,7 @@ from kiro.platform.oidc import (
     TokenSet,
 )
 from kiro.platform.settings import PlatformSettings
-from kiro.platform.store import PlatformStoreError
+from kiro.platform.store import PlatformStoreError, wait_done
 
 SLOW_DOWN_STEP_SECONDS = 5
 MAX_PENDING_FLOWS = 10
@@ -567,6 +568,10 @@ class DeviceFlowManager:
         """
         Write a token database off the event loop.
 
+        The write thread cannot be stopped, so a cancellation does not end the
+        wait: it is held until the thread has ended and then raised, so the
+        caller can delete what the thread wrote.
+
         Args:
             path: Database file.
             registration: The login's client.
@@ -574,19 +579,27 @@ class DeviceFlowManager:
 
         Returns:
             True when written, False when the file could not be written.
+
+        Raises:
+            asyncio.CancelledError: When cancelled, once the write thread has ended.
         """
-        try:
-            await asyncio.to_thread(
-                write_kiro_cli_db, path, registration=registration, tokens=tokens,
-                region=self._settings.sso_region, start_url=self._settings.sso_start_url,
-                profile_arn=self._settings.profile_arn,
-            )
-        except (OSError, sqlite3.Error) as e:
+        job = asyncio.get_running_loop().run_in_executor(None, functools.partial(
+            write_kiro_cli_db, path, registration=registration, tokens=tokens,
+            region=self._settings.sso_region, start_url=self._settings.sso_start_url,
+            profile_arn=self._settings.profile_arn,
+        ))
+        cancelled = await wait_done(job)
+        error = None if job.cancelled() else job.exception()
+        if cancelled or job.cancelled():
+            raise asyncio.CancelledError()
+        if isinstance(error, (OSError, sqlite3.Error)):
             logger.error(
                 f"Could not write the account database {path.parent.name}/{path.name}: "
-                f"{type(e).__name__}"
+                f"{type(error).__name__}"
             )
             return False
+        if error is not None:
+            raise error
         return True
 
     async def _complete_add(
@@ -612,7 +625,12 @@ class DeviceFlowManager:
             asyncio.CancelledError: When cancelled while adding, after cleaning up.
         """
         directory = self._accounts_dir / uuid.uuid4().hex
-        if not await self._write_db(directory / ACCOUNT_DB_NAME, registration, tokens):
+        try:
+            written = await self._write_db(directory / ACCOUNT_DB_NAME, registration, tokens)
+        except asyncio.CancelledError:
+            self._settle_cancelled_add(flow, directory)
+            raise
+        if not written:
             self._remove_flow_directory(directory)
             self._finish(flow, STATE_FAILED, ERROR_WRITE_FAILED)
             return
@@ -682,12 +700,14 @@ class DeviceFlowManager:
 
     def _settle_cancelled_add(self, flow: DeviceFlow, directory: Path) -> None:
         """
-        Settle a new account whose add was cancelled.
+        Settle a new account whose write or add was cancelled.
 
-        When the registry already holds the account's row (the cancellation
-        came during its initialization), the account stays and the flow
-        succeeds. Otherwise nothing was committed, the invite is still unused,
-        and the directory is deleted.
+        The write and the account row's transaction both end before the
+        cancellation reaches here (they cannot be stopped midway), so the
+        registry's memory is current. When it holds a row for the directory,
+        the account was added: it stays and the flow succeeds. Otherwise no row
+        was committed, so the invite is still unused, and the directory is
+        deleted.
 
         Args:
             flow: The flow, still pending.
@@ -718,12 +738,16 @@ class DeviceFlowManager:
         The account can be removed while the file is being written (removal
         then cannot delete the directory, which still holds the temp file);
         in that case the new file is deleted here, so no live token stays on
-        disk for an account that is gone.
+        disk for an account that is gone. That holds when the task is
+        cancelled during the write too (the write ends first).
 
         Args:
             flow: A reauth flow.
             registration: The flow's client.
             tokens: The login's tokens.
+
+        Raises:
+            asyncio.CancelledError: When cancelled, after the write has ended.
         """
         account_id = flow.account_id
         record = self._registry.get(account_id) if account_id is not None else None
@@ -743,7 +767,13 @@ class DeviceFlowManager:
             )
             self._finish(flow, STATE_FAILED, ERROR_WRITE_FAILED)
             return
-        written = await self._write_db(db_path, registration, tokens)
+        try:
+            written = await self._write_db(db_path, registration, tokens)
+        except asyncio.CancelledError:
+            # The write has ended; a removed account must not keep the new file
+            if self._registry.get(record.id) is None:
+                self._discard_reauth_write(flow, record.id, db_path)
+            raise
         if self._registry.get(record.id) is None:
             self._discard_reauth_write(flow, record.id, db_path)
             return

@@ -32,7 +32,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, List, Optional, Sequence, Tuple, TypeVar
 
 from loguru import logger
 
@@ -114,6 +114,33 @@ def _schema_version(migrations: Sequence[Tuple[int, Tuple[str, ...]]]) -> int:
 
 
 SCHEMA_VERSION = _schema_version(_MIGRATIONS)
+
+
+async def wait_done(future: "asyncio.Future[Any]") -> bool:
+    """
+    Wait until a worker-thread job's future is done, through cancellation.
+
+    A thread cannot be stopped, so a caller that is cancelled while its job
+    runs would otherwise go on while the job still writes. Here the future is
+    never cancelled and the wait does not end early: each cancellation of the
+    caller is held until the future is done. The caller then reads the
+    future's outcome, settles it, and raises asyncio.CancelledError when this
+    returns True.
+
+    Args:
+        future: The job's future, e.g. from PlatformStore.submit() or
+            loop.run_in_executor().
+
+    Returns:
+        True if the caller was cancelled while waiting.
+    """
+    cancelled = False
+    while not future.done():
+        try:
+            await asyncio.wait({future})
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
 
 
 class PlatformStoreError(RuntimeError):
@@ -248,6 +275,27 @@ class PlatformStore:
         Raises:
             PlatformStoreError: If the store is not open.
         """
+        return await self.submit(fn)
+
+    def submit(self, fn: Callable[[sqlite3.Connection], T]) -> "asyncio.Future[T]":
+        """
+        Start run()'s transaction on the worker thread without waiting for it.
+
+        For a caller that must learn how a transaction ended even when it is
+        cancelled: pass the future to wait_done(). Cancelling the future
+        itself is not supported (a queued job would then be dropped).
+
+        Args:
+            fn: Callable receiving the connection.
+
+        Returns:
+            The job's future; it resolves to the callable's result or its exception.
+
+        Raises:
+            PlatformStoreError: If the store is not open.
+        """
+        if self._executor is None:
+            raise PlatformStoreError("Platform store is not open")
 
         def job() -> T:
             conn = self._conn
@@ -256,7 +304,7 @@ class PlatformStore:
             with conn:
                 return fn(conn)
 
-        return await self._call(job)
+        return asyncio.get_running_loop().run_in_executor(self._executor, job)
 
     async def snapshot(
         self, snapshot_dir: Path, keep: int, day: datetime.date
