@@ -764,6 +764,8 @@ class DeviceFlowManager:
 
     def _invite_claim(self, flow: DeviceFlow) -> Callable[[sqlite3.Connection, float], bool]:
         """
+        Build the claim that uses an owner join's invite inside the account row's transaction.
+
         Args:
             flow: An owner_join flow.
 

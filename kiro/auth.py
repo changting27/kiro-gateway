@@ -1090,6 +1090,8 @@ class KiroAuthManager:
 
     def _raise_if_retired(self) -> None:
         """
+        Refuse to use this object's credentials once retire() has been called.
+
         Raises:
             ValueError: If retire() has been called.
         """
