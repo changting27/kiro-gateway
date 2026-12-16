@@ -136,13 +136,14 @@ class _FakeOidc:
         """Start with a working endpoint."""
         self.fail_register = False
 
-    async def post(self, url: str, body: Dict[str, Any]) -> httpx.Response:
+    async def post(self, url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
         """
         The injected PostJson callable.
 
         Args:
             url: Endpoint URL.
             body: JSON body.
+            timeout: HTTP timeout in seconds (ignored).
 
         Returns:
             The scripted response.

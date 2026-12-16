@@ -504,7 +504,9 @@ class DeviceFlowManager:
                 self._finish(flow, STATE_EXPIRED)
                 return
             try:
-                tokens = await oidc.create_token(registration, flow._device_code)
+                tokens = await oidc.create_token(
+                    registration, flow._device_code, expires_at=flow.expires_at
+                )
             except AuthorizationPending:
                 continue
             except SlowDown:

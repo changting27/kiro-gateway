@@ -166,6 +166,7 @@ class _FakeOidc:
         self.token_script = list(token_script or [])
         self.clock = clock
         self.calls: List[Tuple[str, Dict[str, Any]]] = []
+        self.timeouts: List[float] = []
         self.token_times: List[float] = []
         self.logins = 0
         self.register_payload: Dict[str, Any] = {
@@ -192,13 +193,14 @@ class _FakeOidc:
         """
         return [url for url, _ in self.calls if url.endswith(suffix)]
 
-    async def post(self, url: str, body: Dict[str, Any]) -> httpx.Response:
+    async def post(self, url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
         """
         The injected PostJson callable.
 
         Args:
             url: Endpoint URL.
             body: JSON body.
+            timeout: HTTP timeout in seconds (recorded).
 
         Returns:
             The scripted response.
@@ -207,6 +209,7 @@ class _FakeOidc:
             httpx.ConnectError: For a scripted "network" outcome.
         """
         self.calls.append((url, dict(body)))
+        self.timeouts.append(timeout)
         await asyncio.sleep(0)  # yield like a real request, so concurrent starts interleave
         if url.endswith("/client/register"):
             return _response(url, 200, self.register_payload)
@@ -277,13 +280,13 @@ def _token_outcome(
 ) -> Callable[[str, Dict[str, Any]], Awaitable[httpx.Response]]:
     """A post callable that answers every call with one response."""
 
-    async def post(url: str, body: Dict[str, Any]) -> httpx.Response:
+    async def post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
         return _response(url, status, payload, content=content)
 
     return post
 
 
-async def _transport_error(url: str, body: Dict[str, Any]) -> httpx.Response:
+async def _transport_error(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
     """A post callable whose connection always fails."""
     raise httpx.ReadError("connection reset (test)", request=httpx.Request("POST", url))
 
@@ -354,6 +357,27 @@ class TestOidcClient:
         assert DEVICE_GRANT_TYPE == "urn:ietf:params:oauth:grant-type:device_code"
         assert (tokens.access_token, tokens.refresh_token) == (f"{ACCESS_TOKEN}-1", f"{REFRESH_TOKEN}-1")
         assert tokens.expires_at == START + TOKEN_EXPIRES_IN
+
+    @pytest.mark.parametrize(
+        ("remaining", "timeout"),
+        [(600.0, 30), (30.0, 30), (12.5, 12.5), (1.0, 1), (0.25, 1), (-5.0, 1)],
+        ids=["far", "at-cap", "fraction", "one", "under-one", "past"],
+    )
+    @pytest.mark.asyncio
+    async def test_create_token_timeout_ends_at_expiry(self, remaining, timeout) -> None:
+        """
+        What it does: CreateToken with the device code's expires_at ``remaining`` seconds away.
+        Purpose: the HTTP timeout is min(30, max(1, expires_at - now)), so no call runs past
+        expiry by more than a second; RegisterClient and StartDeviceAuthorization keep 30.
+        """
+        fake = _FakeOidc(["success"])
+        client = _client(fake, _Clock(START))
+
+        registration = await client.register_client()
+        await client.start_device_authorization(registration, START_URL)
+        await client.create_token(registration, DEVICE_CODE, expires_at=START + remaining)
+
+        assert fake.timeouts == [30, 30, timeout]
 
     @pytest.mark.parametrize(
         ("post", "expected", "code"),
@@ -492,7 +516,7 @@ class TestOidcClient:
         escapes as a crash of start() or of the poll task.
         """
 
-        async def post(url: str, body: Dict[str, Any]) -> httpx.Response:
+        async def post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
             raise error_type(f"failed {DEVICE_CODE} (test)", request=httpx.Request("POST", url))
 
         client = OidcClient(REGION, post=post, clock=_Clock(START))
@@ -1143,6 +1167,24 @@ class TestDeviceFlows:
         assert env.account_dirs() == []
 
     @pytest.mark.asyncio
+    async def test_create_token_timeouts_shrink_toward_expiry(self, flow_env) -> None:
+        """
+        What it does: polls a device code that expires 47 s after the start.
+        Purpose: each CreateToken call's HTTP timeout is min(30, max(1, expires_at - now)):
+        30 while far away, then the time left, so no call runs past expiry by over a second.
+        """
+        env = flow_env
+        env.fake.device_payload["expiresIn"] = 47
+        env.fake.device_payload["interval"] = 10
+        flows = env.flows()
+
+        flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert flow.state == "expired"
+        assert env.fake.token_times == [START + 10, START + 20, START + 30, START + 40]
+        assert env.fake.timeouts == [30, 30, 30, 27, 17, 7]
+
+    @pytest.mark.asyncio
     async def test_network_errors_retry_until_success(self, flow_env) -> None:
         """
         What it does: two connection failures, then success.
@@ -1680,7 +1722,10 @@ class TestDefaultPost:
 
     @pytest.mark.asyncio
     async def test_default_post_uses_one_client_per_call(self) -> None:
-        """What it does: each call opens a client with timeout 30 and SSL_VERIFY and posts JSON."""
+        """
+        What it does: each call opens a client with SSL_VERIFY and posts JSON.
+        Purpose: the client's timeout is 30, or the time left for a CreateToken given expires_at.
+        """
         from kiro.config import SSL_VERIFY
 
         opened: List[Dict[str, Any]] = []
@@ -1693,6 +1738,7 @@ class TestDefaultPost:
             def __init__(self, **kwargs: Any) -> None:
                 """Record the client options."""
                 opened.append(kwargs)
+                self.timeout = kwargs["timeout"]
 
             async def __aenter__(self) -> "_Client":
                 """Enter the client context."""
@@ -1707,15 +1753,21 @@ class TestDefaultPost:
             ) -> httpx.Response:
                 """Record the request and answer from the fake OIDC endpoint."""
                 posts.append((url, headers))
-                return await fake.post(url, json)
+                return await fake.post(url, json, self.timeout)
 
+        fake.token_script.append("success")
         with patch("kiro.platform.oidc.httpx.AsyncClient", _Client):
             client = OidcClient(REGION, clock=_Clock(START))
             registration = await client.register_client()
             await client.create_token(registration, DEVICE_CODE)
+            await client.create_token(registration, DEVICE_CODE, expires_at=START + 7.5)
 
-        assert opened == [{"timeout": 30, "verify": SSL_VERIFY}] * 2
-        assert [headers for _, headers in posts] == [{"Content-Type": "application/json"}] * 2
+        assert opened == [
+            {"timeout": 30, "verify": SSL_VERIFY},
+            {"timeout": 30, "verify": SSL_VERIFY},
+            {"timeout": 7.5, "verify": SSL_VERIFY},
+        ]
+        assert [headers for _, headers in posts] == [{"Content-Type": "application/json"}] * 3
         assert fake.calls[1][1]["deviceCode"] == DEVICE_CODE
 
     @pytest.mark.asyncio

@@ -211,13 +211,14 @@ class _FakeOidc:
         self.approve = False
         self.logins = 0
 
-    async def post(self, url: str, body: Dict[str, Any]) -> httpx.Response:
+    async def post(self, url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
         """
         The injected PostJson callable.
 
         Args:
             url: Endpoint URL.
             body: JSON body.
+            timeout: HTTP timeout in seconds (ignored).
 
         Returns:
             The scripted response.
@@ -997,7 +998,7 @@ class TestConnectedAccounts:
             unconfigured = browser.send("POST", path)
         env.use_flows(approve=False)
 
-        async def unreachable(url: str, body: Dict[str, Any]) -> httpx.Response:
+        async def unreachable(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
             raise httpx.ConnectError("connection failed (test)", request=httpx.Request("POST", url))
 
         env.oidc.post = unreachable
@@ -1265,9 +1266,9 @@ class TestJoin:
         calls: List[str] = []
         original_post = env.oidc.post
 
-        async def counting_post(url: str, body: Dict[str, Any]) -> httpx.Response:
+        async def counting_post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
             calls.append(url)
-            return await original_post(url, body)
+            return await original_post(url, body, timeout)
 
         env.oidc.post = counting_post
 
@@ -1474,7 +1475,7 @@ class TestJoin:
         olivia, olivia_key = env.member("Olivia")
         token = env.invite("account", olivia.id)
 
-        async def unreachable(url: str, body: Dict[str, Any]) -> httpx.Response:
+        async def unreachable(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
             raise httpx.ConnectError("connection failed (test)", request=httpx.Request("POST", url))
 
         env.oidc.post = unreachable

@@ -59,6 +59,8 @@ _CODE_SLOW_DOWN = "slow_down"
 
 DEFAULT_POLL_INTERVAL = 5
 _HTTP_TIMEOUT_SECONDS = 30
+# Shortest HTTP timeout of a CreateToken call close to (or past) the code's expiry
+_MIN_TOKEN_TIMEOUT_SECONDS = 1
 # An OIDC error code is copied into messages and flow state only in this shape
 _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 # 9999-12-31T23:59:59Z: the last moment the database timestamp format can hold
@@ -149,16 +151,18 @@ class TokenSet:
     expires_at: float
 
 
-PostJson = Callable[[str, Dict[str, Any]], Awaitable[httpx.Response]]
+# Sends a JSON POST: (url, body, timeout in seconds) -> response
+PostJson = Callable[[str, Dict[str, Any], float], Awaitable[httpx.Response]]
 
 
-async def _default_post(url: str, body: Dict[str, Any]) -> httpx.Response:
+async def _default_post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
     """
     POST a JSON body with a new client, the same way the token refresh does.
 
     Args:
         url: Endpoint URL.
         body: JSON body (contains secrets; never logged).
+        timeout: HTTP timeout in seconds.
 
     Returns:
         The HTTP response.
@@ -167,7 +171,7 @@ async def _default_post(url: str, body: Dict[str, Any]) -> httpx.Response:
         httpx.RequestError: When no usable response arrived.
     """
     async with httpx.AsyncClient(
-        timeout=_HTTP_TIMEOUT_SECONDS,
+        timeout=timeout,
         verify=kiro_config.SSL_VERIFY,  # process-scoped extra CA trust (see config.get_ssl_verify)
     ) as client:
         return await client.post(url, json=body, headers={"Content-Type": "application/json"})
@@ -344,7 +348,13 @@ class OidcClient:
         self._post = post or _default_post
         self._clock = clock
 
-    async def _call(self, path: str, body: Dict[str, Any], operation: str) -> Dict[str, Any]:
+    async def _call(
+        self,
+        path: str,
+        body: Dict[str, Any],
+        operation: str,
+        timeout: float = _HTTP_TIMEOUT_SECONDS,
+    ) -> Dict[str, Any]:
         """
         POST to one endpoint and return a successful answer.
 
@@ -352,6 +362,7 @@ class OidcClient:
             path: Endpoint path, e.g. "/token".
             body: JSON body.
             operation: AWS call name for messages.
+            timeout: HTTP timeout in seconds.
 
         Returns:
             The JSON object of a 2xx answer.
@@ -361,7 +372,7 @@ class OidcClient:
                 the OIDC ``error`` of a 4xx, or invalid_response.
         """
         try:
-            response = await self._post(f"{self._base_url}{path}", body)
+            response = await self._post(f"{self._base_url}{path}", body, timeout)
         except httpx.RequestError as e:
             # Every failure to get an answer (transport, decoding, redirects) is network
             raise DeviceAuthError(
@@ -437,13 +448,24 @@ class OidcClient:
             interval=interval,
         )
 
-    async def create_token(self, registration: ClientRegistration, device_code: str) -> TokenSet:
+    async def create_token(
+        self,
+        registration: ClientRegistration,
+        device_code: str,
+        *,
+        expires_at: Optional[float] = None,
+    ) -> TokenSet:
         """
         Ask for the login's tokens (CreateToken with the device-code grant).
+
+        With ``expires_at`` the HTTP timeout is ``min(30, max(1, expires_at -
+        now))``, so the call runs past the device code's expiry by at most a
+        second; without it the timeout is 30 seconds.
 
         Args:
             registration: The login's client.
             device_code: Device code from StartDeviceAuthorization.
+            expires_at: Unix time when the device code expires, or None.
 
         Returns:
             The tokens.
@@ -454,8 +476,15 @@ class OidcClient:
             DeviceAuthError: Any other failure.
         """
         operation = "CreateToken"
+        timeout: float = _HTTP_TIMEOUT_SECONDS
+        if expires_at is not None:
+            timeout = min(
+                _HTTP_TIMEOUT_SECONDS, max(_MIN_TOKEN_TIMEOUT_SECONDS, expires_at - self._clock())
+            )
         try:
-            data = await self._call("/token", _device_token_body(registration, device_code), operation)
+            data = await self._call(
+                "/token", _device_token_body(registration, device_code), operation, timeout
+            )
         except DeviceAuthError as e:
             if e.code == _CODE_PENDING:
                 raise AuthorizationPending("Sign-in not finished yet") from None
