@@ -77,6 +77,7 @@ from kiro.kiro_errors import format_duration as _format_duration
 from kiro.network_errors import describe_exception
 from kiro import config as kiro_config
 from kiro.account_scheduling import utilization as _utilization
+from kiro.platform.store import wait_done
 
 
 # Account scheduling modes (ACCOUNT_SCHEDULING)
@@ -869,6 +870,10 @@ class AccountManager:
             DuplicateAccountError: (a ValueError) For an account already in the
                 pool, or a database holding the same login (refresh token) as a
                 pool account
+            asyncio.CancelledError: When cancelled. A cancellation during the
+                file check is raised once the check's thread has ended (nothing
+                is added), so the caller can delete the file: on Windows an
+                open file cannot be deleted.
         """
         if not isinstance(entry, dict):
             raise ValueError("Account entry must be an object")
@@ -884,8 +889,15 @@ class AccountManager:
             if entry.get(key) is not None and not isinstance(entry[key], str):
                 raise ValueError(f"Account entry field '{key}' must be text")
 
+        # The check opens the database off the event loop; a cancellation waits
+        # for the thread to end, so the file is closed when the caller cleans up
+        job = asyncio.get_running_loop().run_in_executor(None, _inspect_runtime_db, path)
+        if await wait_done(job):
+            if not job.cancelled():
+                job.exception()  # Retrieved, so asyncio does not report it as unhandled
+            raise asyncio.CancelledError()
         try:
-            account_id, identity_key = await asyncio.to_thread(_inspect_runtime_db, path)
+            account_id, identity_key = job.result()
         except (OSError, sqlite3.Error) as e:
             # e.g. PermissionError from stat() on an unreadable directory, or a
             # locked or unreadable database SQLite cannot open

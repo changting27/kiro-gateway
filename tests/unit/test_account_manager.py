@@ -17,6 +17,7 @@ import hashlib
 import json
 import pytest
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -4524,6 +4525,43 @@ class TestRuntimeAccountChanges:
                 await manager.add_account({"type": "sqlite", "path": str(target)})
 
         assert not isinstance(exc_info.value, OSError)
+        assert str(target.resolve()) not in manager._accounts
+
+    @pytest.mark.asyncio
+    async def test_add_account_cancelled_during_file_check_waits_for_the_thread(self, tmp_path):
+        """
+        What it does: cancels add_account() while its file check is blocked in a worker thread.
+        Purpose: the cancellation is raised only after the thread has ended (so the caller can
+        delete the file, which Windows refuses while it is open), and nothing is added.
+        """
+        manager, _, _ = await _sqlite_pool(tmp_path, 1)
+        target = _make_kiro_db(tmp_path / "added.sqlite3", refresh_token="rt-cancelled")
+        started, release = threading.Event(), threading.Event()
+        events = []
+        real_inspect = account_manager_module._inspect_runtime_db
+
+        def blocked_inspect(path):
+            started.set()
+            release.wait(5)
+            try:
+                return real_inspect(path)
+            finally:
+                events.append("check ended")
+
+        with patch("kiro.account_manager._inspect_runtime_db", side_effect=blocked_inspect):
+            task = asyncio.create_task(manager.add_account({"type": "sqlite", "path": str(target)}))
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            events.append("cancellation raised")
+
+        assert ended_early is False
+        assert events == ["check ended", "cancellation raised"]
         assert str(target.resolve()) not in manager._accounts
 
     @pytest.mark.asyncio

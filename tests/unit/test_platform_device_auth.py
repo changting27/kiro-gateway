@@ -31,6 +31,7 @@ import pytest
 import pytest_asyncio
 from loguru import logger
 
+import kiro.account_manager as account_manager_module
 from kiro.account_manager import AccountManager, _identity_key_for_path
 from kiro.auth import AuthType, KiroAuthManager
 from kiro.platform.accounts import read_registration_expiry
@@ -2602,6 +2603,58 @@ class TestDeviceFlows:
 
         assert ended_early is False and dirs_while_checking == 1
         assert file_there_after_release == [True]
+        assert task.cancelled() and (flow.state, flow.result_account_id) == ("cancelled", None)
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == [] and env.manager.account_ids() == []
+        assert await env.runtime.invites.peek(token, "account") is not None
+        assert flows._tasks == {} and flows._finishing == set() and self._pending_tasks() == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_during_the_pool_file_check_waits_then_deletes(self, flow_env) -> None:
+        """
+        What it does: cancels an owner join's poll task from outside while the pool's
+        add_account() checks the token file again in a worker thread (after
+        add_gateway_account's own check; this second check is blocked on an event).
+        Purpose: the directory is deleted only after that thread has ended (on Windows an
+        open file cannot be deleted); the account never reaches the pool or the registry,
+        the flow reads cancelled with the invite unused and no task is left pending.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        started, release = threading.Event(), threading.Event()
+        events: List[str] = []
+        real_inspect = account_manager_module._inspect_runtime_db
+
+        def blocked_inspect(path: str) -> Tuple[str, Optional[str]]:
+            started.set()
+            release.wait(5)
+            try:
+                return real_inspect(path)
+            finally:
+                events.append("check ended")
+
+        flows = env.flows()
+        real_remove = flows._remove_flow_directory
+
+        def recorded_remove(directory: Path) -> None:
+            events.append("directory removed")
+            real_remove(directory)
+
+        with patch("kiro.account_manager._inspect_runtime_db", side_effect=blocked_inspect), \
+                patch.object(flows, "_remove_flow_directory", side_effect=recorded_remove):
+            flow, token = await self._owner_join(env, flows)
+            task = flows._tasks[flow.id]
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            dirs_while_checking = len(env.account_dirs())
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert ended_early is False and dirs_while_checking == 1
+        assert events == ["check ended", "directory removed"]
         assert task.cancelled() and (flow.state, flow.result_account_id) == ("cancelled", None)
         assert env.account_dirs() == []
         assert env.registry.list_records() == [] and env.manager.account_ids() == []
