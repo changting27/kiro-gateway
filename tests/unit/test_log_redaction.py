@@ -7,7 +7,7 @@ out of request paths before any log sink sees them (Ruling R29).
 
 import pytest
 
-from kiro.log_redaction import REDACTED, redact_path
+from kiro.log_redaction import REDACTED, redact_path, redact_text
 
 TOKEN = "tok-EXAMPLE-0123456789abcdef"
 
@@ -84,3 +84,84 @@ class TestRedactPathEdgeCases:
         Purpose: Nothing to redact; the later segments are not mistaken for the token.
         """
         assert redact_path("/invite//abc") == "/invite//abc"
+
+
+class TestRedactTextSuccess:
+    """Free text holding one or more invite or join token paths."""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (f"/invite/{TOKEN}", "/invite/<redacted>"),
+            (
+                f'127.0.0.1:5 - "GET /api/join/{TOKEN}/flows/abc?x=1 HTTP/1.1" 200',
+                '127.0.0.1:5 - "GET /api/join/<redacted>/flows/abc?x=1 HTTP/1.1" 200',
+            ),
+            (
+                f"Open https://gw.example.com/invite/{TOKEN} to join",
+                "Open https://gw.example.com/invite/<redacted> to join",
+            ),
+            (f"bad path '/api/invite/{TOKEN}'", "bad path '/api/invite/<redacted>'"),
+            (f'url="/join/{TOKEN}"', 'url="/join/<redacted>"'),
+            (f"(/join/{TOKEN})", "(/join/<redacted>)"),
+            (f"/join/{TOKEN}#step2", "/join/<redacted>#step2"),
+            (f"/invite/{TOKEN}\nnext line", "/invite/<redacted>\nnext line"),
+            (
+                f"/invite/{TOKEN} and /api/join/{TOKEN}-2/start",
+                "/invite/<redacted> and /api/join/<redacted>/start",
+            ),
+            ("/invite/a%2Fb%20c/x", "/invite/<redacted>/x"),
+        ],
+        ids=[
+            "bare-path", "access-line", "full-url", "single-quotes", "double-quotes",
+            "parentheses", "fragment", "newline", "two-tokens", "percent-encoded",
+        ],
+    )
+    def test_every_token_segment_is_replaced(self, text: str, expected: str) -> None:
+        """
+        What it does: Redacts token segments found anywhere in a message.
+        Purpose: A token in a URL, a quoted path or a second path of the same line is
+        replaced; the text around it is kept.
+        """
+        result = redact_text(text)
+
+        assert result == expected
+        assert TOKEN not in result
+
+
+class TestRedactTextEdgeCases:
+    """Text that must come back unchanged, and repeated redaction."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "", "plain message", "/health", "/v1/messages",
+            "/invite", "/invite/", "/join/ next", "/invite//abc", "/invite?token=x",
+            "/invites/abc", "/joined/abc", "/api/invites/abc", "invite/abc",
+            "/Invite/abc", "/api/admin/members/5/invite HTTP/1.1",
+            "/static/invite.js", "/api/admin/accounts/owner-invite",
+        ],
+    )
+    def test_text_without_a_token_segment_is_unchanged(self, text: str) -> None:
+        """
+        What it does: Messages without a segment right after /invite/ or /join/.
+        Purpose: Only real token segments are replaced; lookalikes and empty segments stay.
+        """
+        assert redact_text(text) == text
+
+    def test_redaction_is_idempotent(self) -> None:
+        """
+        What it does: Redacts a message twice.
+        Purpose: The placeholder itself is never treated as a token.
+        """
+        once = redact_text(f"/invite/{TOKEN} /join/{TOKEN}")
+
+        assert redact_text(once) == once == "/invite/<redacted> /join/<redacted>"
+
+    def test_redact_path_still_redacts_only_at_the_start(self) -> None:
+        """
+        What it does: Runs redact_path on a path whose token prefix is not at the start.
+        Purpose: redact_path keeps its path-only contract; redact_text is the free-text form.
+        """
+        assert redact_path(f"/x/join/{TOKEN}") == f"/x/join/{TOKEN}"
+        assert redact_text(f"/x/join/{TOKEN}") == "/x/join/<redacted>"

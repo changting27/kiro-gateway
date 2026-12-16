@@ -1010,14 +1010,37 @@ class TestInterceptHandlerRedaction:
 
         assert len(lines) == 1
 
-    def test_other_loggers_are_untouched(self):
+    @pytest.mark.parametrize(
+        ("name", "msg", "args", "expected"),
+        [
+            ("uvicorn.error", "%s", ("/invite/tok-EXAMPLE-other",), "/invite/<redacted>"),
+            (
+                "uvicorn.error",
+                "Invalid HTTP request to %r",
+                ("/api/join/tok-EXAMPLE-other/start",),
+                "Invalid HTTP request to '/api/join/<redacted>/start'",
+            ),
+            (
+                "fastapi",
+                "redirect to https://gw.example.com/join/tok-EXAMPLE-other",
+                (),
+                "redirect to https://gw.example.com/join/<redacted>",
+            ),
+            ("uvicorn", "Started server process [%d]", (4242,), "Started server process [4242]"),
+        ],
+        ids=["uvicorn-error-arg", "repr-arg", "fastapi-literal", "no-token"],
+    )
+    def test_other_loggers_are_redacted(self, name, msg, args, expected):
         """
-        What it does: A uvicorn.error record whose arguments include a token path.
-        Purpose: Only uvicorn.access records are rewritten (the ruling's scope).
+        What it does: Records of other intercepted loggers, with a token path in an
+                      argument or in the message itself, and one without a token.
+        Purpose: Every intercepted record's formatted message is redacted, not only
+                 uvicorn.access lines; messages without a token are unchanged.
         """
-        lines = self._emit("uvicorn.error", "%s", ("/invite/tok-EXAMPLE-other",))
+        lines = self._emit(name, msg, args)
 
-        assert lines == ["/invite/tok-EXAMPLE-other"]
+        assert lines == [expected]
+        assert "tok-EXAMPLE-other" not in lines[0]
 
 
 # A fictional one-time token; source lines in tracebacks show only its name

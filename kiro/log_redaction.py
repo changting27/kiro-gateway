@@ -23,7 +23,9 @@ Redaction of one-time tokens in request paths before they reach a log sink.
 Invite and join links carry a one-time token as a path segment
 (/invite/<token>, /join/<token>, /api/invite/<token>, /api/join/<token>/...).
 Whoever reads a log line holding that path could use the token, so every
-place that logs a request path passes it through redact_path() first.
+place that logs a request path passes it through redact_path() first, and
+main's stdlib log interception passes every formatted message through
+redact_text().
 
 This module has no dependencies on the rest of the gateway, so any module
 (observability, main's log interception) can import it.
@@ -37,6 +39,12 @@ REDACTED = "<redacted>"
 # A token-carrying prefix at the start of the path, then the token segment
 # (up to the next "/", "?" or "#"). An empty segment is not a token.
 _TOKEN_PATH_RE = re.compile(r"^(/(?:api/)?(?:invite|join)/)[^/?#]+")
+
+# The same prefixes anywhere in a text (/api/invite/ contains /invite/). The
+# token segment also ends at whitespace, a quote, a bracket, "," or ";" (none
+# appear in a real token), so the text around a path is kept and REDACTED
+# itself is never matched again.
+_TOKEN_TEXT_RE = re.compile(r"(/(?:invite|join)/)[^/?#\s'\"<>()\[\]{},;]+")
 
 
 def redact_path(path: str) -> str:
@@ -55,3 +63,20 @@ def redact_path(path: str) -> str:
         The path with the token segment replaced by REDACTED.
     """
     return _TOKEN_PATH_RE.sub(lambda match: match.group(1) + REDACTED, path, count=1)
+
+
+def redact_text(text: str) -> str:
+    """
+    Replace every invite or join token segment found anywhere in a text.
+
+    Unlike redact_path, the prefix need not start the text: a full URL, a
+    quoted path in an error message, or a second path on the same line is
+    redacted too. Text without such a segment is returned unchanged.
+
+    Args:
+        text: A formatted log message.
+
+    Returns:
+        The text with each token segment replaced by REDACTED.
+    """
+    return _TOKEN_TEXT_RE.sub(lambda match: match.group(1) + REDACTED, text)
