@@ -9,6 +9,7 @@ import datetime
 import os
 import sqlite3
 import stat
+import time
 
 import pytest
 import pytest_asyncio
@@ -38,6 +39,26 @@ async def store(tmp_path):
     await opened.open()
     yield opened
     await opened.close()
+
+
+class _FailingBackup:
+    """Stands in for the store connection; its backup fails after the first page."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def backup(self, target: sqlite3.Connection) -> None:
+        """Copy one page, then fail like a full disk."""
+
+        def fail(status: int, remaining: int, total: int) -> None:
+            raise sqlite3.OperationalError("disk I/O error (test)")
+
+        self._conn.backup(target, pages=1, progress=fail)
+
+
+def _refuse_replace(src: object, dst: object) -> None:
+    """os.replace stand-in that fails like a full or read-only disk."""
+    raise OSError("cannot move the snapshot into place (test)")
 
 
 class TestPlatformStoreSuccess:
@@ -176,6 +197,54 @@ class TestPlatformStoreSuccess:
         assert (snap_dir / "notes.txt").read_text() == "keep me"
         assert [p.name for p in snap_dir.glob("platform-*.db")] == ["platform-20261203.db"]
 
+    async def test_snapshot_replaces_stale_partial_file_of_the_same_day(
+        self, store, tmp_path
+    ) -> None:
+        """
+        What it does: Leaves a garbage platform-20261201.db.tmp (a crash mid-backup),
+            then snapshots that day.
+        Purpose: The stale partial file is overwritten, the snapshot is a readable
+            copy, and no .tmp file remains.
+        """
+        await store.run(lambda c: c.execute("INSERT INTO settings VALUES ('a', 'b')"))
+        snap_dir = tmp_path / "snaps"
+        snap_dir.mkdir()
+        (snap_dir / "platform-20261201.db.tmp").write_bytes(b"not a database")
+
+        path = await store.snapshot(snap_dir, 7, datetime.date(2026, 12, 1))
+
+        assert path == snap_dir / "platform-20261201.db"
+        copy = sqlite3.connect(str(path))
+        try:
+            assert copy.execute("SELECT value FROM settings").fetchone()[0] == "b"
+        finally:
+            copy.close()
+        assert sorted(p.name for p in snap_dir.iterdir()) == ["platform-20261201.db"]
+
+    async def test_prune_removes_only_stale_partial_files(self, store, tmp_path) -> None:
+        """
+        What it does: Puts a two-day-old .tmp, a fresh .tmp and an old unrelated
+            .tmp in the snapshot dir, then snapshots with keep=1.
+        Purpose: Partial files never count as snapshots; only platform-YYYYMMDD.db.tmp
+            files older than one day are deleted.
+        """
+        snap_dir = tmp_path / "snaps"
+        snap_dir.mkdir()
+        stale = snap_dir / "platform-20261120.db.tmp"
+        fresh = snap_dir / "platform-20261130.db.tmp"
+        unrelated = snap_dir / "notes.tmp"
+        for path in (stale, fresh, unrelated):
+            path.write_bytes(b"partial")
+        two_days_ago = time.time() - 2 * 86400
+        os.utime(stale, (two_days_ago, two_days_ago))
+        os.utime(unrelated, (two_days_ago, two_days_ago))
+
+        await store.snapshot(snap_dir, 1, datetime.date(2026, 12, 1))
+
+        assert sorted(p.name for p in snap_dir.iterdir()) == [
+            "notes.tmp", "platform-20261130.db.tmp", "platform-20261201.db",
+        ]
+
 
 class TestPlatformStoreErrors:
     """Failure paths."""
@@ -234,6 +303,41 @@ class TestPlatformStoreErrors:
         finally:
             await healthy.close()
         assert _TABLES <= names
+
+    @pytest.mark.parametrize("failure", ["backup", "replace"])
+    async def test_failed_snapshot_leaves_no_file_and_the_day_can_be_retried(
+        self, store, tmp_path, monkeypatch, failure
+    ) -> None:
+        """
+        What it does: Fails a snapshot mid-backup (sqlite3.Error after one page) or
+            when moving it into place (OSError), then snapshots the same day again.
+        Purpose: A failure leaves neither a truncated .db nor a .tmp, so the retry
+            writes a readable snapshot instead of skipping the day.
+        """
+        from kiro.platform import store as store_module
+
+        await store.run(lambda c: c.execute("INSERT INTO settings VALUES ('a', 'b')"))
+        snap_dir = tmp_path / "snaps"
+        day = datetime.date(2026, 12, 1)
+        real_conn = store._conn
+        with monkeypatch.context() as patch:
+            if failure == "backup":
+                patch.setattr(store, "_conn", _FailingBackup(real_conn))
+                expected = sqlite3.OperationalError
+            else:
+                patch.setattr(store_module.os, "replace", _refuse_replace)
+                expected = OSError
+            with pytest.raises(expected, match="test"):
+                await store.snapshot(snap_dir, 7, day)
+
+        assert list(snap_dir.iterdir()) == []
+        path = await store.snapshot(snap_dir, 7, day)
+        assert path == snap_dir / "platform-20261201.db"
+        copy = sqlite3.connect(str(path))
+        try:
+            assert copy.execute("SELECT value FROM settings").fetchone()[0] == "b"
+        finally:
+            copy.close()
 
     async def test_run_rolls_back_on_exception(self, store) -> None:
         """

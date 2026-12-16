@@ -29,6 +29,7 @@ import datetime
 import os
 import re
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple, TypeVar
@@ -40,6 +41,11 @@ T = TypeVar("T")
 SCHEMA_VERSION = 1
 
 _SNAPSHOT_RE = re.compile(r"^platform-\d{8}\.db$")
+# A snapshot being written; it is renamed to platform-YYYYMMDD.db when complete
+_PARTIAL_RE = re.compile(r"^platform-\d{8}\.db\.tmp$")
+_PARTIAL_SUFFIX = ".tmp"
+# A partial file older than this is left over from a crash and is deleted
+STALE_PARTIAL_SECONDS = 86400
 
 _SCHEMA_V1 = """
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -225,6 +231,12 @@ class PlatformStore:
         """
         Write a consistent copy of the database and prune old copies.
 
+        The copy is written to platform-YYYYMMDD.db.tmp and renamed into
+        place only when complete, so a failed or interrupted backup never
+        leaves a truncated platform-YYYYMMDD.db that would skip the day's
+        retry. A failure removes the partial file; one left by a crash is
+        overwritten by the next try or pruned once it is a day old.
+
         Args:
             snapshot_dir: Directory for platform-YYYYMMDD.db files.
             keep: Number of newest snapshots to keep; 0 disables snapshots.
@@ -237,6 +249,7 @@ class PlatformStore:
         Raises:
             PlatformStoreError: If the store is not open.
             OSError: If the directory or file cannot be written.
+            sqlite3.Error: If SQLite cannot write the copy.
         """
         if keep <= 0:
             return None
@@ -250,32 +263,71 @@ class PlatformStore:
             os.chmod(target.parent, 0o700)
             if target.exists():
                 return None
-            copy = sqlite3.connect(str(target))
+            partial = target.with_name(target.name + _PARTIAL_SUFFIX)
+            moved = False
             try:
-                conn.backup(copy)
+                # A crash on an earlier try of this day can leave a partial file
+                partial.unlink(missing_ok=True)
+                copy = sqlite3.connect(str(partial))
+                try:
+                    conn.backup(copy)
+                finally:
+                    copy.close()
+                os.chmod(partial, 0o600)
+                os.replace(partial, target)
+                moved = True
             finally:
-                copy.close()
-            os.chmod(target, 0o600)
+                if not moved:
+                    self._discard_partial(partial)
             self._prune(target.parent, keep)
             return target
 
         return await self._call(job)
 
     @staticmethod
+    def _discard_partial(partial: Path) -> None:
+        """
+        Remove the partial file of a snapshot that failed.
+
+        A file that cannot be removed is only logged: the snapshot error is
+        the one that propagates, and the next try overwrites the file.
+
+        Args:
+            partial: The platform-YYYYMMDD.db.tmp file.
+        """
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(f"Could not remove the partial snapshot {partial.name}: {exc}")
+
+    @staticmethod
     def _prune(snapshot_dir: Path, keep: int) -> None:
         """
-        Delete all but the newest snapshots; other files are left alone.
+        Delete all but the newest snapshots and partial files older than
+        STALE_PARTIAL_SECONDS; other files are left alone.
+
+        Partial files never count as snapshots.
 
         Args:
             snapshot_dir: Directory holding snapshots.
             keep: Number of newest snapshots to keep.
         """
-        snapshots: List[Path] = sorted(
-            p for p in snapshot_dir.iterdir() if _SNAPSHOT_RE.match(p.name)
-        )
+        snapshots: List[Path] = []
+        partials: List[Path] = []
+        for path in snapshot_dir.iterdir():
+            if _SNAPSHOT_RE.match(path.name):
+                snapshots.append(path)
+            elif _PARTIAL_RE.match(path.name):
+                partials.append(path)
+        snapshots.sort()
         for old in snapshots[: max(0, len(snapshots) - keep)]:
             old.unlink()
             logger.debug(f"Removed old platform snapshot {old.name}")
+        cutoff = time.time() - STALE_PARTIAL_SECONDS
+        for partial in partials:
+            if partial.stat().st_mtime < cutoff:
+                partial.unlink()
+                logger.debug(f"Removed stale partial platform snapshot {partial.name}")
 
     async def close(self) -> None:
         """
