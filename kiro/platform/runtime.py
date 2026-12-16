@@ -507,8 +507,9 @@ async def start_platform(
         m.role == "admin" for m in runtime.members.list_members()
     ):
         logger.warning(
-            "PROXY_API_KEY does not resolve to a member key; clients still using it "
-            "will get 401. Issue member keys or re-import the key."
+            "PROXY_API_KEY does not resolve to a member key, so clients using it will get "
+            "401. Get the admin member a new key (re-invite it on the Members page and open "
+            "the link, or reset the key on its usage page) and update those clients."
         )
     logger.info("Platform runtime started")
     return runtime

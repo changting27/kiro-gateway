@@ -2,7 +2,11 @@
 
 """Tests for kiro.platform.api_auth: the key check shared by both API surfaces."""
 
+import dataclasses
+from typing import List
+
 import pytest
+from loguru import logger
 
 import kiro.config
 from kiro.platform.active import get_active_runtime, set_active_runtime
@@ -13,6 +17,8 @@ from kiro.platform.api_auth import (
     current_api_caller,
     set_api_caller,
 )
+from kiro.platform.runtime import PlatformRuntime, start_platform
+from kiro.platform.settings import PlatformSettings
 
 
 class TestBearerToken:
@@ -72,6 +78,20 @@ class TestPlatformOff:
         assert authenticate_api_key(long_key) == ApiCaller(member=None, key_id=None)
         assert authenticate_api_key(long_key[:-1] + "x") is None
 
+    def test_platform_off_empty_proxy_key_rejects_empty_bearer(self, monkeypatch) -> None:
+        """
+        What it does: PROXY_API_KEY="" with the platform off; the client sends "Bearer "
+        (an empty key) or no key.
+        Purpose: Documented upgrade note: an empty key used to match an empty
+        PROXY_API_KEY and now gets 401.
+        """
+        monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", False)
+        monkeypatch.setattr(kiro.config, "PROXY_API_KEY", "")
+
+        assert authenticate_api_key(bearer_token("Bearer ")) is None
+        assert authenticate_api_key("") is None
+        assert authenticate_api_key(None) is None
+
 class TestPlatformOn:
     """The member-key path."""
 
@@ -123,6 +143,61 @@ class TestPlatformOn:
         """
         caller = authenticate_api_key(platform_runtime.settings.proxy_api_key)
         assert caller is not None and caller.member.role == "admin"
+
+
+class TestStaleProxyKeyWarning:
+    """start_platform() warns when PROXY_API_KEY no longer resolves to a member key."""
+
+    @pytest.mark.asyncio
+    async def test_warning_names_a_fix_that_exists(self, tmp_path) -> None:
+        """
+        What it does: Creates the admin member with one PROXY_API_KEY, then starts the
+        platform with another (as after changing .env).
+        Purpose: One WARNING says clients using PROXY_API_KEY get 401 and how to get the
+        admin member a new key with what the pages offer (re-invite on the Members page,
+        or reset on its usage page); it never suggests re-importing the key, and never
+        prints either key.
+        """
+        old = PlatformSettings.for_tests(tmp_path / "platform")
+        first = await PlatformRuntime.create(old)
+        await first.close()
+        new = dataclasses.replace(old, proxy_api_key="changed-proxy-key-EXAMPLE-0002")
+        messages: List[str] = []
+        sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+        runtime = None
+        try:
+            runtime = await start_platform(new)
+        finally:
+            logger.remove(sink_id)
+            set_active_runtime(None)
+            if runtime is not None:
+                await runtime.close()
+
+        (warning,) = [m for m in messages if "PROXY_API_KEY" in m]
+        assert "401" in warning
+        assert "Members page" in warning and "re-invite" in warning
+        assert "reset" in warning
+        assert "re-import" not in warning
+        assert old.proxy_api_key not in warning and new.proxy_api_key not in warning
+
+    @pytest.mark.asyncio
+    async def test_no_warning_while_the_proxy_key_resolves(self, tmp_path) -> None:
+        """What it does: A restart with the same PROXY_API_KEY logs no stale-key warning."""
+        settings = PlatformSettings.for_tests(tmp_path / "platform")
+        first = await PlatformRuntime.create(settings)
+        await first.close()
+        messages: List[str] = []
+        sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+        runtime = None
+        try:
+            runtime = await start_platform(settings)
+        finally:
+            logger.remove(sink_id)
+            set_active_runtime(None)
+            if runtime is not None:
+                await runtime.close()
+
+        assert not any("PROXY_API_KEY" in m for m in messages)
 
 
 class TestCallerContext:

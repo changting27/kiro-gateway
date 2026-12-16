@@ -480,6 +480,8 @@ Debug logging writes request bodies to disk, so in team mode it is off on every 
 ### Upgrade Notes
 
 - The default `PLATFORM_DEFAULT_CONCURRENCY` is now `24` (it was `3`), and a new install creates the admin member with a limit of 64. Members that already exist keep their limit, including an admin member created with `3` by an earlier version. Raise it on the Members page.
+- With the platform off and `PROXY_API_KEY=""`, the header `Authorization: Bearer ` (an empty key) used to be accepted. It now gets 401. Set a non-empty `PROXY_API_KEY` and send it from your clients.
+- If you change `PROXY_API_KEY` after the platform has started once, the old value stays the admin member's key and clients using the new value get 401 (a startup WARNING says so). Re-invite the admin member on the Members page and open the link to get a new key, then update those clients.
 
 ### Where Data Lives
 
