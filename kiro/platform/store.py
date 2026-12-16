@@ -38,7 +38,7 @@ from typing import Callable, List, Optional, Sequence, Tuple, TypeVar
 from loguru import logger
 
 # Re-exported: wait_done moved to kiro.async_utils; kiro.platform.store.wait_done keeps working
-from kiro.async_utils import wait_done
+from kiro.async_utils import wait_done as wait_done
 
 T = TypeVar("T")
 
