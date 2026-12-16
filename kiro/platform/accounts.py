@@ -1106,7 +1106,8 @@ class AccountRegistry:
             The new record (uninitialized if initialization failed).
 
         Raises:
-            PlatformInputError: For the first failed check or an invalid name.
+            PlatformInputError: For the first failed check, an invalid name, a
+                ``~user`` that cannot be expanded, or a file that cannot be read.
         """
         if not isinstance(path, str) or not path.strip() or len(path) > MAX_PATH_LENGTH:
             raise PlatformInputError(f"Enter a database file path (at most {MAX_PATH_LENGTH} characters)")
