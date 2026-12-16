@@ -1441,6 +1441,60 @@ class TestInvites:
         assert browser.get("/api/session").json()["member"]["id"] == bob.id
         _assert_error(stale.get("/api/session"), 401, "login_required")
 
+    @pytest.mark.parametrize("outcome", ["refused", "raised"])
+    def test_failed_redeem_keeps_the_previous_session(self, env, outcome) -> None:
+        """
+        What it does: A browser signed in as Alice redeems Bob's valid invite while the
+                      consume step returns None (used meanwhile) or raises.
+        Purpose: The browser stays signed in as Alice with the same cookie and CSRF
+                 token; only the session made for the redeem is removed.
+        """
+        _, alice_key = env.member("Alice")
+        bob, _ = env.member("Bob")
+        token = env.invite("member", bob.id)
+        browser = env.member_browser(alice_key)
+        cookie = dict(browser.client.cookies)
+        before = self._session_count(env)
+        effect: Any = None if outcome == "refused" else sqlite3.OperationalError("locked (test)")
+        consume = AsyncMock(return_value=None, side_effect=effect)
+
+        with patch("kiro.platform.routes_member.redeem_member_invite", consume):
+            if outcome == "refused":
+                response = browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+                _assert_error(response, 410, "invite_invalid")
+            else:
+                with pytest.raises(sqlite3.OperationalError):
+                    browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+
+        session = browser.get("/api/session")
+        assert session.status_code == 200, session.text
+        assert session.json()["member"]["name"] == "Alice"
+        assert session.json()["csrf_token"] == browser.csrf
+        assert dict(browser.client.cookies) == cookie
+        assert self._session_count(env) == before
+
+    def test_previous_session_revoke_failure_still_returns_the_key(self, env) -> None:
+        """
+        What it does: A signed-in browser redeems an invite while ending its previous
+                      session fails in the store.
+        Purpose: The key is already issued, so the response still carries it and the
+                 new session; the failure is logged, not raised.
+        """
+        _, alice_key = env.member("Alice")
+        bob, _ = env.member("Bob")
+        token = env.invite("member", bob.id)
+        browser = env.member_browser(alice_key)
+        failure = sqlite3.OperationalError("disk I/O error (test)")
+
+        with patch.object(env.runtime.sessions, "revoke", side_effect=failure), \
+                _capture_logs() as messages:
+            redeemed = browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+
+        assert redeemed.status_code == 200, redeemed.text
+        assert redeemed.json()["key"].startswith("sk-kg-")
+        assert browser.get("/api/session").json()["member"]["id"] == bob.id
+        assert any("previous web session" in message for message in messages)
+
     @pytest.mark.parametrize(
         "token", ["x" * 300, "%E2%9C%93" * 3, "a%20b", "%00", "a.b"],
         ids=["oversized", "non-ascii", "space", "nul", "dot"],

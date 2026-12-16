@@ -26,7 +26,8 @@ session for a browser.
 """
 
 import contextlib
-from typing import Any, Dict, Iterator, Optional
+import sqlite3
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from fastapi import Request, Response
 from loguru import logger
@@ -37,6 +38,7 @@ from kiro.platform.device_auth import DeviceFlowManager
 from kiro.platform.errors import PlatformInputError
 from kiro.platform.members import Member
 from kiro.platform.runtime import PlatformRuntime
+from kiro.platform.store import PlatformStoreError
 from kiro.platform.sessions import (
     PlatformApiError,
     WebSession,
@@ -160,6 +162,61 @@ async def start_session(
     raw_id, session = await runtime.sessions.create(member_id=member_id, is_admin=is_admin)
     set_session_cookie(response, raw_id, secure=secure)
     return session
+
+
+async def open_session(
+    request: Request,
+    response: Response,
+    runtime: PlatformRuntime,
+    *,
+    member_id: int,
+) -> Tuple[WebSession, Optional[str]]:
+    """
+    Create a member session and set its cookie, keeping the browser's
+    previous session for now.
+
+    For a sign-in that can still fail after the session exists (an invite
+    redeem): on failure the caller revokes only the new session, and the
+    previous one keeps working; on success it ends the previous one with
+    end_previous_session.
+
+    Args:
+        request: The request that signs the browser in.
+        response: The response that receives the cookie.
+        runtime: The platform runtime.
+        member_id: The member.
+
+    Returns:
+        (the new session, the previous raw session id from the cookie, or None).
+    """
+    secure = is_secure_request(request, runtime.settings)
+    previous = request.cookies.get(cookie_name(secure)) or None
+    raw_id, session = await runtime.sessions.create(member_id=member_id, is_admin=False)
+    set_session_cookie(response, raw_id, secure=secure)
+    return session, previous
+
+
+async def end_previous_session(runtime: PlatformRuntime, previous: Optional[str]) -> None:
+    """
+    End the session a browser had before open_session replaced its cookie.
+
+    Runs after the sign-in succeeded, so a store failure is logged and not
+    raised: the browser already holds the new cookie, and the old session
+    is no longer reachable from it (it expires when idle).
+
+    Args:
+        runtime: The platform runtime.
+        previous: The previous raw session id, or None.
+    """
+    if not previous:
+        return
+    try:
+        await runtime.sessions.revoke(previous)
+    except (sqlite3.Error, PlatformStoreError) as exc:
+        logger.warning(
+            f"Could not end the browser's previous web session ({type(exc).__name__}); "
+            "it ends when idle"
+        )
 
 
 def member_view(member: Member) -> Dict[str, Any]:

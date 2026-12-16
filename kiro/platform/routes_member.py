@@ -64,9 +64,10 @@ from kiro.platform.route_helpers import (
     check_throttle,
     device_flows_of,
     input_errors,
+    end_previous_session,
     member_view,
+    open_session,
     registry_of,
-    start_session,
 )
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
@@ -720,9 +721,12 @@ async def redeem_invite(
 
     The session (for the member peek found) is created before that
     transaction, so a session-store failure consumes nothing, and once the
-    key exists nothing can fail before it is returned. When the redeem then
-    fails (the invite was used or its member disabled meanwhile, or the
-    store raised), that session is revoked; its cookie is never sent.
+    key exists nothing can fail before it is returned. The browser's
+    previous session is ended only after the redeem succeeded (a failure to
+    end it is logged). When the redeem fails (the invite was used or its
+    member disabled meanwhile, or the store raised), only the new session
+    is revoked: its cookie is never sent, and the previous session keeps
+    working.
 
     Args:
         token: Invite token from the link (never logged).
@@ -745,7 +749,7 @@ async def redeem_invite(
     if invite is None or invited is None or problem is not None:
         logger.warning(f"Refused to redeem {problem} from {ip}")
         raise _invite_invalid()
-    session = await start_session(request, response, runtime, member_id=invited.id, is_admin=False)
+    session, previous = await open_session(request, response, runtime, member_id=invited.id)
     result: Optional[Tuple[Member, str]] = None
     try:
         result = await redeem_member_invite(runtime.invites, runtime.members, token)
@@ -759,6 +763,7 @@ async def redeem_invite(
         )
         raise _invite_invalid()
     runtime.throttle.forget_failure(ip, THROTTLE_MEMBER, counted_at)
+    await end_previous_session(runtime, previous)
     member, key = result
     logger.info(f"Member '{member.name}' redeemed invite {invite.id} from {ip}")
     return {"key": key, "member": member_view(member), "csrf_token": session.csrf_token}
