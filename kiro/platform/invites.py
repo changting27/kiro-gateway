@@ -190,21 +190,42 @@ class InviteService:
         Returns:
             The invite, or None if it was not consumable.
         """
+        if _safe_hash(token) is None:
+            return None
+        now = self._clock()
+        return await self._store.run(lambda conn: self.claim_in(conn, token, kind, now))
+
+    @staticmethod
+    def claim_in(
+        conn: sqlite3.Connection, token: str, kind: str, now: float
+    ) -> Optional[Invite]:
+        """
+        Use an invite exactly once, inside the caller's transaction.
+
+        The invite is marked used in that transaction, so it stays usable when
+        the transaction rolls back (for example when a later step refuses).
+
+        Args:
+            conn: Connection inside a PlatformStore.run callback.
+            token: Untrusted plaintext token.
+            kind: Expected kind.
+            now: Current time; the invite must expire after it.
+
+        Returns:
+            The invite, or None if the token is malformed, unknown, used,
+            expired or of another kind.
+        """
         token_hash = _safe_hash(token)
         if token_hash is None:
             return None
-        now = self._clock()
-
-        def write(conn: sqlite3.Connection) -> Optional[Invite]:
-            invite = self._select(conn, token_hash, kind, now)
-            cursor = conn.execute(
-                "UPDATE invites SET used_at = ? WHERE token_hash = ? AND kind = ? "
-                "AND used_at IS NULL AND expires_at > ?",
-                (now, token_hash, kind, now),
-            )
-            return invite if cursor.rowcount == 1 else None
-
-        return await self._store.run(write)
+        invite = InviteService._select(conn, token_hash, kind, now)
+        if invite is None:
+            return None
+        cursor = conn.execute(
+            "UPDATE invites SET used_at = ? WHERE id = ? AND used_at IS NULL",
+            (now, invite.id),
+        )
+        return invite if cursor.rowcount == 1 else None
 
     @staticmethod
     def _select(
@@ -236,9 +257,9 @@ async def redeem_member_invite(
     """
     Redeem a member invite: consume it and issue the member's key atomically.
 
-    Selecting the invite, checking the member on the DB row, marking the
-    invite used and issuing the key happen in one transaction. An invite for
-    a disabled or missing member stays unused.
+    Claiming the invite, checking the member on the DB row and issuing the
+    key happen in one transaction. The claim of an invite for a disabled or
+    missing member is rolled back, so the invite stays unused.
 
     Args:
         invites: Invite service.
@@ -249,25 +270,9 @@ async def redeem_member_invite(
         (member, plaintext key), or None if the invite is not consumable or
         the member is missing or disabled.
     """
-    token_hash = _safe_hash(token)
-    if token_hash is None:
-        return None
-    now = invites._clock()
 
-    def claim(conn: sqlite3.Connection) -> Optional[int]:
-        invite = InviteService._select(conn, token_hash, "member", now)
-        if invite is None:
-            return None
-        member = conn.execute(
-            "SELECT disabled_at FROM members WHERE id = ?", (invite.target_member_id,)
-        ).fetchone()
-        if member is None or member[0] is not None:
-            return None
-        cursor = conn.execute(
-            "UPDATE invites SET used_at = ? WHERE token_hash = ? AND kind = 'member' "
-            "AND used_at IS NULL AND expires_at > ?",
-            (now, token_hash, now),
-        )
-        return invite.target_member_id if cursor.rowcount == 1 else None
+    def claim(conn: sqlite3.Connection, now: float) -> Optional[int]:
+        invite = invites.claim_in(conn, token, "member", now)
+        return invite.target_member_id if invite is not None else None
 
     return await members.issue_key_after(claim)

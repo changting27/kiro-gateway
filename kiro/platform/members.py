@@ -66,10 +66,6 @@ class Unset:
 UNSET = Unset()
 
 
-class _Rollback(Exception):
-    """Internal signal that a transaction must be abandoned without an error."""
-
-
 @dataclass(frozen=True)
 class Member:
     """A team member; allowance_credits None means unlimited."""
@@ -702,17 +698,19 @@ class MemberService:
         await self._install_key(member_id, plaintext, actor)
 
     async def issue_key_after(
-        self, claim: Callable[[sqlite3.Connection], Optional[int]]
+        self, claim: Callable[[sqlite3.Connection, float], Optional[int]]
     ) -> Optional[Tuple[Member, str]]:
         """
         Claim something and issue a key for the resulting member in one transaction.
 
         If the claim returns None, nothing is written. If the member is
-        missing or disabled, the transaction rolls back, so whatever the claim
-        consumed (such as an invite) stays unused.
+        missing or disabled (checked on the DB row by _store_key), the
+        transaction rolls back, so whatever the claim consumed (such as an
+        invite) stays unused.
 
         Args:
-            claim: Runs inside the transaction; returns the member id, or None.
+            claim: Runs inside the transaction with the connection and the
+                current time; returns the member id, or None.
 
         Returns:
             (member, plaintext key), or None if the claim failed or the member
@@ -723,22 +721,21 @@ class MemberService:
         now = self._clock()
 
         def write(conn: sqlite3.Connection) -> Optional[Tuple[Member, KeyInfo]]:
-            member_id = claim(conn)
+            member_id = claim(conn, now)
             if member_id is None:
                 return None
-            row = conn.execute(
-                f"SELECT {_MEMBER_COLS} FROM members WHERE id = ?", (member_id,)
-            ).fetchone()
-            if row is None or row[6] is not None:
-                raise _Rollback()
             info = self._store_key(
                 conn, member_id, key_hash, key[-4:], now, f"member:{member_id}"
             )
+            row = conn.execute(
+                f"SELECT {_MEMBER_COLS} FROM members WHERE id = ?", (member_id,)
+            ).fetchone()
             return _member_from_row(row), info
 
         try:
             result = await self._store.run(write)
-        except _Rollback:
+        except PlatformInputError as exc:
+            logger.debug(f"No key issued after the claim: {exc}")
             return None
         if result is None:
             return None

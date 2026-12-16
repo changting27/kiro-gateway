@@ -241,3 +241,90 @@ async def test_create_returns_token_and_stored_expiry(setup) -> None:
     assert created.expires_at == now[0] + INVITE_TTL_SECONDS
     stored = await invites.peek(created.token, "member")
     assert stored is not None and stored.expires_at == created.expires_at
+
+
+async def test_claim_in_uses_an_invite_once_inside_a_transaction(setup, store) -> None:
+    """
+    What it does: Claims a member invite with claim_in inside store.run, twice.
+    Purpose: The first claim returns the invite and marks it used in that
+    transaction; the second returns None.
+    """
+    now, invites, _, member = setup
+    token = (await invites.create("member", member.id, actor="admin")).token
+
+    first = await store.run(lambda conn: InviteService.claim_in(conn, token, "member", now[0]))
+    second = await store.run(lambda conn: InviteService.claim_in(conn, token, "member", now[0]))
+
+    assert first is not None and first.target_member_id == member.id
+    assert second is None
+    assert await invites.peek(token, "member") is None
+
+
+async def test_claim_in_rolls_back_with_its_transaction(setup, store) -> None:
+    """
+    What it does: Claims an invite with claim_in, then raises in the same callback.
+    Purpose: The claim is part of the caller's transaction, so the invite stays usable.
+    """
+    now, invites, _, member = setup
+    token = (await invites.create("member", member.id, actor="admin")).token
+
+    def claim_then_fail(conn: sqlite3.Connection) -> None:
+        assert InviteService.claim_in(conn, token, "member", now[0]) is not None
+        raise RuntimeError("later step failed (test)")
+
+    with pytest.raises(RuntimeError, match="test"):
+        await store.run(claim_then_fail)
+
+    assert await invites.peek(token, "member") is not None
+
+
+@pytest.mark.parametrize("case", ["kind", "expired", "unknown", "malformed"])
+async def test_claim_in_refuses_invalid_invites(setup, store, case) -> None:
+    """
+    What it does: Claims with the wrong kind, after expiry, with an unknown token
+        and with a malformed token.
+    Purpose: None every time, and a valid invite is not used up by the attempt.
+    """
+    now, invites, _, member = setup
+    token = (await invites.create("member", member.id, actor="admin")).token
+    kind, at, presented = "member", now[0], token
+    if case == "kind":
+        kind = "account"
+    elif case == "expired":
+        at = now[0] + INVITE_TTL_SECONDS
+    elif case == "unknown":
+        presented = "unknown-token-EXAMPLE"
+    else:
+        presented = "\ud800"
+
+    result = await store.run(lambda conn: InviteService.claim_in(conn, presented, kind, at))
+
+    assert result is None
+    assert await invites.peek(token, "member") is not None
+
+
+async def test_issue_key_after_rolls_back_the_claim_for_a_disabled_member(setup, store) -> None:
+    """
+    What it does: Runs issue_key_after with a claim that writes a settings row and
+        returns a disabled member, then an unknown member.
+    Purpose: None, no key, and the claim's write is rolled back both times.
+    """
+    _, _, members, member = setup
+    await members.set_disabled(member.id, True, actor="admin")
+
+    def claim_for(member_id: int):
+        def claim(conn: sqlite3.Connection, now: float) -> int:
+            conn.execute("INSERT INTO settings (key, value) VALUES ('claimed', 'yes')")
+            return member_id
+
+        return claim
+
+    assert await members.issue_key_after(claim_for(member.id)) is None
+    assert await members.issue_key_after(claim_for(999)) is None
+    assert await _active_keys(store, member.id) == 0
+    rows = await store.run(
+        lambda conn: conn.execute(
+            "SELECT COUNT(*) FROM settings WHERE key = 'claimed'"
+        ).fetchone()[0]
+    )
+    assert rows == 0
