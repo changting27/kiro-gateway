@@ -41,10 +41,11 @@ REDACTED = "<redacted>"
 _TOKEN_PATH_RE = re.compile(r"^(/(?:api/)?(?:invite|join)/)[^/?#]+")
 
 # In free text, a gateway path starts where the text starts, after one of
-# these characters, or right after scheme://host. Any other character before
-# the prefix (a letter, a digit, "/", ".") puts it inside a longer path such
-# as /srv/app/join/views.py, which is left alone.
-_TEXT_PATH_START = r"(?<![^\s'\"`(\[{<=,;])"
+# these characters (":" as in "Location:/join/<token>"), or right after
+# scheme://host. Any other character before the prefix (a letter, a digit,
+# "/", ".") puts it inside a longer path such as /srv/app/join/views.py,
+# which is left alone.
+_TEXT_PATH_START = r"(?<![^\s'\"`(\[{<=,;:])"
 # scheme://host, plain or percent-encoded (https%3A%2F%2Fhost). The scheme
 # must start a word, so a long run of letters is scanned once, not once per
 # position (which would make the search quadratic).

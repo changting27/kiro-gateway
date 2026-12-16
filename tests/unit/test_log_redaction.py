@@ -128,6 +128,30 @@ class TestRedactTextSuccess:
         assert result == expected
         assert TOKEN not in result
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (f"Location:/join/{TOKEN}", "Location:/join/<redacted>"),
+            (f"x:/join/{TOKEN}", "x:/join/<redacted>"),
+            (f"redirect to:/api/invite/{TOKEN}/start", "redirect to:/api/invite/<redacted>/start"),
+            (f"next:%2Fjoin%2F{TOKEN}", "next:%2Fjoin%2F<redacted>"),
+            (f"http://gw.example.com:8000/join/{TOKEN}", "http://gw.example.com:8000/join/<redacted>"),
+        ],
+        ids=["header", "single-letter", "api-with-rest", "encoded", "url-with-port"],
+    )
+    def test_path_glued_to_a_colon_is_replaced(self, text: str, expected: str) -> None:
+        """
+        What it does: Redacts a gateway path written right after a colon, as in a
+                      "Location:/join/<token>" header dump.
+        Purpose: A colon starts a path like whitespace does; a URL with a port still
+                 redacts through its scheme://host prefix.
+        """
+        result = redact_text(text)
+
+        assert result == expected
+        assert TOKEN not in result
+        assert redact_text(result) == result
+
 
 class TestRedactTextEdgeCases:
     """Text that must come back unchanged, and repeated redaction."""
@@ -184,8 +208,31 @@ class TestRedactTextEdgeCases:
         What it does: Texts where /invite/ or /join/ (plain or encoded) sits inside a
                       longer path, such as a source file in a traceback line.
         Purpose: Only the gateway's own routes are redacted: the prefix must start a path
-                 (text start, whitespace, a quote, a bracket, "=", "," or ";" before it)
+                 (text start, whitespace, a quote, a bracket, "=", ",", ";" or ":" before it)
                  or follow scheme://host.
+        """
+        assert redact_text(text) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "C:/srv/app/join/views.py",
+            f"x:/srv/join/{TOKEN}",
+            f"gw.example.com:8000/app/join/{TOKEN}",
+            f"x://join/{TOKEN}",
+            f"Location:%2Fsrv%2Fjoin%2F{TOKEN}",
+        ],
+        ids=[
+            "drive-file-path", "colon-nested-path", "host-port-subpath",
+            "authority-named-join", "colon-encoded-nested-path",
+        ],
+    )
+    def test_prefix_inside_a_longer_path_after_a_colon_is_unchanged(self, text: str) -> None:
+        """
+        What it does: Texts with a colon before a longer path that holds /join/ or
+                      /invite/ further in.
+        Purpose: A colon only starts a gateway path when the prefix follows it directly,
+                 so file paths and nested paths after a colon stay untouched.
         """
         assert redact_text(text) == text
 
@@ -236,8 +283,14 @@ class TestRedactTextEncoded:
 
     @pytest.mark.parametrize(
         "text",
-        ["a" * 50000, "a" * 25000 + "://" + "b" * 25000, "%2F" * 17000, " /invite/" * 6000],
-        ids=["long-word", "long-url", "encoded-slashes", "many-empty-prefixes"],
+        [
+            "a" * 50000, "a" * 25000 + "://" + "b" * 25000, "%2F" * 17000, " /invite/" * 6000,
+            "x:" * 25000, ":/invite/ " * 5000,
+        ],
+        ids=[
+            "long-word", "long-url", "encoded-slashes", "many-empty-prefixes",
+            "many-colons", "many-colon-empty-prefixes",
+        ],
     )
     def test_long_messages_are_scanned_in_linear_time(self, text: str) -> None:
         """
