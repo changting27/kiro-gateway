@@ -1019,3 +1019,43 @@ class TestHelpers:
         assert verify_admin_secret("секрет-администратора", settings) is False
         assert verify_admin_secret("\ud800", settings) is False
         assert verify_admin_secret("пароль-администратора", unicode) is True
+
+    def test_route_label_is_shared_and_dependency_free(self) -> None:
+        """
+        What it does: Compares the route_label used by sessions and kiro.exceptions,
+                      and lists the imports of kiro.platform.labels.
+        Purpose: One label function exists, and its module imports nothing from the
+                 gateway, so kiro.exceptions cannot pull the platform into an import cycle.
+        """
+        import kiro.exceptions as exceptions_module
+        from kiro.platform import labels
+
+        tree = ast.parse(Path(labels.__file__).read_text(encoding="utf-8"))
+        imported = [
+            node.module if isinstance(node, ast.ImportFrom) else alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        ]
+
+        assert sessions_module.route_label is labels.route_label
+        assert exceptions_module.route_label is labels.route_label
+        assert imported and not [name for name in imported if name.split(".")[0] == "kiro"]
+
+    def test_route_label_uses_the_template_not_the_path(self) -> None:
+        """
+        What it does: Labels a request with a matched route and one without.
+        Purpose: The route template is used, never the raw path (which may hold a
+                 token); an unmatched request gets a fixed label.
+        """
+        from kiro.platform.labels import route_label
+
+        class _Route:
+            path = "/invite/{token}"
+
+        matched = _request()
+        matched.scope["path"] = "/invite/secret-token-value"
+        matched.scope["route"] = _Route()
+
+        assert route_label(matched) == "GET /invite/{token}"
+        assert route_label(_request()) == "GET a platform route"

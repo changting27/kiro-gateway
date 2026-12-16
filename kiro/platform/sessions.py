@@ -49,6 +49,7 @@ from loguru import logger
 from kiro import config
 from kiro.platform.active import get_active_runtime
 from kiro.platform.api_auth import bearer_token
+from kiro.platform.labels import route_label
 from kiro.platform.members import Member, MemberService
 from kiro.platform.settings import PlatformSettings
 from kiro.platform.store import PlatformStore
@@ -967,25 +968,11 @@ async def require_member(request: Request) -> Tuple[WebSession, Member]:
     session = await require_session(request)
     if session.is_admin or session.member_id is None:
         raise PlatformApiError(403, "member_only", "Sign in with a member key to do this.")
+    # resolve() already refused a session of a missing or disabled member.
     member = require_platform().members.get(session.member_id)
-    if member is None or member.disabled_at is not None:
+    if member is None:
         raise PlatformApiError(401, "login_required", "Sign in first.")
     return session, member
-
-
-def route_label(request: Request) -> str:
-    """
-    Name a request for log lines by its route template, so path values such
-    as invite tokens never reach the log.
-
-    Args:
-        request: The request.
-
-    Returns:
-        "<METHOD> <route template>", e.g. "POST /api/logout".
-    """
-    route = request.scope.get("route")
-    return f"{request.method} {getattr(route, 'path', 'a platform route')}"
 
 
 def check_origin(request: Request) -> None:

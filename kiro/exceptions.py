@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 from loguru import logger
 
 from kiro.platform.active import get_active_runtime
+from kiro.platform.labels import route_label
 
 # Paths of the platform JSON APIs, which use the {"error", "message"} shape.
 PLATFORM_API_PREFIX = "/api/"
@@ -112,9 +113,7 @@ def _platform_validation_response(request: Request, exc: RequestValidationError)
     summary = ", ".join(
         f"{_field_path(error.get('loc', ()))} ({error.get('type', 'unknown')})" for error in errors
     )
-    route = request.scope.get("route")
-    where = f"{request.method} {getattr(route, 'path', PLATFORM_API_PREFIX)}"
-    logger.warning(f"Invalid input to {where}: {summary or 'no details'}")
+    logger.warning(f"Invalid input to {route_label(request)}: {summary or 'no details'}")
     if not errors:
         message = "body: Invalid request"
     elif errors[0].get("type") == "json_invalid":
