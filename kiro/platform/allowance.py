@@ -26,41 +26,19 @@ with it: the settle step writes a debit in its transaction and then applies it
 here.
 """
 
-import math
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 from loguru import logger
 
+from kiro.account_scheduling import positive_credits
 from kiro.platform.audit import record_audit
 from kiro.platform.errors import PlatformInputError
 from kiro.platform.members import Member
 from kiro.platform.periods import period_of
 from kiro.platform.store import PlatformStore
-
-
-def positive_credits(value: Any) -> Optional[float]:
-    """
-    Validate a credit amount.
-
-    Args:
-        value: Untrusted amount.
-
-    Returns:
-        The amount as float when it is a finite number greater than 0, else None
-        (booleans and integers too large for a float are rejected).
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        credits = float(value)
-    except OverflowError:
-        return None
-    if not math.isfinite(credits) or credits <= 0:
-        return None
-    return credits
 
 
 def format_credits(value: float) -> str:

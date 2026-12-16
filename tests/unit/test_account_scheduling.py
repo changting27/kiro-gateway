@@ -88,6 +88,50 @@ class TestRecordCredits:
         finally:
             sched.bind_credit_sink(None)
 
+    def test_integer_too_large_for_a_float_is_ignored(self):
+        """
+        What it does: a meteringEvent whose usage is an integer beyond float range.
+        Purpose: the value is dropped like any other invalid amount; float() would
+        raise OverflowError into the stream parser.
+        """
+        seen = []
+        sched.bind_credit_sink(seen.append)
+        try:
+            sched.record_credits(10**400)
+        finally:
+            sched.bind_credit_sink(None)
+        assert seen == []
+
+
+class TestPositiveCredits:
+    """The one credit-amount validator shared with the team platform."""
+
+    @pytest.mark.parametrize("value, expected", [(0.5, 0.5), (2, 2.0), (1e308, 1e308)])
+    def test_finite_positive_numbers_are_floats(self, value, expected):
+        """What it does: finite numbers above 0 come back as float."""
+        result = sched.positive_credits(value)
+        assert result == expected and isinstance(result, float)
+
+    @pytest.mark.parametrize(
+        "value",
+        [0, 0.0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True, False, "1", None,
+         {"usage": 1}, 10**400],
+    )
+    def test_invalid_amounts_are_none(self, value):
+        """What it does: zero, negatives, non-finite, booleans, non-numbers, huge ints."""
+        assert sched.positive_credits(value) is None
+
+    def test_platform_uses_the_same_validator(self):
+        """
+        What it does: compares the platform's validator with this module's.
+        Purpose: the ledger, the ticket and the stream meter accept exactly the same
+        amounts, because there is one implementation.
+        """
+        from kiro.platform import allowance, ticket
+
+        assert allowance.positive_credits is sched.positive_credits
+        assert ticket.positive_credits is sched.positive_credits
+
 
 class TestUtilization:
     """Utilization estimate."""

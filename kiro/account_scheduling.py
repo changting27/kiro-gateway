@@ -23,7 +23,9 @@ Helpers for balanced account scheduling (``ACCOUNT_SCHEDULING=balanced``).
 * Credit metering: Kiro reports the credits each response consumed in its
   ``meteringEvent``. The stream parser records them through a per-request
   meter bound by the shared executor, so the account manager can estimate live
-  utilization between usage polls.
+  utilization between usage polls and the team platform can charge the member.
+  ``positive_credits`` is the one validator for credit amounts, used here and
+  by the platform's ledger and request ticket.
 * Utilization: ``(polled usage + credits metered since the poll) / total cap``.
 """
 
@@ -41,7 +43,7 @@ from kiro.usage_limits import UsageSnapshot
 # Characters of the first user message / system prompt used for a fallback key.
 _SESSION_TEXT_PREFIX = 2000
 
-# Per-request sink for metered credits; None outside an account-system request.
+# Per-request sink for metered credits; None until the shared executor binds one.
 _credit_sink: ContextVar[Optional[Callable[[float], None]]] = ContextVar(
     "kiro_credit_sink", default=None
 )
@@ -152,6 +154,28 @@ def derive_session_key(
 # Credit metering
 # ==================================================================================================
 
+def positive_credits(value: Any) -> Optional[float]:
+    """
+    Validate a credit amount.
+
+    Args:
+        value: Untrusted amount (a meteringEvent value, an admin's input).
+
+    Returns:
+        The amount as float when it is a finite number greater than 0, else None
+        (booleans and integers too large for a float are rejected).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        credits = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(credits) or credits <= 0:
+        return None
+    return credits
+
+
 def bind_credit_sink(sink: Optional[Callable[[float], None]]) -> None:
     """
     Bind the credit sink for the current request context.
@@ -169,7 +193,10 @@ def record_credits(value: Any) -> None:
     """
     Record credits reported by a Kiro ``meteringEvent``.
 
-    No-op outside an account-system request or for non-numeric / invalid values.
+    The shared executor binds a sink for every generation request: on the
+    account-system path it feeds the account pool and the member's request
+    ticket, on the legacy path only the ticket. No-op when no sink is bound
+    and for values positive_credits() rejects.
 
     Args:
         value: The metered amount (``meteringEvent.usage``).
@@ -177,10 +204,8 @@ def record_credits(value: Any) -> None:
     sink = _credit_sink.get()
     if sink is None:
         return
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return
-    credits = float(value)
-    if not math.isfinite(credits) or credits <= 0:
+    credits = positive_credits(value)
+    if credits is None:
         return
     try:
         sink(credits)

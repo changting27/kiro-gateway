@@ -37,6 +37,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import anyio
 from loguru import logger
 
+from kiro.account_scheduling import positive_credits
 from kiro.observability import (
     OUTCOME_CLIENT_DISCONNECTED,
     OUTCOME_ERROR,
@@ -44,7 +45,6 @@ from kiro.observability import (
     outcome_from_status,
 )
 from kiro.platform.active import get_active_runtime
-from kiro.platform.allowance import positive_credits
 from kiro.platform.sessions import UI_PATH_PREFIXES, security_headers
 
 
