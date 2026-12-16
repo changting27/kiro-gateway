@@ -30,6 +30,7 @@ No log line, exception message or repr in this module contains a user code,
 device code, token, client id or client secret.
 """
 
+import asyncio
 import math
 import re
 import time
@@ -60,7 +61,8 @@ _CODE_SLOW_DOWN = "slow_down"
 
 DEFAULT_POLL_INTERVAL = 5
 _HTTP_TIMEOUT_SECONDS = 30
-# Shortest per-phase HTTP timeout of a CreateToken call close to (or past) the code's expiry
+# Shortest time limit of a CreateToken call close to (or past) the code's expiry: per HTTP
+# phase and for the whole call
 _MIN_TOKEN_TIMEOUT_SECONDS = 1
 # An OIDC error code is copied into messages and flow state only in this shape
 _ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -461,9 +463,11 @@ class OidcClient:
 
         With ``expires_at`` the HTTP timeout is ``min(30, max(1, expires_at -
         now))`` seconds; without it, 30 seconds. httpx applies the timeout per
-        phase, so each phase of the call (connect, write, each read, pool wait)
-        is limited to that many seconds. The whole call is not bounded by it
-        and can end later than the device code's expiry.
+        phase (connect, write, each read, pool wait). With ``expires_at`` the
+        whole call is also bounded: it is cancelled after ``max(1, expires_at -
+        now)`` seconds, so it ends at most about a second after the device
+        code's expiry, and that cut-off raises the same ``network``
+        DeviceAuthError as a failed connection.
 
         Args:
             registration: The login's client.
@@ -480,14 +484,23 @@ class OidcClient:
         """
         operation = "CreateToken"
         timeout: float = _HTTP_TIMEOUT_SECONDS
+        bound: Optional[float] = None
         if expires_at is not None:
-            timeout = min(
-                _HTTP_TIMEOUT_SECONDS, max(_MIN_TOKEN_TIMEOUT_SECONDS, expires_at - self._clock())
-            )
+            bound = max(_MIN_TOKEN_TIMEOUT_SECONDS, expires_at - self._clock())
+            timeout = min(_HTTP_TIMEOUT_SECONDS, bound)
         try:
-            data = await self._call(
+            request = self._call(
                 "/token", _device_token_body(registration, device_code), operation, timeout
             )
+            if bound is None:
+                data = await request
+            else:
+                try:
+                    data = await asyncio.wait_for(request, bound)
+                except asyncio.TimeoutError:
+                    raise DeviceAuthError(
+                        CODE_NETWORK, f"AWS {operation} did not answer before the device code expired"
+                    ) from None
         except DeviceAuthError as e:
             if e.code == _CODE_PENDING:
                 raise AuthorizationPending("Sign-in not finished yet") from None

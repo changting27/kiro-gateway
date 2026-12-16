@@ -381,6 +381,64 @@ class TestOidcClient:
         assert fake.timeouts == [30, 30, timeout]
 
     @pytest.mark.parametrize(
+        ("remaining", "bound"), [(0.1, 0.1), (-5.0, 0.05)], ids=["before-expiry", "past-expiry"]
+    )
+    @pytest.mark.asyncio
+    async def test_create_token_whole_call_ends_at_expiry(self, remaining, bound) -> None:
+        """
+        What it does: CreateToken whose answer never arrives, with the device code's expires_at
+        ``remaining`` (fake) seconds away; the 1-second floor is lowered to 0.05 s.
+        Purpose: the whole call is bounded by max(floor, expires_at - now), not only each HTTP
+        phase: it ends with a network DeviceAuthError within the bound and cancels the post.
+        """
+        cancelled = asyncio.Event()
+
+        async def hanging_post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
+            try:
+                await asyncio.get_running_loop().create_future()
+            finally:
+                cancelled.set()
+            raise AssertionError("unreachable")
+
+        client = OidcClient(REGION, post=hanging_post, clock=_Clock(START))
+        loop = asyncio.get_running_loop()
+
+        with patch("kiro.platform.oidc._MIN_TOKEN_TIMEOUT_SECONDS", 0.05):
+            started = loop.time()
+            with pytest.raises(DeviceAuthError) as caught:
+                await asyncio.wait_for(  # a safety net, so a missing bound fails instead of hanging
+                    client.create_token(_registration(), DEVICE_CODE, expires_at=START + remaining),
+                    5.0,
+                )
+            elapsed = loop.time() - started
+
+        assert caught.value.code == "network"
+        assert "CreateToken" in str(caught.value)
+        assert cancelled.is_set()
+        assert bound * 0.9 <= elapsed < bound + 0.5
+
+    @pytest.mark.asyncio
+    async def test_create_token_without_expiry_has_no_whole_call_bound(self) -> None:
+        """
+        What it does: CreateToken without expires_at whose answer comes after 0.2 s, with the
+        1-second floor lowered to 0.05 s.
+        Purpose: only a call given the device code's expiry gets the whole-call bound.
+        """
+        fake = _FakeOidc(["success"])
+
+        async def slow_post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
+            await asyncio.sleep(0.2)
+            return await fake.post(url, body, timeout)
+
+        client = OidcClient(REGION, post=slow_post, clock=_Clock(START))
+
+        with patch("kiro.platform.oidc._MIN_TOKEN_TIMEOUT_SECONDS", 0.05):
+            tokens = await client.create_token(_registration(), DEVICE_CODE)
+
+        assert tokens.refresh_token == f"{REFRESH_TOKEN}-1"
+        assert fake.timeouts == [30]
+
+    @pytest.mark.parametrize(
         ("post", "expected", "code"),
         [
             (_token_outcome(400, {"error": "authorization_pending"}), AuthorizationPending, None),
@@ -1192,6 +1250,44 @@ class TestDeviceFlows:
         assert flow.state == "expired"
         assert env.fake.token_times == [START + 10, START + 20, START + 30, START + 40]
         assert env.fake.timeouts == [30, 30, 30, 27, 17, 7]
+
+    @pytest.mark.asyncio
+    async def test_create_token_hanging_past_expiry_ends_the_flow_expired(self, flow_env) -> None:
+        """
+        What it does: the device code expires 0.1 (fake) seconds after the first poll, and that
+        CreateToken never answers; it moves the fake clock past the expiry while it hangs. The
+        1-second floor of the whole-call bound is lowered to 0.05 s.
+        Purpose: the hanging call is cut off at the expiry as a network error, polling
+        continues, sees the expiry and ends the flow expired (no error, no account).
+        """
+        env = flow_env
+        env.fake.device_payload["expiresIn"] = 5.1
+        env.fake.device_payload["interval"] = 5
+        real_post = env.fake.post
+        cancelled = asyncio.Event()
+
+        async def hanging_post(url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
+            if not url.endswith("/token"):
+                return await real_post(url, body, timeout)
+            env.fake.token_times.append(env.clock())
+            env.clock.now += 1.0
+            try:
+                await asyncio.get_running_loop().create_future()
+            finally:
+                cancelled.set()
+            raise AssertionError("unreachable")
+
+        env.fake.post = hanging_post
+        flows = env.flows()
+
+        with patch("kiro.platform.oidc._MIN_TOKEN_TIMEOUT_SECONDS", 0.05), _capture_logs() as logs:
+            flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert (flow.state, flow.error) == ("expired", None)
+        assert env.fake.token_times == [START + 5]
+        assert cancelled.is_set()
+        assert any(level == "WARNING" and "could not be reached" in text for level, text in logs)
+        assert env.account_dirs() == []
 
     @pytest.mark.asyncio
     async def test_network_errors_retry_until_success(self, flow_env) -> None:
