@@ -1258,6 +1258,82 @@ class TestAdminActions:
         assert manager.account_ids() == [str(a.resolve())]
         assert network.inits == [str(a.resolve())]
 
+    @staticmethod
+    async def _row_without_pool_account(env: _Env) -> Tuple[AccountManager, AccountRegistry, int, Path]:
+        """
+        A live row whose file was missing at the last start, so it is not in the
+        manager, and whose file is back now.
+
+        Args:
+            env: The test environment.
+
+        Returns:
+            (manager, registry, row id, database path).
+        """
+        a = _kiro_db(env.tmp_path / "a.sqlite3", "rt-a")
+        env.write_credentials([{"type": "sqlite", "path": str(a)}])
+        registry = await env.registry(await env.manager())
+        record_id = registry.list_records()[0].id
+        moved = a.rename(env.tmp_path / "moved.sqlite3")
+        env.write_credentials([])
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        moved.rename(a)
+        assert manager.account_ids() == [] and registry.get(record_id) is not None
+        return manager, registry, record_id, a
+
+    @pytest.mark.asyncio
+    async def test_recheck_drops_account_removed_before_its_restore(self, env) -> None:
+        """
+        What it does: recheck restores a row that is not in the manager; remove()
+        runs in the gap after the stored entry is read and before add_account().
+        Purpose: the restored account does not stay in the manager: recheck raises
+        "Account not found", the pool is empty and no account.recheck is audited.
+        """
+        manager, registry, record_id, _ = await self._row_without_pool_account(env)
+        real_add = manager.add_account
+
+        async def add_account(entry: Dict[str, Any]) -> str:
+            await registry.remove(record_id, actor="admin")
+            return await real_add(entry)
+
+        with _stub_network(manager), patch.object(manager, "add_account", side_effect=add_account):
+            with pytest.raises(PlatformInputError, match="Account not found"):
+                await registry.recheck(record_id, actor="admin")
+
+        assert manager.account_ids() == []
+        assert registry.get(record_id) is None
+        assert env.rows("SELECT id FROM audit WHERE action = 'account.recheck'") == []
+
+    @pytest.mark.asyncio
+    async def test_remove_drops_account_restored_during_its_write(self, env) -> None:
+        """
+        What it does: a concurrent restore puts the account back into the manager
+        right after remove() took it out, before the row is marked removed.
+        Purpose: remove() takes it out again after the commit, so a removed row
+        never keeps a pool account.
+        """
+        manager, registry, record = await _one_account(env)
+        real_remove = manager.remove_account
+        entry = {"type": "sqlite", "path": record.pool_id}
+        calls: List[str] = []
+
+        async def remove_account(pool_id: str) -> bool:
+            removed = await real_remove(pool_id)
+            calls.append(pool_id)
+            if len(calls) == 1:
+                await manager.add_account(entry)  # the racing restore
+            return removed
+
+        with _stub_network(manager), patch.object(
+            manager, "remove_account", side_effect=remove_account
+        ):
+            await registry.remove(record.id, actor="admin")
+
+        assert manager.account_ids() == []
+        assert registry.get(record.id) is None
+        assert calls == [record.pool_id, record.pool_id]
+
     @pytest.mark.asyncio
     async def test_replace_gateway_tokens(self, env) -> None:
         """

@@ -1518,7 +1518,8 @@ class AccountRegistry:
             The record after the check.
 
         Raises:
-            PlatformInputError: Unknown account, or one removed during the check.
+            PlatformInputError: Unknown account, or one removed during the check
+                (its account is then taken out of the manager again).
         """
         record = self._live(account_id)
         ok = await self._ensure_in_manager(record) and await self.manager.reinitialize_account(
@@ -1533,10 +1534,15 @@ class AccountRegistry:
             )
             if expiry is not None:
                 changes["reauth_due_at"] = expiry
-        updated = await self._update(
-            account_id, changes, actor=actor, action="account.recheck", detail={"ok": ok},
-            always=True,
-        )
+        try:
+            updated = await self._update(
+                account_id, changes, actor=actor, action="account.recheck", detail={"ok": ok},
+                always=True,
+            )
+        except PlatformInputError:
+            # Removed during the check: a restore may have put it back meanwhile
+            await self._drop_if_removed(record)
+            raise
         logger.info(f"Account {account_id} re-check {'succeeded' if ok else 'failed'}")
         return updated
 
@@ -1579,6 +1585,8 @@ class AccountRegistry:
 
         Returns:
             True if its account is in the manager (adding it back when possible).
+            False when it cannot be restored, or when the row was removed while
+            it was being restored (the restored account is taken out again).
         """
         if self.manager.get_account(record.pool_id) is not None:
             return True
@@ -1587,7 +1595,32 @@ class AccountRegistry:
                 "SELECT entry_json FROM accounts WHERE id = ?", (record.id,)
             ).fetchone() or (None,))[0]
         )
-        return await self._restore(record, entry_json)
+        if not await self._restore(record, entry_json):
+            return False
+        return not await self._drop_if_removed(record)
+
+    async def _drop_if_removed(self, record: AccountRecord) -> bool:
+        """
+        Take an account out of the manager when no live row holds it any more.
+
+        A restore (recheck, re-authorization) can add an account back to the
+        manager while remove() runs; this undoes that. An account being added
+        (pending, its row not written yet) is left alone.
+
+        Args:
+            record: The account's record, as read before the await.
+
+        Returns:
+            True if no live row holds the account (it is not in the manager now).
+        """
+        if self.by_pool_id(record.pool_id) is not None or record.pool_id in self._pending:
+            return False
+        if await self.manager.remove_account(record.pool_id):
+            logger.info(
+                f"Account {record.id} was removed while it was being restored; "
+                f"took it out of the pool again"
+            )
+        return True
 
     # ------------------------------------------------------------------
     # Removing accounts
@@ -1597,7 +1630,8 @@ class AccountRegistry:
         self, account_id: int, *, actor: str, owner_member_id: Optional[int] = None
     ) -> None:
         """
-        Remove an account: from the manager first, then mark the row removed.
+        Remove an account: from the manager first, then mark the row removed,
+        then from the manager again (a concurrent restore may have re-added it).
 
         Requests already using the account finish normally. For a
         gateway-owned account the token file (and its -wal/-shm files and
@@ -1628,6 +1662,8 @@ class AccountRegistry:
             return replace(record, removed_at=now)
 
         self._remember(await self._store.run(write))
+        # A restore that ran during the write may have put the account back
+        await self._drop_if_removed(record)
         if record.gateway_owned and record.db_path:
             self.delete_gateway_files(Path(record.db_path), account_id=account_id)
         logger.info(f"Account {account_id} removed from the pool by {actor}")
