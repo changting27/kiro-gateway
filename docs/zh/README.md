@@ -426,7 +426,7 @@ PROXY_API_KEY="your-own-gateway-password"
   不支持 Builder ID 的起始地址。
 - **所有者邀请。** 选择一位成员并创建邀请。成员打开链接后自己登录 AWS，由此创建一个归该成员所有的账户。所有者可以暂停或恢复该账户，并查看其他人用了多少。账户名称对所有者不可见，他们的页面按加入日期标识每个账户。
 
-管理员可以对每个账户设置：暂停、限制其他成员每月可使用的额度上限，以及允许或禁止 overage。overage 默认允许。禁止后，只有最近一次用量查询确认 Kiro 端 overage 已关闭时，才会使用该账户；用量查询失败或状态未知时不会使用。每次启动时，网关会先重新查询这些账户的用量，然后才开始处理请求。查询逐个进行，两次之间间隔 8 到 20 秒，所以每多一个这样的账户，启动最多会多花约 30 秒。开始查询前会先输出一行 INFO 日志，给出最长耗时：`Refreshing usage of N overage-restricted account(s) before serving; this takes up to ~S s`。`ACCOUNT_USAGE_POLL_INTERVAL`（默认 `21600` 秒）决定网关多快能发现您在 Kiro 端所做的更改；需要更快发现时，请在 `.env` 中调小它。
+管理员可以对每个账户设置：暂停、限制其他成员每月可使用的额度上限，以及允许或禁止 overage。overage 默认允许。禁止后，只有最近一次用量查询确认 Kiro 端 overage 已关闭时，才会使用该账户；用量查询失败或状态未知时不会使用。每次启动时，网关会先重新查询这些账户的用量，然后才开始处理请求。查询逐个进行，两次之间间隔 8 到 20 秒，所以每多一个这样的账户，启动最多会多花约 30 秒（每次查询最多等 10 秒，加上两次查询之间的间隔）。开始查询前会先输出一行 INFO 日志，给出最长耗时：`Refreshing usage of N overage-restricted account(s) before serving; this takes up to ~S s`。`ACCOUNT_USAGE_POLL_INTERVAL`（默认 `21600` 秒）决定网关多快能发现您在 Kiro 端所做的更改；需要更快发现时，请在 `.env` 中调小它。
 
 刷新令牌已被吊销（`invalid_grant`）的账户会标记为"需要重新授权"并被跳过。页面会在存储的重新授权日期前 14 天提醒。对于管理员所有的账户，请用 kiro-cli 重新登录，然后点击"重新检查"；由网关登录的账户可以直接在页面上重新授权。
 
@@ -485,7 +485,7 @@ PROXY_API_KEY="your-own-gateway-password"
 
 - 升级到此版本后第一次启动时，所有管理员网页会话都会退出登录一次，因为保存的管理员密钥指纹换了格式。请用 `PLATFORM_ADMIN_SECRET` 重新登录。成员会话不受影响。
 - `platform.db` 中的管理员密钥指纹现在是加盐的 scrypt 哈希，拿到数据库副本的人每猜一次密钥都要做一次 scrypt 计算。升级前生成的每日快照里仍是旧的 HMAC-SHA256 指纹，用它验证猜测很快；这些快照最多要过 `PLATFORM_SNAPSHOT_KEEP` 天才会被轮换掉。如果您在意这一点，请删除 `snapshots/` 中的这些快照，或者更换 `PLATFORM_ADMIN_SECRET`。
-- 未开启平台时，没有已初始化账户的情况下使用原生 web search 的 Anthropic 请求，以前会直接返回 HTTP 500。现在返回 HTTP 503，以及正常的 Anthropic 错误体（`api_error`，`No initialized accounts available`）。
+- 未开启平台时，使用原生 web search 的 Anthropic 请求如果找不到已初始化的账户，现在会返回 HTTP 503，以及正常的 Anthropic 错误体（`api_error`，`No initialized accounts available`）。以前这种情况会抛出未处理的异常（纯文本的 HTTP 500）。没有已初始化的账户时网关仍然不会启动，所以客户端通常遇不到这种情况。
 - `PLATFORM_DEFAULT_CONCURRENCY` 的默认值改为 `24`（原来是 `3`），新安装时创建的管理员成员并发上限为 64。已有成员保持原来的上限，包括旧版本以 `3` 创建的管理员成员。如需调高，请在"成员"页面修改。
 - 未开启平台且 `PROXY_API_KEY=""` 时，以前请求头 `Authorization: Bearer `（空密钥）也能通过，现在会返回 401。请把 `PROXY_API_KEY` 设为非空值，并在客户端里使用它。
 - 平台启动过一次之后再修改 `PROXY_API_KEY`，管理员成员的密钥仍是旧值，使用新值的客户端会收到 401（启动时会有一条 WARNING 提示）。请在"成员"页面重新邀请管理员成员，打开链接拿到新密钥，再更新这些客户端。
