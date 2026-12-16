@@ -276,7 +276,7 @@ export function toast(message, kind = "info") {
   toastTimer = setTimeout(() => region.classList.remove("show"), TOAST_MS);
 }
 
-// --- Formatting (dates in the browser's time zone) ---
+// --- Formatting (dates in the browser's time zone; reset dates in UTC) ---
 
 const NUMBER = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
 
@@ -286,13 +286,28 @@ export function formatCredits(n) {
   return NUMBER.format(Number.isFinite(value) ? value : 0);
 }
 
-/** "12 月 2 日"; the year is added for dates far from today in another year. */
-export function formatDate(ts) {
+function calendarDate(ts, utc) {
   const date = new Date(Number(ts) * 1000);
   const now = new Date();
+  const year = (value) => (utc ? value.getUTCFullYear() : value.getFullYear());
   const far = Math.abs(now.getTime() - date.getTime()) > YEAR_HIDDEN_WITHIN_DAYS * SECONDS_PER_DAY * 1000;
-  const values = { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() };
-  return fmt(far && date.getFullYear() !== now.getFullYear() ? S.common.dateWithYear : S.common.date, values);
+  const values = utc
+    ? { y: date.getUTCFullYear(), m: date.getUTCMonth() + 1, d: date.getUTCDate() }
+    : { y: date.getFullYear(), m: date.getMonth() + 1, d: date.getDate() };
+  return fmt(far && values.y !== year(now) ? S.common.dateWithYear : S.common.date, values);
+}
+
+/** "12 月 2 日"; the year is added for dates far from today in another year. */
+export function formatDate(ts) {
+  return calendarDate(ts, false);
+}
+
+/**
+ * formatDate for a reset time (a UTC month start, or Kiro's reset plus a
+ * grace period): the UTC day, so it reads the same in every time zone.
+ */
+export function formatResetDate(ts) {
+  return calendarDate(ts, true);
 }
 
 /** "2 分钟前", "3 小时前", "2 天前", then the date. */

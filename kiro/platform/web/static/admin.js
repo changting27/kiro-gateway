@@ -4,7 +4,7 @@
 import { S } from "./strings.js";
 import {
   ApiError, api, barChart, buildShell, busy, button, clear, confirmButton, copyField,
-  deviceFlowPanel, dot, el, emptyRow, field, fmt, formatCredits, formatDate, formatTime,
+  deviceFlowPanel, dot, el, emptyRow, field, fmt, formatCredits, formatResetDate, formatTime,
   getSession, group, monthLabel, progressBar, recentPeriods, renderSection, row,
   setLoginReturn, switchControl, toast, uid,
 } from "./common.js";
@@ -109,7 +109,7 @@ function accountState(item) {
     return { color: item.reauth_prompt ? "orange" : "green", text: item.reauth_prompt ? S.admin.accounts.reauthSoon : null };
   }
   if (item.status === "exhausted" && item.recovers_at) {
-    return { color: "red", text: fmt(S.admin.accounts.recovers, { date: formatDate(item.recovers_at) }) };
+    return { color: "red", text: fmt(S.admin.accounts.recovers, { date: formatResetDate(item.recovers_at) }) };
   }
   return { color: STATUS_DOTS[item.status] || "grey", text: S.admin.status[item.status] || item.status };
 }
@@ -158,7 +158,7 @@ async function overviewSection() {
   return {
     title: S.admin.overview.heading,
     nodes: [
-      el("p", { class: "subtitle" }, fmt(S.admin.overview.period, { month: monthLabel(overview.period), date: formatDate(overview.resets_at) })),
+      el("p", { class: "subtitle" }, fmt(S.admin.overview.period, { month: monthLabel(overview.period), date: formatResetDate(overview.resets_at) })),
       settings.team_mode && overview.debug_logging
         ? el("div", { class: "banner red", role: "alert" }, dot("red"), S.admin.overview.debugBanner) : null,
       el("div", { class: "tiles" },

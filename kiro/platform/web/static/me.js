@@ -3,8 +3,8 @@
 import { S } from "./strings.js";
 import {
   ApiError, api, barChart, buildShell, busy, button, clear, confirmButton, deviceFlowPanel,
-  el, emptyRow, fmt, formatCredits, formatDate, formatRelative, formatTime, getSession, group,
-  keyBlock, monthLabel, renderSection, ringSvg, row, setLoginReturn, toast,
+  el, emptyRow, fmt, formatCredits, formatDate, formatRelative, formatResetDate, formatTime,
+  getSession, group, keyBlock, monthLabel, renderSection, ringSvg, row, setLoginReturn, toast,
 } from "./common.js";
 
 const SUBTITLE = "subtitle";
@@ -61,7 +61,7 @@ async function usageSection() {
   return {
     title: S.me.usage.heading,
     nodes: [
-      el("p", { class: SUBTITLE }, fmt(S.me.usage.period, { month: monthLabel(data.period), date: formatDate(data.resets_at) })),
+      el("p", { class: SUBTITLE }, fmt(S.me.usage.period, { month: monthLabel(data.period), date: formatResetDate(data.resets_at) })),
       usageCard(data),
       group(S.me.usage.recent, ...recent),
     ],

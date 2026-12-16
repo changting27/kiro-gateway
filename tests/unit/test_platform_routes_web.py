@@ -1937,3 +1937,33 @@ class TestScriptHelpers:
             assert reason in strings["reasons"], reason
         for code in codes:
             assert isinstance(strings.get(code), str), code
+
+    @_needs_node
+    @pytest.mark.parametrize("tz", ["America/Los_Angeles", "UTC", "Asia/Shanghai"])
+    def test_reset_dates_are_utc_days(self, tmp_path, tz) -> None:
+        """
+        What it does: Formats the start of next UTC month, the server's resets_at,
+        in a time zone west of, at and east of UTC.
+        Purpose: formatResetDate shows the UTC day ("M 月 1 日") everywhere; the
+                 local formatDate shows the day before west of UTC.
+        """
+        month, reset, local = _run_common_js(tmp_path, (
+            'import { formatDate, formatResetDate } from "./common.js";\n'
+            "const now = new Date();\n"
+            "const ts = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) / 1000;\n"
+            "console.log(JSON.stringify([new Date(ts * 1000).getUTCMonth() + 1,"
+            " formatResetDate(ts), formatDate(ts)]));\n"
+        ), tz=tz)
+
+        assert reset == f"{month} 月 1 日"
+        assert (local == reset) is (tz != "America/Los_Angeles")
+
+    def test_reset_and_period_dates_use_utc(self) -> None:
+        """
+        What it does: Reads admin.js and me.js.
+        Purpose: Every resets_at and recovers_at goes through formatResetDate.
+        """
+        for name in ("admin.js", "me.js"):
+            text = (_STATIC_DIR / name).read_text(encoding="utf-8")
+            assert re.search(r"formatResetDate\(\w+\.resets_at\)", text), name
+            assert re.search(r"formatDate\([\w.]*(?:resets_at|recovers_at)", text) is None, name
