@@ -1835,7 +1835,7 @@ def _openapi(client):
     return response.json()
 
 
-class TestDocsAndCors:
+class TestLifespanPlatformDocsAndCors:
     """
     What it does: /docs, /redoc, /openapi.json and CORS credentials by platform state
     Purpose: With the platform on the docs are off and browsers cannot send the
