@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple
+from urllib.parse import unquote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1273,6 +1274,9 @@ class TestThrottleKinds:
 _WEB_DIR = Path(kiro.platform.__file__).resolve().parent / "web"
 _STATIC_DIR = _WEB_DIR / "static"
 _PAGE_NAMES = ("admin", "me", "login", "invite", "join")
+# The kinds of file the web UI is made of; routes_web serves only .css and .js
+_STATIC_SUFFIXES = (".css", ".js")
+_WEB_SUFFIXES = (".html",) + _STATIC_SUFFIXES
 _HTML_INJECTION_APIS = (
     "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
 )
@@ -1343,8 +1347,10 @@ _ADMIN_LOGIN_INVITE_COPY = (
 
 
 def _web_files() -> List[Path]:
-    """Every file under kiro/platform/web/."""
-    return sorted(path for path in _WEB_DIR.rglob("*") if path.is_file())
+    """Every page, stylesheet and script under kiro/platform/web/ (not .DS_Store and the like)."""
+    return sorted(
+        path for path in _WEB_DIR.rglob("*") if path.is_file() and path.suffix in _WEB_SUFFIXES
+    )
 
 
 def _strings() -> Dict[str, Any]:
@@ -1369,6 +1375,42 @@ def _platform_sources() -> str:
     """The Python sources of kiro/platform/ (to find codes the UI must name)."""
     root = _WEB_DIR.parent
     return "\n".join(path.read_text(encoding="utf-8") for path in sorted(root.glob("*.py")))
+
+
+async def _asgi_get(app: Any, raw_path: bytes) -> Tuple[int, bytes]:
+    """
+    GET a raw path through the ASGI app, bypassing httpx (which removes "."
+    and ".." segments before a request is sent).
+
+    Args:
+        app: The ASGI app.
+        raw_path: The request path exactly as a client could send it.
+
+    Returns:
+        (status code, body bytes).
+    """
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "GET", "scheme": "http", "root_path": "", "query_string": b"",
+        "path": unquote(raw_path.decode("ascii")), "raw_path": raw_path,
+        "headers": [(b"host", b"testserver")],
+        "client": ("testclient", 50000), "server": ("testserver", 80),
+    }
+    status = 0
+    body = bytearray()
+
+    async def receive() -> Dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Dict[str, Any]) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = message["status"]
+        elif message["type"] == "http.response.body":
+            body.extend(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status, bytes(body)
 
 
 def _sign_in_member(client: TestClient, run_sync: Any, runtime: Any, name: str = "Alice") -> Any:
@@ -1418,28 +1460,34 @@ class TestPages:
         assert as_member.status_code == 303
         assert as_member.headers["location"] == "/login?next=/admin"
 
-    def test_static_allow_list(self, test_client, platform_runtime) -> None:
+    def test_static_allow_list(self, clean_app, test_client, platform_runtime) -> None:
         """
-        What it does: Fetches app.css, then traversal, encoded and unknown names.
-        Purpose: Only allow-listed names are served; everything else is 404.
+        What it does: Fetches app.css, then sends traversal, encoded and unknown
+        names as raw paths, without httpx removing the ".." segments.
+        Purpose: Only allow-listed names are served. A name the route receives
+                 (".." and its encoded forms included) is the route's own 404;
+                 a path holding "/" after /static/ never reaches the route.
         """
         css = test_client.get("/static/app.css")
         assert css.status_code == 200
         assert css.headers["content-type"] == "text/css; charset=utf-8"
+        route_not_found = {"error": "not_found", "message": "Not found."}
 
-        for path in (
-            "/static/../main.py",
-            "/static/%2e%2e/main.py",
-            "/static/%2e%2e%2fmain.py",
-            "/static/..%2fmain.py",
-            "/static/nope.js",
-            "/static/sub/x.js",
-            "/static/APP.CSS",
-            "/static/strings.js.map",
+        for raw in (
+            b"/static/..", b"/static/.%2e", b"/static/%2e%2e", b"/static/..%5cmain.py",
+            b"/static/nope.js", b"/static/APP.CSS", b"/static/strings.js.map",
         ):
-            response = test_client.get(path)
-            assert response.status_code == 404, path
-            assert b"import " not in response.content
+            status, body = test_client.portal.call(_asgi_get, clean_app, raw)
+            assert status == 404, raw
+            assert json.loads(body) == route_not_found, raw
+        for raw in (
+            b"/static/../main.py", b"/static/%2e%2e/main.py", b"/static/%2e%2e%2fmain.py",
+            b"/static/..%2fmain.py", b"/static/sub/x.js",
+        ):
+            status, body = test_client.portal.call(_asgi_get, clean_app, raw)
+            assert status == 404, raw
+            assert json.loads(body) != route_not_found, raw
+            assert b"import " not in body, raw
 
     def test_pages_have_no_external_urls_or_inline_code(self) -> None:
         """
@@ -1469,7 +1517,7 @@ class TestPages:
         What it does: Scans every file under web/static/.
         Purpose: Text reaches the DOM only through textContent and setAttribute.
         """
-        files = sorted(_STATIC_DIR.iterdir())
+        files = sorted(path for path in _STATIC_DIR.iterdir() if path.suffix in _STATIC_SUFFIXES)
         assert any(path.suffix == ".js" for path in files)
 
         for path in files:
@@ -1601,7 +1649,10 @@ class TestPagesEdgeCases:
         """
         from kiro.platform.routes_web import STATIC_FILES
 
-        names = {path.name for path in _STATIC_DIR.iterdir() if path.is_file()}
+        names = {
+            path.name for path in _STATIC_DIR.iterdir()
+            if path.is_file() and path.suffix in _STATIC_SUFFIXES
+        }
         assert set(STATIC_FILES) == names
         assert {"app.css", "strings.js", "common.js", "admin.js", "me.js",
                 "login.js", "invite.js", "join.js"} <= names
