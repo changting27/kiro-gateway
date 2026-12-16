@@ -4,7 +4,7 @@ import { S } from "./strings.js";
 import {
   ApiError, api, barChart, buildShell, busy, button, clear, confirmButton, deviceFlowPanel,
   el, emptyRow, fmt, formatCredits, formatDate, formatRelative, formatResetDate, formatTime,
-  getSession, group, keyBlock, monthLabel, renderSection, ringSvg, row, sectionRouter,
+  getSession, group, keyBlock, monthLabel, ringSvg, row, sectionRouter,
   setLoginReturn, toast,
 } from "./common.js";
 
@@ -54,10 +54,19 @@ async function usageSection() {
   };
 }
 
-/** 我的 Key; after a reset, newKey is shown once with its note in place of the standing note. */
+/**
+ * 我的 Key; after a reset, newKey is shown once with its note in place of
+ * the standing note, and also when the key facts then fail to load.
+ */
 async function keySection(newKey = null) {
-  const info = await api("/api/me/key");
   const block = newKey === null ? null : keyBlock(newKey);
+  let info;
+  try {
+    info = await api("/api/me/key", { quiet: block !== null });
+  } catch (error) {
+    if (block === null || !(error instanceof ApiError)) throw error;
+    return { title: S.me.key.heading, nodes: [block], keyInput: block.querySelector("input") };
+  }
   const slot = el("div", { class: "slot" });
   const reset = confirmButton(S.me.key.reset, slot, {
     kind: "secondary",
@@ -65,9 +74,9 @@ async function keySection(newKey = null) {
     confirmText: S.me.key.resetYes,
     onConfirm: async () => {
       const { key } = await api("/api/me/key/reset", { method: "POST" });
-      const refreshed = await keySection(key);
-      renderSection(refreshed.title, false, ...refreshed.nodes);
-      refreshed.keyInput.focus();
+      const content = await keySection(key);
+      router.render("key", content);
+      content.keyInput.focus();
     },
   });
   const facts = info.last4 === null ? el("span", { class: "row-main secondary" }, S.me.key.noKey)

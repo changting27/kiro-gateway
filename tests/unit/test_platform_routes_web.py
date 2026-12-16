@@ -1749,6 +1749,10 @@ const fakeWindow = {
     hash: "", pathname: "/", search: "", origin: "http://testserver", assigned: null,
     assign(url) { this.assigned = url; },
   },
+  history: {
+    // Like the browser's: the address changes and no hashchange fires
+    replaceState(state, title, url) { if (url.startsWith("#")) fakeWindow.location.hash = url; },
+  },
   addEventListener(type, handler) {
     if (!windowListeners.has(type)) windowListeners.set(type, []);
     windowListeners.get(type).push(handler);
@@ -2586,3 +2590,129 @@ console.log(JSON.stringify([member, fields()]));
             [["text", "username", "member", True], ["password", "current-password", "", False]],
             [["text", "username", "admin", True], ["password", "current-password", "", False]],
         ]
+
+    def test_refresh_keeps_the_focus_of_a_user_started_load(self, tmp_path) -> None:
+        """
+        What it does: Starts a user navigation whose section is still loading,
+        refreshes before it arrives, then refreshes again after it is drawn.
+        Purpose: The first refresh still focuses the heading the user asked for;
+                 a refresh of a section already on screen does not move focus.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { settle, shellPage } from "./dom.js";\n'
+            'import { sectionRouter } from "./common.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+let release = null;
+const router = sectionRouter({
+  a: async () => {
+    await new Promise((resolve) => { release = resolve; });
+    return { title: "A", nodes: [] };
+  },
+});
+const focused = () => (document.activeElement ? document.activeElement.textContent : null);
+router.show("a", true);
+await settle();
+router.refresh();
+await settle();
+release();
+await settle();
+const first = focused();
+document.activeElement = null;
+router.refresh();
+await settle();
+release();
+await settle();
+console.log(JSON.stringify([first, focused(), main.querySelector("h1").textContent]));
+"""))
+
+        assert result == ["A", None, "A"]
+
+    @pytest.mark.parametrize("other_first", [False, True], ids=["reset-first", "section-first"])
+    def test_a_reset_key_stays_visible_when_the_member_switches_section(
+        self, tmp_path, other_first
+    ) -> None:
+        """
+        What it does: Confirms a key reset, clicks 我的用量 while the reset request
+        is in flight, and lets the reset or the usage section arrive first.
+        Purpose: The new key, shown only this once, stays on screen: a late usage
+                 section is dropped, and a key that arrives later is drawn over it
+                 with the sidebar and address moved back to 我的 Key, so the
+                 member can still open 我的用量 afterwards.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { navigate, settle, shellPage } from "./dom.js";\n'
+            + _PROBE_PRELUDE + f"const otherFirst = {json.dumps(other_first)};\n" + """
+const main = shellPage();
+window.location.hash = "#key";
+let releaseReset = null;
+let releaseUsage = null;
+const resetGate = new Promise((resolve) => { releaseReset = resolve; });
+const usageGate = new Promise((resolve) => { releaseUsage = resolve; });
+const usage = { period: "2026-12", resets_at: 1798761600, allowance: 100, extra: 0, used: 10,
+  remaining: 90, percent: 10, requests_this_month: 2, concurrency: 4, daily: [["2026-12-16", 1]], recent: [] };
+globalThis.fakeApi = (method, path) => {
+  if (path === "/api/me/key/reset") return resetGate.then(() => [200, { key: "sk-kg-EXAMPLE-new-key" }]);
+  if (path === "/api/me/usage") return usageGate.then(() => [200, usage]);
+  const answers = {
+    "GET /api/session": { role: "member", member: { name: "Alice", is_owner: false }, csrf_token: "c" },
+    "GET /api/me/key": { last4: "1234", created_at: 1798761600, last_used_at: null },
+  };
+  const answer = answers[`${method} ${path}`];
+  return answer ? [200, answer] : [404, { error: "not_found", message: "Not found." }];
+};
+await import("./me.js");
+await settle();
+button(main, "重置").click();
+button(main, "确认重置").click();
+await settle();
+await navigate("usage");
+(otherFirst ? releaseUsage : releaseReset)();
+await settle();
+(otherFirst ? releaseReset : releaseUsage)();
+await settle();
+const current = document.getElementById("sidebar").querySelectorAll("a")
+  .filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.textContent);
+const shown = [main.querySelector("h1").textContent, main.querySelectorAll("input").map((input) => input.value),
+  current, window.location.hash, document.activeElement === main.querySelector("input")];
+await navigate("usage");
+console.log(JSON.stringify([shown, main.querySelector("h1").textContent]));
+"""))
+
+        assert result == [
+            ["我的 Key", ["sk-kg-EXAMPLE-new-key"], ["我的 Key"], "#key", True],
+            "我的用量",
+        ]
+
+    def test_a_reset_key_is_shown_when_the_key_facts_fail_to_load(self, tmp_path) -> None:
+        """
+        What it does: Resets the key while GET /api/me/key, which redraws the
+        section, answers 503.
+        Purpose: The new key is still shown (the old one no longer works), and
+                 no error toast covers it.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { settle, shellPage } from "./dom.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+window.location.hash = "#key";
+let keyAnswer = [200, { last4: "1234", created_at: 1798761600, last_used_at: null }];
+globalThis.fakeApi = (method, path) => {
+  if (path === "/api/me/key") return keyAnswer;
+  if (path === "/api/me/key/reset") {
+    keyAnswer = [503, { error: "pool_unavailable", message: "Not available." }];
+    return [200, { key: "sk-kg-EXAMPLE-new-key" }];
+  }
+  if (path === "/api/session") return [200, { role: "member", member: { name: "Alice", is_owner: false }, csrf_token: "c" }];
+  return [404, { error: "not_found", message: "Not found." }];
+};
+await import("./me.js");
+await settle();
+button(main, "重置").click();
+button(main, "确认重置").click();
+await settle();
+console.log(JSON.stringify([main.querySelector("h1").textContent,
+  main.querySelectorAll("input").map((input) => input.value), document.getElementById("toast").textContent]));
+"""))
+
+        assert result == ["我的 Key", ["sk-kg-EXAMPLE-new-key"], ""]

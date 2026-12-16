@@ -27,6 +27,8 @@ let loginReturn = null;
 let toastTimer = null;
 // Device flow panels that are polling, by storage key (one per flow)
 const livePanels = new Map();
+// The sidebar links of the page shell by section id (set by buildShell)
+let navLinks = null;
 
 /** Fill {name} placeholders of a template. */
 export function fmt(template, values = {}) {
@@ -736,6 +738,7 @@ export function buildShell({ who, items, onSelect }) {
   menuButton.replaceChildren(el("span", { class: "menu-icon", "aria-hidden": "true" }), el("span", { class: "menu-text" }, S.common.menu));
   sidebar.setAttribute("aria-label", S.common.navLabel);
   const links = new Map();
+  navLinks = links;
   const list = el("ul", { class: "nav-list" });
   for (const item of items) {
     const link = el("a", { class: "nav-item", href: `#${item.id}` }, item.label);
@@ -761,14 +764,19 @@ export function buildShell({ who, items, onSelect }) {
   const route = (userNavigated) => {
     const wanted = window.location.hash.slice(1);
     const current = items.some((item) => item.id === wanted) ? wanted : items[0].id;
-    for (const [id, link] of links) {
-      if (id === current) link.setAttribute("aria-current", "page");
-      else link.removeAttribute("aria-current");
-    }
+    markNav(current);
     onSelect(current, userNavigated);
   };
   window.addEventListener("hashchange", () => route(true));
   route(false);
+}
+
+/** Mark one section's sidebar link as the current page. */
+function markNav(id) {
+  for (const [key, link] of navLinks || []) {
+    if (key === id) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
 }
 
 /** Replace the main area with a titled section; focus the title after a user navigation. */
@@ -787,15 +795,21 @@ export function renderSection(title, userNavigated, ...content) {
  * sections[id]() ({title, nodes}) and renders it unless another show()
  * started meanwhile (a failed load was already toasted by api());
  * refresh() redraws the section the user is on, the one last asked for,
- * even while it is still loading.
+ * even while it is still loading (a user navigation still focuses its
+ * heading). render(id, content) draws content the page already has, such as
+ * a key shown only once: a show() still loading is dropped, and the sidebar
+ * and the address move to id without a hashchange.
  */
 export function sectionRouter(sections) {
   let token = 0;
   let current = null;
+  // The last show() was a user navigation that has not been drawn yet
+  let focusPending = false;
   async function show(id, userNavigated) {
     token += 1;
     const mine = token;
     current = id;
+    focusPending = userNavigated;
     let content;
     try {
       content = await sections[id]();
@@ -804,12 +818,21 @@ export function sectionRouter(sections) {
       return;
     }
     if (mine !== token) return;
+    focusPending = false;
     renderSection(content.title, userNavigated, ...content.nodes);
   }
   const refresh = () => {
-    if (current) show(current, false);
+    if (current) show(current, focusPending);
   };
-  return { show, refresh };
+  const render = (id, content) => {
+    token += 1;
+    current = id;
+    focusPending = false;
+    markNav(id);
+    if (navLinks && window.location.hash.slice(1) !== id) window.history.replaceState(null, "", `#${id}`);
+    renderSection(content.title, false, ...content.nodes);
+  };
+  return { show, refresh, render };
 }
 
 /** Replace the main area of a single-card page (sign-in, invite, join); focus its heading. */
