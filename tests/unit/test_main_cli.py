@@ -11,6 +11,7 @@ import io
 import sys
 from unittest.mock import patch, MagicMock
 from io import StringIO
+from typing import Callable, List
 
 
 class TestParseCliArgs:
@@ -792,6 +793,109 @@ class TestValidateServing:
         monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
 
         validate_serving("0.0.0.0", platform_enabled=False, certfile="cert.pem", keyfile="")
+
+    @staticmethod
+    def _warnings(run: Callable[[], None]) -> List[str]:
+        """
+        Run ``run`` and collect the WARNING and higher messages it logs.
+
+        Args:
+            run: The call to make.
+
+        Returns:
+            The messages.
+        """
+        from loguru import logger
+
+        messages: List[str] = []
+        sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+        try:
+            run()
+        finally:
+            logger.remove(sink_id)
+        return messages
+
+    @pytest.mark.parametrize(
+        ("certfile", "keyfile", "only"),
+        [
+            ("/workspace/tls/cert.pem", "", "SSL_CERTFILE"),
+            ("", "/workspace/tls/key.pem", "SSL_KEYFILE"),
+        ],
+        ids=["cert-only", "key-only"],
+    )
+    def test_platform_off_half_tls_pair_warns_and_starts(
+        self, monkeypatch, tmp_path, certfile, keyfile, only
+    ):
+        """
+        What it does: Platform off with only one of SSL_CERTFILE / SSL_KEYFILE set.
+        Purpose: Task 10 minor: startup logs one WARNING naming the setting that is set,
+                 saying both are needed and that the server runs on plain HTTP; it still
+                 starts (no exit), as before.
+        """
+        from main import validate_serving
+
+        self._platform_config(monkeypatch, tmp_path)
+
+        messages = self._warnings(
+            lambda: validate_serving(
+                "127.0.0.1", platform_enabled=False, certfile=certfile, keyfile=keyfile
+            )
+        )
+
+        assert messages == [
+            f"Only {only} is set. TLS needs both SSL_CERTFILE and SSL_KEYFILE, "
+            f"so the server runs on plain HTTP."
+        ]
+
+    @pytest.mark.parametrize(
+        ("certfile", "keyfile"),
+        [("", ""), ("/workspace/tls/cert.pem", "/workspace/tls/key.pem")],
+        ids=["neither", "both"],
+    )
+    def test_platform_off_full_or_no_tls_pair_logs_nothing(
+        self, monkeypatch, tmp_path, certfile, keyfile
+    ):
+        """
+        What it does: Platform off with neither or both TLS settings set.
+        Purpose: Only a half-configured pair is worth a warning; platform off otherwise
+                 starts exactly as before, without checking the files.
+        """
+        from main import validate_serving
+
+        self._platform_config(monkeypatch, tmp_path)
+
+        messages = self._warnings(
+            lambda: validate_serving(
+                "0.0.0.0", platform_enabled=False, certfile=certfile, keyfile=keyfile
+            )
+        )
+
+        assert messages == []
+
+    def test_platform_on_loopback_half_tls_pair_warns_and_starts(self, monkeypatch, tmp_path):
+        """
+        What it does: Platform on, loopback bind (not team mode), only SSL_CERTFILE set.
+        Purpose: The serving checks pass (TLS is not required on loopback), so the same
+                 plain-HTTP WARNING is logged; in team mode the half pair stays an error.
+        """
+        from main import validate_serving
+
+        self._platform_config(monkeypatch, tmp_path)
+
+        messages = self._warnings(
+            lambda: validate_serving(
+                "127.0.0.1", platform_enabled=True, certfile="/workspace/tls/cert.pem", keyfile=""
+            )
+        )
+
+        assert messages == [
+            "Only SSL_CERTFILE is set. TLS needs both SSL_CERTFILE and SSL_KEYFILE, "
+            "so the server runs on plain HTTP."
+        ]
+        with pytest.raises(SystemExit):
+            validate_serving(
+                "0.0.0.0", platform_enabled=True, certfile="/workspace/tls/cert.pem", keyfile=""
+            )
 
     def test_entry_point_checks_before_serving(self):
         """

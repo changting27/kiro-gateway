@@ -980,12 +980,21 @@ def uvicorn_options(
     return options
 
 
+# Logged when only one TLS setting is set: uvicorn gets neither (uvicorn_options)
+HALF_TLS_PAIR_MESSAGE = (
+    "Only {only} is set. TLS needs both SSL_CERTFILE and SSL_KEYFILE, "
+    "so the server runs on plain HTTP."
+)
+
+
 def validate_serving(host: str, *, platform_enabled: bool, certfile: str, keyfile: str) -> None:
     """
     Refuse to serve the platform beyond this machine without TLS.
 
     Runs the team-mode serving checks (kiro.platform.team_mode.check_serving)
-    when the platform is on; with it off, nothing is checked.
+    when the platform is on; with it off, nothing is checked. Either way, a
+    server about to start with only one of SSL_CERTFILE and SSL_KEYFILE set
+    logs a WARNING: uvicorn gets neither, so it serves plain HTTP.
 
     Args:
         host: Resolved bind address.
@@ -996,14 +1005,15 @@ def validate_serving(host: str, *, platform_enabled: bool, certfile: str, keyfil
     Raises:
         SystemExit: With status 1 after logging each error.
     """
-    if not platform_enabled:
-        return
-    errors = check_serving(PlatformSettings.from_config(), host, certfile, keyfile)
-    if not errors:
-        return
-    for message in errors:
-        logger.error(f"Platform serving check: {message}")
-    raise SystemExit(1)
+    if platform_enabled:
+        errors = check_serving(PlatformSettings.from_config(), host, certfile, keyfile)
+        if errors:
+            for message in errors:
+                logger.error(f"Platform serving check: {message}")
+            raise SystemExit(1)
+    if bool(certfile) != bool(keyfile):
+        only = "SSL_CERTFILE" if certfile else "SSL_KEYFILE"
+        logger.warning(HALF_TLS_PAIR_MESSAGE.format(only=only))
 
 
 def _select_banner_glyphs(stream: Optional[TextIO] = None) -> Dict[str, str]:
