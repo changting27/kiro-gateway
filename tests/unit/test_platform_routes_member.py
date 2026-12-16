@@ -1045,6 +1045,81 @@ class TestConnectedAccounts:
         assert response.json()["error"] in ("invalid_input", "not_found")
 
 
+async def _asgi_status(app: Any, method: str, path: str, ip: str) -> int:
+    """
+    Send one request straight to the ASGI app (no TestClient), on the caller's loop.
+
+    Args:
+        app: The ASGI app.
+        method: HTTP method.
+        path: Request path.
+        ip: Client address.
+
+    Returns:
+        The response status.
+    """
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
+        "root_path": "", "query_string": b"", "headers": [(b"host", b"testserver")],
+        "client": (ip, 50000), "server": ("testserver", 80),
+    }
+    status: List[int] = []
+
+    async def receive() -> Dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            status.append(message["status"])
+
+    await app(scope, receive, send)
+    return status[0]
+
+
+async def _concurrent_lookups(env: "_Env", method: str, paths: List[str], ip: str) -> List[int]:
+    """
+    Send token lookups at once, holding every invite peek until each request
+    has either reached the peek or finished without it.
+
+    The hold makes the race deterministic: no lookup completes before all of
+    them passed the throttle check.
+
+    Args:
+        env: The test env.
+        method: HTTP method of every request.
+        paths: One request per path.
+        ip: Client address of every request.
+
+    Returns:
+        The statuses, in path order.
+    """
+    invites = env.runtime.invites
+    real_peek = invites.peek
+    all_in = asyncio.Event()
+    counts = {"entered": 0, "done": 0}
+
+    def check_all_in() -> None:
+        if counts["entered"] + counts["done"] >= len(paths):
+            all_in.set()
+
+    async def held_peek(token: str, kind: str) -> Any:
+        counts["entered"] += 1
+        check_all_in()
+        await asyncio.wait_for(all_in.wait(), timeout=5)
+        return await real_peek(token, kind)
+
+    async def one(path: str) -> int:
+        try:
+            return await _asgi_status(env.app, method, path, ip)
+        finally:
+            counts["done"] += 1
+            check_all_in()
+
+    with patch.object(invites, "peek", side_effect=held_peek):
+        return list(await asyncio.gather(*(one(path) for path in paths)))
+
+
 class TestInvites:
     """GET /api/invite/{token} and POST /api/invite/{token}/redeem."""
 
@@ -1116,6 +1191,50 @@ class TestInvites:
         _assert_error(login, 429, "too_many_attempts")
         assert env.runtime.throttle.retry_after(OTHER_IP, THROTTLE_MEMBER) is not None
         assert env.browser().get(f"/api/invite/{token}").json()["valid"] is True
+
+    @pytest.mark.parametrize(
+        "method, suffix", [("GET", ""), ("POST", "/redeem")], ids=["peek", "redeem"]
+    )
+    def test_concurrent_burst_is_limited_at_the_sixth_lookup(self, env, method, suffix) -> None:
+        """
+        What it does: Sends seven bad token lookups from one IP at once, every peek
+                      held until all seven passed the throttle check or finished.
+        Purpose: Each lookup counts before its first await, so only five reach the
+                 peek and the sixth and seventh get 429; a later lookup is still 429.
+        """
+        paths = [f"/api/invite/bad-burst-{i}{suffix}" for i in range(LOGIN_FAILURE_LIMIT + 2)]
+
+        statuses = env.call(_concurrent_lookups, env, method, paths, OTHER_IP)
+
+        bad_status = 200 if method == "GET" else 410
+        assert sorted(statuses) == [bad_status] * LOGIN_FAILURE_LIMIT + [429, 429]
+        _assert_error(env.browser(ip=OTHER_IP).get("/api/invite/bad-after"), 429,
+                      "too_many_attempts")
+
+    def test_concurrent_valid_lookups_are_not_counted_afterwards(self, env) -> None:
+        """
+        What it does: Three bad lookups, then two concurrent valid peeks, then
+                      two more bad lookups from the same IP.
+        Purpose: A valid lookup counts only while in flight: once it found the token
+                 its attempt is undone, so the next bad lookup is the fourth failure
+                 and the sixth failure is the one refused.
+        """
+        bob, _ = env.member("Bob")
+        token = env.invite("member", bob.id)
+        stranger = env.browser(ip=OTHER_IP)
+        for index in range(3):
+            stranger.get(f"/api/invite/bad-{index}")
+
+        statuses = env.call(
+            _concurrent_lookups, env, "GET", [f"/api/invite/{token}"] * 2, OTHER_IP
+        )
+        fourth = stranger.get("/api/invite/bad-3")
+        fifth = stranger.get("/api/invite/bad-4")
+        sixth = stranger.get("/api/invite/bad-5")
+
+        assert statuses == [200, 200]
+        assert fourth.json()["valid"] is False and fifth.json()["valid"] is False
+        _assert_error(sixth, 429, "too_many_attempts")
 
     def test_valid_peek_does_not_reset_the_throttle(self, env) -> None:
         """

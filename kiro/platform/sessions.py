@@ -522,13 +522,20 @@ class LoginThrottle:
             return None
         return max(1, math.ceil(failures[0] + LOGIN_WINDOW_SECONDS - now))
 
-    def record_failure(self, ip: str, kind: str) -> None:
+    def record_failure(self, ip: str, kind: str) -> float:
         """
         Count a failed login.
+
+        A token lookup also calls this before its first await, so concurrent
+        lookups from one IP count while they are in flight; a lookup that finds
+        a valid token then calls forget_failure with the returned time.
 
         Args:
             ip: Client IP.
             kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
+
+        Returns:
+            The time recorded for this failure.
 
         Raises:
             ValueError: If kind is not one of the throttle kinds.
@@ -543,6 +550,34 @@ class LoginThrottle:
         self._failures.move_to_end(key)
         while len(self._failures) > THROTTLE_MAX_IPS:
             self._failures.popitem(last=False)
+        return now
+
+    def forget_failure(self, ip: str, kind: str, recorded_at: float) -> None:
+        """
+        Undo one failure that record_failure counted at recorded_at.
+
+        Only that one failure is removed; the IP's other failures stay, so a
+        valid token cannot be replayed to clear the count. Nothing happens
+        when the failure already left the window or the entry was dropped.
+
+        Args:
+            ip: Client IP.
+            kind: THROTTLE_ADMIN or THROTTLE_MEMBER.
+            recorded_at: The time record_failure returned.
+
+        Raises:
+            ValueError: If kind is not one of the throttle kinds.
+        """
+        key = self._key(ip, kind)
+        failures = self._failures.get(key)
+        if failures is None:
+            return
+        try:
+            failures.remove(recorded_at)
+        except ValueError:
+            return
+        if not failures:
+            del self._failures[key]
 
     def record_success(self, ip: str, kind: str) -> None:
         """

@@ -914,6 +914,46 @@ class TestLoginThrottle:
         assert throttle.retry_after("192.0.2.2", THROTTLE_ADMIN) is None
         assert throttle.retry_after("198.51.100.7", THROTTLE_ADMIN) is None
 
+    def test_forget_failure_undoes_only_that_attempt(self, clock) -> None:
+        """
+        What it does: Counts five attempts (two at the same time), forgets one, then
+                      forgets an unknown time, an expired attempt and a dropped entry.
+        Purpose: Exactly one counted attempt is removed, the others stay; forgetting
+                 something no longer counted is a no-op and never raises.
+        """
+        throttle = LoginThrottle(clock)
+        times = []
+        for step in range(LOGIN_FAILURE_LIMIT):
+            times.append(throttle.record_failure("192.0.2.1", THROTTLE_MEMBER))
+            if step != 1:
+                clock.now += 1
+        assert times[1] == times[2] and times[0] == _START
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is not None
+
+        throttle.forget_failure("192.0.2.1", THROTTLE_MEMBER, times[1])
+
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is None
+        throttle.record_failure("192.0.2.1", THROTTLE_MEMBER)
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is not None
+        throttle.forget_failure("192.0.2.1", THROTTLE_MEMBER, _START - 999)
+        throttle.forget_failure("198.51.100.1", THROTTLE_MEMBER, _START)
+        throttle.forget_failure("192.0.2.1", THROTTLE_ADMIN, _START)
+        assert throttle.retry_after("192.0.2.1", THROTTLE_MEMBER) is not None
+
+    def test_forget_the_only_failure_drops_the_entry(self, clock) -> None:
+        """
+        What it does: Counts one attempt and forgets it.
+        Purpose: The (kind, IP) entry is removed, so forgotten attempts take no space.
+        """
+        throttle = LoginThrottle(clock)
+        recorded = throttle.record_failure("192.0.2.1", THROTTLE_MEMBER)
+
+        throttle.forget_failure("192.0.2.1", THROTTLE_MEMBER, recorded)
+
+        assert len(throttle) == 0
+        with pytest.raises(ValueError):
+            throttle.forget_failure("192.0.2.1", "invite", recorded)
+
     def test_tracking_is_bounded(self, clock) -> None:
         """
         What it does: Blocks one IP, then fails once from THROTTLE_MAX_IPS other (kind, IP) entries.

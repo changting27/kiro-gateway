@@ -29,7 +29,9 @@ Origin, and the join start and poll need a member session.
 
 Every token lookup counts as a member-kind login failure when the token is
 unknown, used or expired (Ruling R25), and a valid token never clears the
-count. Token values never reach a log line; logs name the invite id.
+count. The count is taken before the lookup's first await and undone for a
+valid token, so a concurrent burst from one IP is limited as well. Token
+values never reach a log line; logs name the invite id.
 
 Member responses never contain an account name, source, share cap, overage
 flag, reauth_due_at, db_path, pool id, key hash, or another member's key
@@ -296,9 +298,11 @@ async def _lookup_invite(
     """
     Look up an invite for a token from the URL, under the member-login throttle.
 
-    An unknown, used or expired token, or one for a missing or disabled
-    member, counts as a failed member login for the client IP. A valid token
-    never clears the count, so replaying one cannot reset it.
+    The lookup counts as a failed member login for the client IP before its
+    first await (_count_token_lookup), so a concurrent burst is limited too.
+    A valid token undoes only its own count; it never clears earlier
+    failures, so replaying one cannot reset them. An unknown, used or expired
+    token, or one for a missing or disabled member, stays counted.
 
     Args:
         runtime: The platform runtime.
@@ -312,16 +316,39 @@ async def _lookup_invite(
     Raises:
         PlatformApiError: 429 too_many_attempts with Retry-After.
     """
-    ip = client_ip(request, runtime.settings)
-    check_throttle(runtime, ip, THROTTLE_MEMBER, ATTEMPT_TOKEN_LOOKUP)
+    ip, counted_at = _count_token_lookup(runtime, request)
     invite = await runtime.invites.peek(token, kind)
     member = runtime.members.get(invite.target_member_id) if invite is not None else None
     problem = _invite_problem(kind, invite, member)
     if problem is not None:
-        runtime.throttle.record_failure(ip, THROTTLE_MEMBER)
         logger.warning(f"Lookup of {problem} from {ip}")
         return None, None
+    runtime.throttle.forget_failure(ip, THROTTLE_MEMBER, counted_at)
     return invite, member
+
+
+def _count_token_lookup(runtime: PlatformRuntime, request: Request) -> Tuple[str, float]:
+    """
+    Check the member-login throttle and count this token lookup as a failure.
+
+    Runs without awaiting, so concurrent lookups from one IP see each
+    other's counts: the sixth of a burst is refused even while the first
+    five are still in flight. The caller undoes the count with
+    LoginThrottle.forget_failure once the token proves valid.
+
+    Args:
+        runtime: The platform runtime.
+        request: The request (for the client IP).
+
+    Returns:
+        (client IP, the time the attempt was counted at).
+
+    Raises:
+        PlatformApiError: 429 too_many_attempts with Retry-After.
+    """
+    ip = client_ip(request, runtime.settings)
+    check_throttle(runtime, ip, THROTTLE_MEMBER, ATTEMPT_TOKEN_LOOKUP)
+    return ip, runtime.throttle.record_failure(ip, THROTTLE_MEMBER)
 
 
 def _invite_problem(kind: str, invite: Optional[Invite], member: Optional[Member]) -> Optional[str]:
@@ -705,18 +732,17 @@ async def redeem_invite(
         PlatformApiError: 429 too_many_attempts, or 410 invite_invalid for an
             unknown, used or expired token or a disabled member.
     """
-    ip = client_ip(request, runtime.settings)
-    check_throttle(runtime, ip, THROTTLE_MEMBER, ATTEMPT_TOKEN_LOOKUP)
+    ip, counted_at = _count_token_lookup(runtime, request)
     invite = await runtime.invites.peek(token, "member")
     result = await redeem_member_invite(runtime.invites, runtime.members, token)
     if result is None:
-        runtime.throttle.record_failure(ip, THROTTLE_MEMBER)
         invited = runtime.members.get(invite.target_member_id) if invite is not None else None
         problem = _invite_problem("member", invite, invited)
         logger.warning(
             f"Refused to redeem {problem or 'an unknown, used or expired member invite'} from {ip}"
         )
         raise _invite_invalid()
+    runtime.throttle.forget_failure(ip, THROTTLE_MEMBER, counted_at)
     member, key = result
     session = await start_session(request, response, runtime, member_id=member.id, is_admin=False)
     invite_label = f"invite {invite.id}" if invite is not None else "an invite"
