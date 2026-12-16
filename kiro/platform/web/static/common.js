@@ -25,6 +25,8 @@ let csrf = null;
 let sessionPromise = null;
 let loginReturn = null;
 let toastTimer = null;
+// Device flow panels that are polling, by storage key (one per flow)
+const livePanels = new Map();
 
 /** Fill {name} placeholders of a template. */
 export function fmt(template, values = {}) {
@@ -599,7 +601,9 @@ export function flowEndMessage(flow) {
  * end state. texts: {instructions, openAws, waiting, restart}. start()
  * returns a new flow, poll(id) the current one, cancel(id) (optional) ends
  * it; onDone(flow) runs on success. The flow id is kept in sessionStorage
- * under storageKey so a reload resumes the same login.
+ * under storageKey so a reload resumes the same login. One panel polls a
+ * storage key at a time: a panel that starts following a flow stops the
+ * one that followed it before, and renderSection stops the panels it removes.
  */
 export function deviceFlowPanel({ texts, start, poll, cancel, onDone, storageKey, showInstructions = true }) {
   const node = el("div", { class: "flow" });
@@ -613,6 +617,7 @@ export function deviceFlowPanel({ texts, start, poll, cancel, onDone, storageKey
     stopPoll = null;
     clearInterval(ticker);
     ticker = null;
+    if (livePanels.get(storageKey) === panel) livePanels.delete(storageKey);
   };
   const showEnd = (message) => {
     halt();
@@ -673,6 +678,9 @@ export function deviceFlowPanel({ texts, start, poll, cancel, onDone, storageKey
   };
   const follow = (flow) => {
     halt();
+    const other = livePanels.get(storageKey);
+    if (other) other.stop();
+    livePanels.set(storageKey, panel);
     remember(storageKey, flow.id);
     update(flow);
     if (flow.state === "pending") stopPoll = pollFlow(() => poll(flow.id), update, onPollError);
@@ -703,7 +711,15 @@ export function deviceFlowPanel({ texts, start, poll, cancel, onDone, storageKey
       showEnd(error.message);
     }
   }
-  return { node, begin, resume, stop: halt };
+  const panel = { node, begin, resume, stop: halt };
+  return panel;
+}
+
+/** Stop the device flow panels shown inside a node (its content is being replaced). */
+function stopPanelsIn(container) {
+  for (const panel of [...livePanels.values()]) {
+    if (container.contains(panel.node)) panel.stop();
+  }
 }
 
 // --- Page shell (sidebar) ---
@@ -758,6 +774,7 @@ export function buildShell({ who, items, onSelect }) {
 /** Replace the main area with a titled section; focus the title after a user navigation. */
 export function renderSection(title, userNavigated, ...content) {
   const main = document.getElementById("main");
+  stopPanelsIn(main);
   const heading = el("h1", { tabindex: "-1" }, title);
   clear(main).append(heading);
   appendChildren(main, content);
@@ -769,7 +786,8 @@ export function renderSection(title, userNavigated, ...content) {
  * Show one section of a page at a time. show(id, userNavigated) loads
  * sections[id]() ({title, nodes}) and renders it unless another show()
  * started meanwhile (a failed load was already toasted by api());
- * refresh() redraws the section on screen.
+ * refresh() redraws the section the user is on, the one last asked for,
+ * even while it is still loading.
  */
 export function sectionRouter(sections) {
   let token = 0;
@@ -777,6 +795,7 @@ export function sectionRouter(sections) {
   async function show(id, userNavigated) {
     token += 1;
     const mine = token;
+    current = id;
     let content;
     try {
       content = await sections[id]();
@@ -785,7 +804,6 @@ export function sectionRouter(sections) {
       return;
     }
     if (mine !== token) return;
-    current = id;
     renderSection(content.title, userNavigated, ...content.nodes);
   }
   const refresh = () => {

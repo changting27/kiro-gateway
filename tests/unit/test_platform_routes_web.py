@@ -1610,24 +1610,243 @@ class TestPages:
             assert response.headers["x-content-type-options"] == "nosniff"
 
 
+# A small fake DOM for running the page scripts in Node.js: elements with
+# attributes, children, listeners and simple selectors (tag, .class, #id),
+# a fake fetch answered by globalThis.fakeApi(method, path, body) -> [status,
+# data] (or a promise of it), and timers that run only when the test calls tick().
+_FAKE_DOM_JS = r"""
+class FakeNode {
+  constructor() { this.childNodes = []; this.parentNode = null; }
+  append(...items) {
+    for (const item of items) {
+      const node = item instanceof FakeNode ? item : new FakeText(String(item));
+      if (node.parentNode) node.parentNode.removeChild(node);
+      node.parentNode = this;
+      this.childNodes.push(node);
+    }
+  }
+  removeChild(node) {
+    this.childNodes = this.childNodes.filter((child) => child !== node);
+    node.parentNode = null;
+    return node;
+  }
+  replaceChildren(...items) {
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    this.append(...items);
+  }
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+  contains(node) {
+    for (let at = node; at; at = at.parentNode) if (at === this) return true;
+    return false;
+  }
+  get textContent() { return this.childNodes.map((child) => child.textContent).join(""); }
+  set textContent(value) { this.replaceChildren(String(value)); }
+}
+
+class FakeText extends FakeNode {
+  constructor(data) { super(); this.data = data; }
+  get textContent() { return this.data; }
+  set textContent(value) { this.data = String(value); }
+}
+
+function matches(node, selector) {
+  if (!(node instanceof FakeElement)) return false;
+  const parts = selector.match(/^([a-z0-9]*)((?:[.#][\w-]+)*)$/i);
+  if (!parts) throw new Error(`Selector not supported: ${selector}`);
+  if (parts[1] && node.tagName !== parts[1].toUpperCase()) return false;
+  return (parts[2].match(/[.#][\w-]+/g) || []).every((part) => (part[0] === "#"
+    ? node.getAttribute("id") === part.slice(1) : node.classList.contains(part.slice(1))));
+}
+
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map();
+    this.listeners = new Map();
+    this.disabled = false;
+    this.checked = false;
+    this.value = "";
+    this.open = false;
+    const names = () => (this.getAttribute("class") || "").split(/\s+/).filter(Boolean);
+    const write = (list) => this.attrs.set("class", list.join(" "));
+    this.classList = {
+      contains: (name) => names().includes(name),
+      add: (name) => { if (!names().includes(name)) write([...names(), name]); },
+      remove: (name) => write(names().filter((item) => item !== name)),
+      toggle: (name, on) => ((on ?? !names().includes(name))
+        ? this.classList.add(name) : this.classList.remove(name)),
+    };
+  }
+  get id() { return this.getAttribute("id") || ""; }
+  setAttribute(name, value) {
+    this.attrs.set(name, String(value));
+    if (name === "value") this.value = String(value);
+    if (name === "checked") this.checked = true;
+    if (name === "disabled") this.disabled = true;
+    if (name === "open") this.open = true;
+  }
+  getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+  hasAttribute(name) { return this.attrs.has(name); }
+  removeAttribute(name) { this.attrs.delete(name); }
+  addEventListener(type, handler) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(handler);
+  }
+  fire(type, extra = {}) {
+    const event = { type, target: this, preventDefault() {}, ...extra };
+    for (const handler of this.listeners.get(type) || []) handler(event);
+  }
+  click() { if (!this.disabled) this.fire("click"); }
+  focus() { fakeDocument.activeElement = this; }
+  select() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; this.fire("close"); }
+  querySelectorAll(selector) {
+    const found = [];
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (matches(child, selector)) found.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return found;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+const documentListeners = new Map();
+const fakeDocument = {
+  body: new FakeElement("body"),
+  activeElement: null,
+  visibilityState: "visible",
+  title: "",
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (namespace, tag) => new FakeElement(tag),
+  createTextNode: (data) => new FakeText(String(data)),
+  getElementById: (id) => fakeDocument.body.querySelector(`#${id}`),
+  querySelector: (selector) => fakeDocument.body.querySelector(selector),
+  addEventListener(type, handler) {
+    if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+    documentListeners.get(type).add(handler);
+  },
+  removeEventListener(type, handler) {
+    if (documentListeners.has(type)) documentListeners.get(type).delete(handler);
+  },
+};
+
+const storage = new Map();
+const windowListeners = new Map();
+const fakeWindow = {
+  sessionStorage: {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => { storage.set(key, String(value)); },
+    removeItem: (key) => { storage.delete(key); },
+  },
+  location: {
+    hash: "", pathname: "/", search: "", origin: "http://testserver", assigned: null,
+    assign(url) { this.assigned = url; },
+  },
+  addEventListener(type, handler) {
+    if (!windowListeners.has(type)) windowListeners.set(type, []);
+    windowListeners.get(type).push(handler);
+  },
+};
+
+let timers = [];
+let nextTimer = 1;
+const addTimer = (handler, repeat) => {
+  timers.push({ id: nextTimer, handler, repeat });
+  nextTimer += 1;
+  return nextTimer - 1;
+};
+const dropTimer = (id) => { timers = timers.filter((timer) => timer.id !== id); };
+
+export const apiCalls = [];
+globalThis.fakeApi = () => [404, { error: "not_found", message: "Not found." }];
+globalThis.fetch = async (path, init) => {
+  const body = init.body === undefined ? undefined : JSON.parse(init.body);
+  apiCalls.push([init.method, path, body]);
+  const [status, data] = await globalThis.fakeApi(init.method, path, body);
+  return {
+    ok: status >= 200 && status < 300, status,
+    headers: { get: () => null },
+    json: async () => data,
+  };
+};
+globalThis.document = fakeDocument;
+globalThis.window = fakeWindow;
+globalThis.Node = FakeNode;
+globalThis.setTimeout = (handler) => addTimer(handler, false);
+globalThis.setInterval = (handler) => addTimer(handler, true);
+globalThis.clearTimeout = dropTimer;
+globalThis.clearInterval = dropTimer;
+
+/** Let pending promises and their follow-ups run. */
+export async function settle() {
+  for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Run every pending timer once (as if its delay passed), then settle. */
+export async function tick() {
+  const due = timers;
+  timers = timers.filter((timer) => timer.repeat);
+  for (const timer of due) timer.handler();
+  await settle();
+}
+
+/** How many device-flow pollers are live (each listens for visibilitychange). */
+export function pollers() {
+  return documentListeners.has("visibilitychange") ? documentListeners.get("visibilitychange").size : 0;
+}
+
+/** Go to a section of a page built by buildShell. */
+export async function navigate(id) {
+  fakeWindow.location.hash = `#${id}`;
+  for (const handler of windowListeners.get("hashchange") || []) handler();
+  await settle();
+}
+
+/** The page skeleton of admin.html and me.html (login and invite pages use only main and toast). */
+export function shellPage() {
+  const shell = new FakeElement("div");
+  shell.setAttribute("class", "shell");
+  const parts = [["button", "menu-button"], ["span", "topbar-brand"], ["nav", "sidebar"], ["main", "main"]];
+  for (const [tag, id] of parts) {
+    const node = new FakeElement(tag);
+    node.setAttribute("id", id);
+    shell.append(node);
+  }
+  const toastRegion = new FakeElement("div");
+  toastRegion.setAttribute("id", "toast");
+  fakeDocument.body.replaceChildren(shell, toastRegion);
+  return fakeDocument.getElementById("main");
+}
+"""
+
+
 _NODE = shutil.which("node")
 _needs_node = pytest.mark.skipif(_NODE is None, reason="Node.js is not installed")
 
 
-def _run_common_js(tmp_path: Path, body: str, tz: str = "UTC") -> Any:
+def _run_web_js(tmp_path: Path, body: str, tz: str = "UTC") -> Any:
     """
-    Run an ES module beside copies of common.js and strings.js in Node.js.
+    Run an ES module beside copies of the static scripts and dom.js (_FAKE_DOM_JS) in Node.js.
 
     Args:
         tmp_path: Scratch directory for the copies and the script.
-        body: Module code that imports from "./common.js" and prints one JSON value.
+        body: Module code that imports from "./common.js" (or "./dom.js" first, then
+            the page scripts) and prints one JSON value.
         tz: Time zone of the script's local dates.
 
     Returns:
         The JSON value the script printed.
     """
-    for name in ("common.js", "strings.js"):
-        shutil.copyfile(_STATIC_DIR / name, tmp_path / name)
+    for path in _STATIC_DIR.glob("*.js"):
+        shutil.copyfile(path, tmp_path / path.name)
+    (tmp_path / "dom.js").write_text(_FAKE_DOM_JS, encoding="utf-8")
     (tmp_path / "package.json").write_text('{"type": "module"}', encoding="utf-8")
     script = tmp_path / "probe.js"
     script.write_text(body, encoding="utf-8")
@@ -1833,7 +2052,7 @@ class TestScriptHelpers:
         """
         cases = list(_SAME_ORIGIN_PATHS + _OTHER_PATHS) + ["#top"]
 
-        results = _run_common_js(tmp_path, (
+        results = _run_web_js(tmp_path, (
             'import { safeHref, safeNext, samePath } from "./common.js";\n'
             f"const cases = {json.dumps(cases)};\n"
             "console.log(JSON.stringify(cases.map((c) => [samePath(c), safeNext(c), safeHref(c)])));\n"
@@ -1888,7 +2107,7 @@ class TestScriptHelpers:
             [418, "teapot", "I'm a teapot"],
         ]
 
-        texts = _run_common_js(tmp_path, (
+        texts = _run_web_js(tmp_path, (
             'import { errorText } from "./common.js";\n'
             f"const cases = {json.dumps(cases)};\n"
             "console.log(JSON.stringify(cases.map((c) => errorText(...c))));\n"
@@ -1947,7 +2166,7 @@ class TestScriptHelpers:
         Purpose: formatResetDate shows the UTC day ("M 月 1 日") everywhere; the
                  local formatDate shows the day before west of UTC.
         """
-        month, reset, local = _run_common_js(tmp_path, (
+        month, reset, local = _run_web_js(tmp_path, (
             'import { formatDate, formatResetDate } from "./common.js";\n'
             "const now = new Date();\n"
             "const ts = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) / 1000;\n"
@@ -1967,3 +2186,158 @@ class TestScriptHelpers:
             text = (_STATIC_DIR / name).read_text(encoding="utf-8")
             assert re.search(r"formatResetDate\(\w+\.resets_at\)", text), name
             assert re.search(r"formatDate\([\w.]*(?:resets_at|recovers_at)", text) is None, name
+
+
+# Shared by the page-script probes: a pending device flow and a button finder.
+_PROBE_PRELUDE = """
+const pending = (id) => ({
+  id, state: "pending", user_code: "ABCD-EFGH",
+  verification_uri: "https://device.example.com/", expires_at: Date.now() / 1000 + 600,
+});
+const button = (root, text) => root.querySelectorAll("button").find((node) => node.textContent === text);
+"""
+
+
+@_needs_node
+class TestPageScripts:
+    """The page scripts' behaviour, run in Node.js on a fake DOM."""
+
+    def test_one_poller_per_flow_and_none_after_a_redraw(self, tmp_path) -> None:
+        """
+        What it does: Starts a device flow panel in the main area, starts a second
+        panel for the same flow, one outside the main area, then redraws the section.
+        Purpose: The second panel takes over the flow (one poller, one poll per
+                 tick); a redraw stops the pollers of the panels it replaces only.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { pollers, shellPage, tick } from "./dom.js";\n'
+            'import { deviceFlowPanel, renderSection } from "./common.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+const polls = [];
+const make = (key, id) => deviceFlowPanel({
+  texts: { instructions: "i", openAws: "o", waiting: "w {minutes}", restart: "r" },
+  storageKey: key, start: async () => pending(id),
+  poll: async (flowId) => { polls.push(flowId); return pending(flowId); }, onDone: () => {},
+});
+const counts = [];
+const first = make("k", "f1");
+renderSection("A", false, first.node);
+await first.begin();
+counts.push(pollers());
+const second = make("k", "f1");
+main.append(second.node);
+await second.begin();
+counts.push(pollers());
+polls.length = 0;
+await tick();
+counts.push(polls.length);
+const sheet = make("other", "f2");
+document.body.append(sheet.node);
+await sheet.begin();
+counts.push(pollers());
+renderSection("B", false);
+counts.push(pollers());
+polls.length = 0;
+await tick();
+console.log(JSON.stringify([counts, polls]));
+"""))
+
+        assert result == [[1, 1, 1, 2, 1], ["f2"]]
+
+    def test_admin_redraw_stops_a_reauth_and_a_second_click_resumes_one(self, tmp_path) -> None:
+        """
+        What it does: On the admin accounts section, starts a re-authorization,
+        pauses the account (the section redraws), then presses 重新授权 twice.
+        Purpose: The redraw stops the poller; each later press resumes the same
+                 flow with exactly one poller.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { apiCalls, navigate, pollers, settle, shellPage } from "./dom.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+const account = {
+  id: 1, name: "Laptop", status: "healthy", reauth_prompt: false, usage: null, owner: null,
+  share_cap: null, overage_allowed: false, paused: false, source: "admin_login", shared_this_month: 0,
+};
+globalThis.fakeApi = (method, path) => {
+  const answers = {
+    "GET /api/session": { role: "admin", csrf_token: "csrf-EXAMPLE" },
+    "GET /api/admin/overview": { period: "2026-12", resets_at: 1798761600, accounts_available: 1,
+      accounts_total: 1, credits_this_month: 0, active_members: 0, debug_logging: false,
+      device_login_configured: true },
+    "GET /api/admin/settings": { team_mode: false, default_concurrency: 5 },
+    "GET /api/admin/accounts": { items: [account] },
+    "GET /api/admin/members": { items: [] },
+    "PATCH /api/admin/accounts/1": account,
+    "POST /api/admin/accounts/1/reauth": pending("f1"),
+    "GET /api/admin/flows/f1": pending("f1"),
+  };
+  const answer = answers[`${method} ${path}`];
+  return answer ? [200, answer] : [404, { error: "not_found", message: "Not found." }];
+};
+await import("./admin.js");
+await settle();
+await navigate("accounts");
+const counts = [];
+button(main, "重新授权").click();
+await settle();
+counts.push(pollers());
+button(main, "暂停").click();
+await settle();
+counts.push(pollers());
+button(main, "重新授权").click();
+await settle();
+counts.push(pollers());
+button(main, "重新授权").click();
+await settle();
+counts.push(pollers());
+const starts = apiCalls.filter(([method, path]) => path.endsWith("/reauth")).length;
+console.log(JSON.stringify([counts, starts]));
+"""))
+
+        assert result == [[1, 0, 1, 1], 1]
+
+    def test_member_reauth_done_redraws_the_section_the_user_is_on(self, tmp_path) -> None:
+        """
+        What it does: On the member accounts section, starts a re-authorization,
+        moves to 我的 Key while that section is still loading, then lets the
+        login succeed before the key section arrives.
+        Purpose: onDone redraws the section the user moved to, not 接入账号.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { navigate, settle, shellPage, tick } from "./dom.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+window.location.hash = "#accounts";
+let flowState = "pending";
+let releaseKey = null;
+const keyGate = new Promise((resolve) => { releaseKey = resolve; });
+globalThis.fakeApi = (method, path) => {
+  if (path === "/api/me/key") {
+    return keyGate.then(() => [200, { last4: "1234", created_at: 1798761600, last_used_at: null }]);
+  }
+  const answers = {
+    "GET /api/session": { role: "member", member: { name: "Alice", is_owner: true }, csrf_token: "c" },
+    "GET /api/me/accounts": { items: [{ id: 7, joined_at: 1798761600, reauth_prompt: true,
+      paused: false, total_credits: 0, by_member: [] }] },
+    "POST /api/me/accounts/7/reauth": pending("f2"),
+    "GET /api/me/flows/f2": { ...pending("f2"), state: flowState },
+  };
+  const answer = answers[`${method} ${path}`];
+  return answer ? [200, answer] : [404, { error: "not_found", message: "Not found." }];
+};
+await import("./me.js");
+await settle();
+const before = main.querySelector("h1").textContent;
+button(main, "重新授权").click();
+await settle();
+await navigate("key");
+flowState = "succeeded";
+await tick();
+releaseKey();
+await settle();
+console.log(JSON.stringify([before, main.querySelector("h1").textContent]));
+"""))
+
+        assert result == ["接入账号", "我的 Key"]

@@ -89,7 +89,7 @@ function reauthBanner(item) {
       texts: { instructions: S.flow.instructions, openAws: S.flow.openAws, waiting: S.flow.waiting, restart: S.flow.restart },
       start: () => api(`/api/me/accounts/${item.id}/reauth`, { method: "POST", quiet: true }),
       poll: (id) => api(`/api/me/flows/${encodeURIComponent(id)}`, { quiet: true }),
-      onDone: () => { toast(S.me.accounts.reauthDone); route("accounts", false); },
+      onDone: () => { toast(S.me.accounts.reauthDone); router.refresh(); },
       storageKey: `kg-me-reauth-${item.id}`,
     });
     area.replaceChildren(panel.node);
@@ -104,7 +104,7 @@ function accountGroup(item) {
   const toggle = button(item.paused ? S.me.accounts.resume : S.me.accounts.pause);
   toggle.addEventListener("click", () => busy(toggle, async () => {
     await api(`/api/me/accounts/${item.id}/${item.paused ? "resume" : "pause"}`, { method: "POST" });
-    route("accounts", false);
+    router.refresh();
   }));
   const leave = confirmButton(S.me.accounts.leave, slot, {
     message: S.me.accounts.leaveConfirm,
@@ -112,7 +112,7 @@ function accountGroup(item) {
     onConfirm: async () => {
       await api(`/api/me/accounts/${item.id}`, { method: "DELETE" });
       toast(S.me.accounts.left);
-      route("accounts", false);
+      router.refresh();
     },
   });
   const people = item.by_member.length
