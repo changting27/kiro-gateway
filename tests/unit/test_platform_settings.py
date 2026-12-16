@@ -225,3 +225,42 @@ class TestValidatePlatformSettings:
         errors = _errors(tmp_path, profile_arn="arn:aws:iam::111122223333:role/x")
 
         assert any("PLATFORM_PROFILE_ARN" in e for e in errors)
+
+    def test_default_concurrency_above_the_member_maximum(self, tmp_path) -> None:
+        """
+        What it does: PLATFORM_DEFAULT_CONCURRENCY was set to 65 (kiro.config clamps the
+        value it uses to 64).
+        Purpose: Phase 2: startup names the setting, the limit and the value set
+        instead of silently running with a different default.
+        """
+        errors = _errors(tmp_path, requested_default_concurrency=65, default_concurrency=64)
+
+        assert errors == [
+            "PLATFORM_DEFAULT_CONCURRENCY must be at most 64, the highest concurrency a "
+            "member can have (it is set to 65)."
+        ]
+
+    @pytest.mark.parametrize("value", [64, 1, 0, -3])
+    def test_default_concurrency_up_to_the_maximum_is_accepted(self, tmp_path, value) -> None:
+        """
+        What it does: PLATFORM_DEFAULT_CONCURRENCY set to 64, 1, 0 and -3.
+        Purpose: 64 is inclusive; values below 1 keep their old behaviour (kiro.config
+        raises them to 1 without an error).
+        """
+        assert _errors(tmp_path, requested_default_concurrency=value) == []
+
+    def test_from_config_reads_the_concurrency_as_set(self, monkeypatch, tmp_path) -> None:
+        """
+        What it does: Patches the clamped and the as-set concurrency in kiro.config.
+        Purpose: PlatformSettings keeps both: the clamped value members get and the
+        value the startup check validates.
+        """
+        import kiro.config as config
+
+        monkeypatch.setattr(config, "PLATFORM_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setattr(config, "PLATFORM_DEFAULT_CONCURRENCY", 64)
+        monkeypatch.setattr(config, "_PLATFORM_DEFAULT_CONCURRENCY_RAW", 200)
+
+        settings = PlatformSettings.from_config()
+
+        assert (settings.default_concurrency, settings.requested_default_concurrency) == (64, 200)

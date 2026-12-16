@@ -1779,6 +1779,30 @@ class TestPlatformConfig:
 
         assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 1
 
+    @pytest.mark.parametrize(
+        ("value", "expected"), [("64", 64), ("65", 64), ("1000", 64), ("63", 63)]
+    )
+    def test_platform_concurrency_ceiling_is_the_member_maximum(
+        self, monkeypatch, value, expected
+    ):
+        """
+        What it does: Sets PLATFORM_DEFAULT_CONCURRENCY at, above and below 64.
+        Purpose: The default never exceeds the highest concurrency a member can have
+        (kiro.platform.members.MAX_CONCURRENCY), so creating a member without an
+        explicit limit cannot fail; the value as set still reaches the platform
+        settings, whose startup check rejects anything above 64.
+        """
+        from kiro.platform.members import MAX_CONCURRENCY
+        from kiro.platform.settings import PlatformSettings
+
+        cfg = self._reload(monkeypatch, PLATFORM_DEFAULT_CONCURRENCY=value)
+
+        assert cfg.PLATFORM_DEFAULT_CONCURRENCY == expected
+        assert MAX_CONCURRENCY == 64
+        settings = PlatformSettings.from_config()
+        assert settings.default_concurrency == expected
+        assert settings.requested_default_concurrency == int(value)
+
 
 def test_env_example_documents_platform_settings():
     """

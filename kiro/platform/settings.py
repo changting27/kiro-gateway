@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, List
 from urllib.parse import urlparse
 
+from kiro.platform.members import MAX_CONCURRENCY
+
 _MIN_ADMIN_SECRET_LENGTH = 16
 _BUILDER_ID_HOST = "view.awsapps.com"
 _REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d$")
@@ -51,7 +53,9 @@ class PlatformSettings:
         profile_arn: CodeWhisperer profile ARN used by joined accounts.
         team_mode: Allow serving the UI on a non-loopback address.
         allow_plain_http: Allow team mode without TLS.
-        default_concurrency: Concurrent requests per member by default.
+        default_concurrency: Concurrent requests per member by default (1..64).
+        requested_default_concurrency: PLATFORM_DEFAULT_CONCURRENCY as set, before
+            kiro.config kept it within 1..64; validated at startup.
         usage_retention_days: Days of usage rows to keep.
         snapshot_keep: Daily database snapshots to keep (0 = none).
     """
@@ -65,6 +69,7 @@ class PlatformSettings:
     team_mode: bool
     allow_plain_http: bool
     default_concurrency: int
+    requested_default_concurrency: int
     usage_retention_days: int
     snapshot_keep: int
 
@@ -88,6 +93,7 @@ class PlatformSettings:
             team_mode=config.PLATFORM_TEAM_MODE,
             allow_plain_http=config.PLATFORM_ALLOW_PLAIN_HTTP,
             default_concurrency=config.PLATFORM_DEFAULT_CONCURRENCY,
+            requested_default_concurrency=config._PLATFORM_DEFAULT_CONCURRENCY_RAW,
             usage_retention_days=config.PLATFORM_USAGE_RETENTION_DAYS,
             snapshot_keep=config.PLATFORM_SNAPSHOT_KEEP,
         )
@@ -114,6 +120,7 @@ class PlatformSettings:
             team_mode=False,
             allow_plain_http=False,
             default_concurrency=24,
+            requested_default_concurrency=24,
             usage_retention_days=90,
             snapshot_keep=7,
         )
@@ -183,6 +190,13 @@ def validate_platform_settings(
 
     if settings.proxy_api_key == DEFAULT_PROXY_API_KEY:
         errors.append("Set PROXY_API_KEY to your own value; the built-in default is public.")
+
+    if settings.requested_default_concurrency > MAX_CONCURRENCY:
+        errors.append(
+            f"PLATFORM_DEFAULT_CONCURRENCY must be at most {MAX_CONCURRENCY}, the highest "
+            f"concurrency a member can have (it is set to "
+            f"{settings.requested_default_concurrency})."
+        )
 
     sso_values = (settings.sso_start_url, settings.sso_region, settings.profile_arn)
     if any(sso_values):

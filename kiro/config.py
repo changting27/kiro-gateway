@@ -998,10 +998,11 @@ PLATFORM_ALLOW_PLAIN_HTTP: bool = os.getenv(
     "PLATFORM_ALLOW_PLAIN_HTTP", "false"
 ).lower() in ("true", "1", "yes")
 
-# Concurrent requests allowed per member unless the member overrides it
-PLATFORM_DEFAULT_CONCURRENCY: int = max(
-    1, int(os.getenv("PLATFORM_DEFAULT_CONCURRENCY", "24"))
-)
+# Concurrent requests allowed per member unless the member overrides it, kept
+# within 1..64 (64 is kiro.platform.members.MAX_CONCURRENCY). The value as set
+# is kept too: with the platform on, startup rejects a value above 64.
+_PLATFORM_DEFAULT_CONCURRENCY_RAW: int = int(os.getenv("PLATFORM_DEFAULT_CONCURRENCY", "24"))
+PLATFORM_DEFAULT_CONCURRENCY: int = min(64, max(1, _PLATFORM_DEFAULT_CONCURRENCY_RAW))
 
 # Days of per-request usage rows to keep
 PLATFORM_USAGE_RETENTION_DAYS: int = max(
