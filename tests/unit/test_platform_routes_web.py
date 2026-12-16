@@ -2,17 +2,21 @@
 
 """
 Unit tests for kiro.platform.routes_web: the session endpoints, CSRF and
-Origin checks, login throttling, UI security headers and the platform JSON
-error shape.
+Origin checks, login throttling, UI security headers, the platform JSON
+error shape, and the web pages and static files.
 """
 
 import contextlib
+import json
+import re
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple
 
 import pytest
 from fastapi.testclient import TestClient
 from loguru import logger
 
+import kiro.platform
 from kiro.platform.sessions import (
     CSRF_HEADER,
     LOGIN_FAILURE_LIMIT,
@@ -939,3 +943,429 @@ class TestThrottleKinds:
 
         assert platform_runtime.throttle.retry_after("testclient", THROTTLE_ADMIN) is not None
         assert test_client.post("/api/login/member", json={"key": key}).status_code == 200
+
+
+# --- Web pages and static files ---
+
+_WEB_DIR = Path(kiro.platform.__file__).resolve().parent / "web"
+_STATIC_DIR = _WEB_DIR / "static"
+_PAGE_NAMES = ("admin", "me", "login", "invite", "join")
+_HTML_INJECTION_APIS = (
+    "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
+)
+_JOIN_FORBIDDEN_TERMS = ("共享上限", "超额", "有效期")
+# createElementNS needs the SVG namespace name; it is an identifier, never fetched.
+_SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+
+# Exact copy from the Member and Join sections of the plan ({...} are placeholders).
+_MEMBER_COPY = (
+    "我的用量",
+    "我的 Key",
+    "接入账号",
+    "退出登录",
+    "还可以用 {n} credits",
+    "本月 {percent}% · {count} 次请求",
+    "并发上限 {n} · 超出后返回 429",
+    "{date}重置",
+    "流式",
+    "重置",
+    "Key 只在生成时显示一次，网关只保存哈希。重置后旧 Key 立即失效。",
+    "{date}接入的账号",
+    "退出后网关会删除为这个账号保存的登录凭据，你本机的 kiro-cli 不受影响。",
+    "这个账号需要重新授权",
+    "重新授权",
+)
+_JOIN_COPY = (
+    "先用你的成员 Key 登录",
+    "这个邀请是发给其他成员的，请用受邀成员的 Key 登录。",
+    "把你的账号加入团队",
+    "管理员邀请你把 Kiro 账号接入团队网关。接入后，团队成员可以使用这个账号的额度。"
+    "你随时可以暂停或退出。",
+    "我同意把本账号的额度共享给团队。",
+    "继续",
+    "在 AWS 登录",
+    "打开下面的链接，在 AWS 页面输入这个代码，然后完成登录和 MFA。",
+    "打开 AWS 登录页",
+    "等待你在 AWS 完成登录… 代码 {minutes} 分钟后失效",
+    "重新开始",
+    "已加入",
+    "账号已进入团队账号池。你可以在“接入账号”页面查看它被谁用了多少，随时暂停或退出。",
+    "打开“接入账号”",
+)
+_ADMIN_LOGIN_INVITE_COPY = (
+    "成员",
+    "管理员",
+    "登录",
+    "尝试次数过多，请在 {seconds} 秒后重试",
+    "概览", "账号", "用量", "审计", "设置",
+    "可用账号", "本月已用", "活跃成员",
+    "调试日志已开启，请求内容会写入磁盘",
+    "未命名账号",
+    "Kiro 端已开启超额，未使用",
+    "需要重新授权",
+    "已暂停",
+    "重命名", "暂停", "恢复", "共享上限", "允许超额", "重新检查", "移除",
+    "邀请账号主人",
+    "添加账号",
+    "使用本机 kiro-cli 数据库",
+    "用 AWS 登录",
+    "链接 24 小时内有效，只能使用一次",
+    "新建成员", "修改", "追加额度", "停用", "启用", "吊销 Key", "重新邀请", "不限",
+    "加载更多",
+    "欢迎加入 Kiro 网关",
+    "生成我的 Key",
+    "打开我的用量",
+    "邀请链接已失效，请联系管理员重新发送。",
+)
+
+
+def _web_files() -> List[Path]:
+    """Every file under kiro/platform/web/."""
+    return sorted(path for path in _WEB_DIR.rglob("*") if path.is_file())
+
+
+def _strings() -> Dict[str, Any]:
+    """The S object of strings.js, parsed as the strict JSON it is written in."""
+    text = (_STATIC_DIR / "strings.js").read_text(encoding="utf-8")
+    start = text.index("{", text.index("export const S"))
+    return json.loads(text[start:text.rindex("}") + 1])
+
+
+def _leaves(value: Any) -> List[str]:
+    """Every string inside a nested dict/list."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [leaf for item in value.values() for leaf in _leaves(item)]
+    if isinstance(value, list):
+        return [leaf for item in value for leaf in _leaves(item)]
+    return []
+
+
+def _platform_sources() -> str:
+    """The Python sources of kiro/platform/ (to find codes the UI must name)."""
+    root = _WEB_DIR.parent
+    return "\n".join(path.read_text(encoding="utf-8") for path in sorted(root.glob("*.py")))
+
+
+def _sign_in_member(client: TestClient, run_sync: Any, runtime: Any, name: str = "Alice") -> Any:
+    """Create a member with a key and sign the client in as it."""
+    member, key = _member_with_key(run_sync, runtime, name)
+    assert client.post("/api/login/member", json={"key": key}).status_code == 200
+    return member
+
+
+class TestPages:
+    """The HTML pages, the static allow-list and the rules the assets follow."""
+
+    def test_pages_render_without_session(self, test_client, platform_runtime) -> None:
+        """
+        What it does: Opens the login, invite and join pages signed out.
+        Purpose: They always render as HTML that loads the shared stylesheet.
+        """
+        for path in ("/login", "/invite/x", "/join/x"):
+            response = test_client.get(path)
+
+            assert response.status_code == 200, path
+            assert response.headers["content-type"] == "text/html; charset=utf-8"
+            assert "/static/app.css" in response.text
+
+    def test_admin_and_me_redirect_to_login(self, test_client, platform_runtime, run_sync) -> None:
+        """
+        What it does: Opens /admin and /me signed out, as the admin and as a member.
+        Purpose: 303 to the login page with next unless the session matches the page.
+        """
+        for path in ("/admin", "/me"):
+            response = test_client.get(path, follow_redirects=False)
+            assert response.status_code == 303
+            assert response.headers["location"] == f"/login?next={path}"
+
+        _admin_login(test_client, platform_runtime)
+        assert test_client.get("/admin", follow_redirects=False).status_code == 200
+        as_admin = test_client.get("/me", follow_redirects=False)
+        assert as_admin.status_code == 303
+        assert as_admin.headers["location"] == "/login?next=/me"
+
+        test_client.cookies.clear()
+        _sign_in_member(test_client, run_sync, platform_runtime)
+        me = test_client.get("/me", follow_redirects=False)
+        assert me.status_code == 200
+        assert me.headers["content-type"] == "text/html; charset=utf-8"
+        as_member = test_client.get("/admin", follow_redirects=False)
+        assert as_member.status_code == 303
+        assert as_member.headers["location"] == "/login?next=/admin"
+
+    def test_static_allow_list(self, test_client, platform_runtime) -> None:
+        """
+        What it does: Fetches app.css, then traversal, encoded and unknown names.
+        Purpose: Only allow-listed names are served; everything else is 404.
+        """
+        css = test_client.get("/static/app.css")
+        assert css.status_code == 200
+        assert css.headers["content-type"] == "text/css; charset=utf-8"
+
+        for path in (
+            "/static/../main.py",
+            "/static/%2e%2e/main.py",
+            "/static/%2e%2e%2fmain.py",
+            "/static/..%2fmain.py",
+            "/static/nope.js",
+            "/static/sub/x.js",
+            "/static/APP.CSS",
+            "/static/strings.js.map",
+        ):
+            response = test_client.get(path)
+            assert response.status_code == 404, path
+            assert b"import " not in response.content
+
+    def test_pages_have_no_external_urls_or_inline_code(self) -> None:
+        """
+        What it does: Scans every file under web/.
+        Purpose: No external URL, inline script, style attribute or element,
+                 inline event handler or javascript: URL (the CSP holds).
+        """
+        files = _web_files()
+        assert {path.name for path in files} >= {f"{name}.html" for name in _PAGE_NAMES}
+
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            unquoted = text.replace(f'"{_SVG_NAMESPACE}"', '""')
+            assert "http://" not in unquoted and "https://" not in unquoted, path.name
+            assert re.search(r"<script(?![^>]*\bsrc=)[^>]*>", text) is None, path.name
+            assert re.search(r"\bstyle\s*=", text) is None, path.name
+            assert re.search(r"<style\b", text, re.IGNORECASE) is None, path.name
+            if path.suffix == ".html":
+                assert re.search(r"\son[a-z]+\s*=", text, re.IGNORECASE) is None, path.name
+            assert re.search(r"\bon[a-z]+\s*=\s*[\"'`]", text, re.IGNORECASE) is None, path.name
+            assert re.search(r"\.on[a-z]+\s*=", text) is None, path.name
+            assert "javascript:" not in text.lower(), path.name
+            assert re.search(r"setAttribute\(\s*[\"'](style|on)", text) is None, path.name
+
+    def test_scripts_avoid_html_injection_apis(self) -> None:
+        """
+        What it does: Scans every file under web/static/.
+        Purpose: Text reaches the DOM only through textContent and setAttribute.
+        """
+        files = sorted(_STATIC_DIR.iterdir())
+        assert any(path.suffix == ".js" for path in files)
+
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            for api in _HTML_INJECTION_APIS:
+                assert api not in text, f"{path.name} uses {api}"
+
+    def test_strings_cover_approved_copy(self) -> None:
+        """
+        What it does: Parses strings.js and looks for the approved sentences.
+        Purpose: Every quoted Member and Join sentence is a string of its own;
+                 the Join copy lives in the join section.
+        """
+        strings = _strings()
+        everything = set(_leaves(strings))
+        join = set(_leaves(strings["join"]))
+
+        for text in _MEMBER_COPY:
+            assert text in everything, text
+        for text in _JOIN_COPY:
+            assert text in join, text
+
+    def test_join_page_has_no_admin_rule_terms(self) -> None:
+        """
+        What it does: Reads join.html, join.js and the join section of strings.js.
+        Purpose: The owner never sees sharing rules, overage or expiry terms.
+        """
+        texts = [
+            (_WEB_DIR / "pages" / "join.html").read_text(encoding="utf-8"),
+            (_STATIC_DIR / "join.js").read_text(encoding="utf-8"),
+            json.dumps(_strings()["join"], ensure_ascii=False),
+        ]
+
+        for text in texts:
+            for term in _JOIN_FORBIDDEN_TERMS:
+                assert term not in text
+
+    def test_pages_send_security_headers(self, test_client, platform_runtime) -> None:
+        """
+        What it does: Reads /admin (signed in and out), /me, /login and /static/app.css.
+        Purpose: Every page and asset carries the platform CSP.
+        """
+        responses = [
+            test_client.get("/admin", follow_redirects=False),
+            test_client.get("/me", follow_redirects=False),
+            test_client.get("/login"),
+            test_client.get("/static/app.css"),
+        ]
+        _admin_login(test_client, platform_runtime)
+        responses.append(test_client.get("/admin", follow_redirects=False))
+
+        for response in responses:
+            assert response.headers["content-security-policy"] == _EXPECTED_CSP
+            assert response.headers["x-content-type-options"] == "nosniff"
+
+
+_STRING_PATH_RE = re.compile(r"\bS((?:\.[A-Za-z_][A-Za-z0-9_]*)+)")
+_JOIN_PAGE_SECTIONS = ("join", "flow", "errors", "common")
+
+
+def _resolve(strings: Dict[str, Any], dotted: str) -> Any:
+    """Follow a dotted path such as ".join.title" into the strings object."""
+    node: Any = strings
+    for part in dotted.strip(".").split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+class TestPagesEdgeCases:
+    """What the pages must keep doing at the edges."""
+
+    def test_pages_and_assets_404_when_platform_off(self, test_client) -> None:
+        """
+        What it does: Opens every page and an asset with the platform off.
+        Purpose: Plain 404 without security headers; nothing hints at the platform.
+        """
+        for path in ("/admin", "/me", "/login", "/invite/x", "/join/x", "/static/app.css"):
+            response = test_client.get(path, follow_redirects=False)
+
+            assert response.status_code == 404, path
+            assert "content-security-policy" not in response.headers
+            assert b"/static/" not in response.content
+
+    def test_root_and_health_keep_their_json(self, test_client, platform_runtime) -> None:
+        """
+        What it does: Reads / and /health with the platform on.
+        Purpose: They stay the OpenAI router's JSON health checks, not a page.
+        """
+        root = test_client.get("/")
+        health = test_client.get("/health")
+
+        assert root.json()["status"] == "ok"
+        assert health.json()["status"] == "healthy"
+        assert "content-security-policy" not in root.headers
+
+    def test_every_static_file_is_served_with_its_type(self, test_client, platform_runtime) -> None:
+        """
+        What it does: Fetches every file in web/static/ and compares the bytes.
+        Purpose: The allow-list is exactly the directory, each with the right type.
+        """
+        from kiro.platform.routes_web import STATIC_FILES
+
+        names = {path.name for path in _STATIC_DIR.iterdir() if path.is_file()}
+        assert set(STATIC_FILES) == names
+        assert {"app.css", "strings.js", "common.js", "admin.js", "me.js",
+                "login.js", "invite.js", "join.js"} <= names
+
+        for name in sorted(names):
+            response = test_client.get(f"/static/{name}")
+            expected = "text/css" if name.endswith(".css") else "text/javascript"
+            assert response.status_code == 200, name
+            assert response.headers["content-type"] == f"{expected}; charset=utf-8"
+            assert response.content == (_STATIC_DIR / name).read_bytes()
+
+    def test_static_route_asks_for_revalidation(self, platform_runtime) -> None:
+        """
+        What it does: Serves app.css from the web router alone, without PlatformMiddleware.
+        Purpose: The route itself sends Cache-Control: no-cache (the middleware
+                 tightens it to no-store on the full app).
+        """
+        from fastapi import FastAPI
+
+        from kiro.platform.routes_web import router as web_router
+
+        app = FastAPI()
+        app.include_router(web_router)
+        with TestClient(app) as client:
+            response = client.get("/static/app.css")
+
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-cache"
+
+    def test_references_resolve_to_served_files(self) -> None:
+        """
+        What it does: Reads every page's links and every module import.
+        Purpose: Each page loads app.css once and module scripts only, and
+                 every referenced asset is on the allow-list.
+        """
+        from kiro.platform.routes_web import STATIC_FILES
+
+        for name in _PAGE_NAMES:
+            html = (_WEB_DIR / "pages" / f"{name}.html").read_text(encoding="utf-8")
+            assert html.count('<link rel="stylesheet" href="/static/app.css">') == 1, name
+            assert html.count('rel="stylesheet"') == 1, name
+            for link in re.findall(r"<link([^>]*)>", html):
+                assert 'href="/static/app.css"' in link or 'href="data:,"' in link, (name, link)
+            scripts = re.findall(r"<script([^>]*)>", html)
+            assert scripts, name
+            for attrs in scripts:
+                assert 'type="module"' in attrs, name
+            for ref in re.findall(r"/static/([^\"'?#]+)", html):
+                assert ref in STATIC_FILES, (name, ref)
+        for path in _STATIC_DIR.glob("*.js"):
+            text = path.read_text(encoding="utf-8")
+            for ref in re.findall(r"from\s+\"\./([^\"]+)\"", text):
+                assert ref in STATIC_FILES, (path.name, ref)
+            assert re.search(r"from\s+\"(?!\./)", text) is None, path.name
+
+    def test_string_paths_used_by_scripts_exist(self) -> None:
+        """
+        What it does: Collects every S.a.b path in the scripts.
+        Purpose: No page can show "undefined" for a mistyped string key.
+        """
+        strings = _strings()
+
+        for path in _STATIC_DIR.glob("*.js"):
+            if path.name == "strings.js":
+                continue
+            for dotted in _STRING_PATH_RE.findall(path.read_text(encoding="utf-8")):
+                assert _resolve(strings, dotted) is not None, (path.name, dotted)
+
+    def test_codes_from_the_server_are_translated(self) -> None:
+        """
+        What it does: Finds every audit action, account status and flow error
+                      code in kiro/platform/ and looks each up in strings.js.
+        Purpose: A new server code cannot appear untranslated in the UI.
+        """
+        strings = _strings()
+        sources = _platform_sources()
+        actions = set(re.findall(
+            r"\"((?:account|allowance|invite|key|member|settings)\.[a-z_]+)\"", sources
+        ))
+        statuses = set(re.findall(r"^STATUS_[A-Z_]+ = \"([a-z_]+)\"", sources, re.MULTILINE))
+        flow_errors = set(re.findall(
+            r"^(?:ERROR|CODE)_[A-Z_]+ = \"([a-z_]+)\"", sources, re.MULTILINE
+        ))
+        assert len(actions) >= 20 and len(statuses) >= 8 and len(flow_errors) >= 8
+
+        for action in actions:
+            assert action in strings["audit"]["actions"], action
+        for status in statuses:
+            assert status in strings["admin"]["status"], status
+        for code in flow_errors:
+            assert code in strings["flow"]["errors"], code
+
+    def test_join_page_sections_have_no_admin_rule_terms(self) -> None:
+        """
+        What it does: Reads every strings section the join page draws from.
+        Purpose: Shared flow and error texts cannot bring rule terms onto the join page.
+        """
+        strings = _strings()
+
+        for section in _JOIN_PAGE_SECTIONS:
+            text = json.dumps(strings[section], ensure_ascii=False)
+            for term in _JOIN_FORBIDDEN_TERMS:
+                assert term not in text, (section, term)
+        sections = set(re.findall(
+            r"\bS\.([a-z]+)", (_STATIC_DIR / "join.js").read_text(encoding="utf-8")
+        ))
+        assert sections <= set(_JOIN_PAGE_SECTIONS)
+
+    def test_other_page_copy_is_in_strings(self) -> None:
+        """
+        What it does: Looks up the quoted admin, login and invite copy.
+        Purpose: The approved labels exist verbatim.
+        """
+        everything = set(_leaves(_strings()))
+
+        for text in _ADMIN_LOGIN_INVITE_COPY:
+            assert text in everything, text

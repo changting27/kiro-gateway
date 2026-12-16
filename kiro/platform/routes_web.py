@@ -17,16 +17,20 @@
 # You should have received a copy of the GNU Affero General Public License
 
 """
-Web UI routes of the team account platform: sign-in, sign-out and the
-current session.
+Web UI routes of the team account platform: the HTML pages, their static
+files, sign-in, sign-out and the current session.
 
-Every route depends on require_platform, so with the platform off each one
-is a plain 404.
+The pages and static files under web/ are read once at import time. Only
+names found in web/static/ then are served, so a request can never reach
+another file. Every route depends on require_platform, so with the platform
+off each one is a plain 404.
 """
 
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Dict, Tuple
 
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import RedirectResponse
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,6 +44,7 @@ from kiro.platform.sessions import (
     clear_session_cookie,
     client_ip,
     cookie_name,
+    current_session,
     is_secure_request,
     require_platform,
     require_same_origin,
@@ -49,6 +54,46 @@ from kiro.platform.sessions import (
 )
 
 MAX_LOGIN_FIELD_LENGTH = 256
+
+WEB_DIR = Path(__file__).resolve().parent / "web"
+HTML_MEDIA_TYPE = "text/html"
+STATIC_MEDIA_TYPES = {".css": "text/css", ".js": "text/javascript"}
+STATIC_CACHE_CONTROL = "no-cache"
+LOGIN_PAGE = "/login"
+
+
+def _load_pages(directory: Path) -> Dict[str, bytes]:
+    """
+    Read the HTML pages once.
+
+    Args:
+        directory: The web/pages directory.
+
+    Returns:
+        Page name without ".html" -> file bytes; empty when the directory is missing.
+    """
+    return {path.stem: path.read_bytes() for path in sorted(directory.glob("*.html"))}
+
+
+def _load_static(directory: Path) -> Dict[str, Tuple[bytes, str]]:
+    """
+    Build the static allow-list: every .css and .js file directly in the directory.
+
+    Args:
+        directory: The web/static directory.
+
+    Returns:
+        File name -> (file bytes, media type); empty when the directory is missing.
+    """
+    return {
+        path.name: (path.read_bytes(), STATIC_MEDIA_TYPES[path.suffix])
+        for path in sorted(directory.glob("*"))
+        if path.is_file() and path.suffix in STATIC_MEDIA_TYPES
+    }
+
+
+PAGES: Dict[str, bytes] = _load_pages(WEB_DIR / "pages")
+STATIC_FILES: Dict[str, Tuple[bytes, str]] = _load_static(WEB_DIR / "static")
 
 router = APIRouter(dependencies=[Depends(require_platform)])
 
@@ -210,3 +255,133 @@ async def get_session(
     view = member_view(member)
     view["is_owner"] = bool(registry.owned_by(member.id)) if registry is not None else False
     return {"role": "member", "member": view, "csrf_token": session.csrf_token}
+
+
+# --- Pages and static files ---
+
+
+def _page(name: str) -> Response:
+    """
+    Args:
+        name: Page name, e.g. "admin".
+
+    Returns:
+        The page as text/html; charset=utf-8.
+
+    Raises:
+        PlatformApiError: 404 not_found when the page did not ship.
+    """
+    body = PAGES.get(name)
+    if body is None:
+        logger.error(f"Web page '{name}' is missing from {WEB_DIR}")
+        raise PlatformApiError(404, "not_found", "Not found.")
+    return Response(content=body, media_type=HTML_MEDIA_TYPE)
+
+
+def _login_redirect(path: str) -> RedirectResponse:
+    """
+    Args:
+        path: The page to come back to after signing in (a fixed route path).
+
+    Returns:
+        303 to the login page with next set to the path.
+    """
+    return RedirectResponse(f"{LOGIN_PAGE}?next={path}", status_code=303)
+
+
+@router.get("/admin")
+async def admin_page(request: Request) -> Response:
+    """
+    The admin console. Needs an admin-secret session (decision 5).
+
+    Args:
+        request: The request.
+
+    Returns:
+        The page, or 303 to /login?next=/admin without an admin session.
+    """
+    session = await current_session(request)
+    if session is None or not session.is_admin:
+        return _login_redirect("/admin")
+    return _page("admin")
+
+
+@router.get("/me")
+async def member_page(request: Request) -> Response:
+    """
+    The member pages. Needs a member session; an admin session is not one.
+
+    Args:
+        request: The request.
+
+    Returns:
+        The page, or 303 to /login?next=/me without a member session.
+    """
+    session = await current_session(request)
+    if session is None or session.is_admin or session.member_id is None:
+        return _login_redirect("/me")
+    return _page("me")
+
+
+@router.get(LOGIN_PAGE)
+async def login_page() -> Response:
+    """
+    Returns:
+        The sign-in page (always; its script reads ?next).
+    """
+    return _page("login")
+
+
+@router.get("/invite/{token}")
+async def invite_page(token: str) -> Response:
+    """
+    The member invite page. The token is read by the page's script from the
+    URL; it is not looked up or logged here.
+
+    Args:
+        token: Invite token from the link (unused).
+
+    Returns:
+        The page (always; an invalid token is reported by the JSON API).
+    """
+    return _page("invite")
+
+
+@router.get("/join/{token}")
+async def join_page(token: str) -> Response:
+    """
+    The account owner's join page. The token is read by the page's script
+    from the URL; it is not looked up or logged here.
+
+    Args:
+        token: Invite token from the link (unused).
+
+    Returns:
+        The page (always; an invalid token is reported by the JSON API).
+    """
+    return _page("join")
+
+
+@router.get("/static/{name}")
+async def static_file(name: str) -> Response:
+    """
+    Serve one file of the static allow-list built at import time. A name
+    holding "/" never reaches this route, and every other name that is not
+    on the list (".." included) is a 404.
+
+    Args:
+        name: File name from the path.
+
+    Returns:
+        The file with its media type and Cache-Control: no-cache.
+
+    Raises:
+        PlatformApiError: 404 not_found for any name off the allow-list.
+    """
+    entry = STATIC_FILES.get(name)
+    if entry is None:
+        raise PlatformApiError(404, "not_found", "Not found.")
+    body, media_type = entry
+    return Response(
+        content=body, media_type=media_type, headers={"Cache-Control": STATIC_CACHE_CONTROL}
+    )
