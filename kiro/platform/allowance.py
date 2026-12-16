@@ -128,6 +128,14 @@ class Balance:
             return None
         return max(0.0, self.allowance + self.extra - self.used)
 
+    @property
+    def exhausted(self) -> bool:
+        """
+        Returns:
+            True when the allowance is limited and used >= allowance + extra.
+        """
+        return self.allowance is not None and self.used >= self.allowance + self.extra
+
 
 class Ledger:
     """Used and extra credits per member and month, mirrored in memory."""
@@ -186,32 +194,33 @@ class Ledger:
         """
         return self._rows.get((member_id, period), (0.0, 0.0))
 
-    def balance(self, member: Member) -> Balance:
+    def balance(self, member: Member, *, now: Optional[float] = None) -> Balance:
         """
-        Return the member's balance for the current month.
+        Return the member's balance for the month of ``now``.
 
         Args:
             member: The member (its allowance is read from here).
+            now: Unix time whose month to read; None reads the clock.
 
         Returns:
             The balance.
         """
-        period = period_of(self._clock())
+        period = period_of(self._clock() if now is None else now)
         used, extra = self._entry(member.id, period)
         return Balance(period, used, extra, member.allowance_credits)
 
-    def is_exhausted(self, member: Member) -> bool:
+    def is_exhausted(self, member: Member, *, now: Optional[float] = None) -> bool:
         """
-        Tell whether the member has used this month's allowance plus extra.
+        Tell whether the member has used the month's allowance plus extra.
 
         Args:
             member: The member.
+            now: Unix time whose month to check; None reads the clock.
 
         Returns:
             True when the allowance is limited and used >= allowance + extra.
         """
-        balance = self.balance(member)
-        return balance.allowance is not None and balance.used >= balance.allowance + balance.extra
+        return self.balance(member, now=now).exhausted
 
     async def add_extra(self, member_id: int, credits: float, *, actor: str) -> Balance:
         """

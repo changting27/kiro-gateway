@@ -373,9 +373,9 @@ class PlatformRuntime:
             )
 
         now = self.clock()
-        if self.ledger.is_exhausted(member):
+        balance = self.ledger.balance(member, now=now)
+        if balance.exhausted:
             self.limiter.release(member.id, member.name)
-            balance = self.ledger.balance(member)
             used = format_credits(balance.used)
             limit = format_credits((balance.allowance or 0.0) + balance.extra)
             reset_at = next_reset_at(now)

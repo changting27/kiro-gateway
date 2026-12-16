@@ -508,6 +508,117 @@ class TestAdmit:
             assert platform_runtime.admit(model="m", stream=False, endpoint="/v1/messages") is None
 
 
+class _StepClock:
+    """
+    A fake clock: returns queued readings in order, then repeats the last one.
+
+    Attributes:
+        readings: Values still to return.
+        reads: How many times the clock was read.
+    """
+
+    def __init__(self, start: float) -> None:
+        """
+        Args:
+            start: The value returned until readings are queued.
+        """
+        self._last = start
+        self.readings: List[float] = []
+        self.reads = 0
+
+    def __call__(self) -> float:
+        """
+        Returns:
+            The next queued reading, or the last value returned.
+        """
+        self.reads += 1
+        if self.readings:
+            self._last = self.readings.pop(0)
+        return self._last
+
+
+# 2026-12-31 23:59:59.5 UTC and 2027-01-01 00:00:00.5 UTC
+_DEC_END = 1798761599.5
+_JAN_START = 1798761600.5
+
+
+class TestAdmitClockEdgeCases:
+    """admit() reads the clock once, so a month boundary cannot split its checks."""
+
+    @staticmethod
+    async def _runtime(tmp_path, clock: _StepClock):
+        """
+        Build a runtime on tmp_path whose services share ``clock``.
+
+        Args:
+            tmp_path: Test directory.
+            clock: The fake clock.
+
+        Returns:
+            The runtime (not activated); the caller closes it.
+        """
+        from kiro.platform.runtime import PlatformRuntime
+        from kiro.platform.settings import PlatformSettings
+
+        return await PlatformRuntime.create(
+            PlatformSettings.for_tests(tmp_path / "platform"), clock=clock
+        )
+
+    async def test_exhausted_member_at_month_end_is_rejected(self, tmp_path) -> None:
+        """
+        What it does: A member used up December's allowance; the clock moves into
+        January between two readings during admission.
+        Purpose: The exhaustion check, the reset date and Retry-After all use the one
+        reading taken at admission (December), so the request gets the allowance 429
+        with Retry-After 1 instead of being admitted and charged to December.
+        """
+        clock = _StepClock(_DEC_END)
+        runtime = await self._runtime(tmp_path, clock)
+        try:
+            member, key_id = await _member_with_key(runtime, allowance=10.0)
+            runtime.ledger.apply_debit(member.id, period_of(_DEC_END), 10.0)
+            set_api_caller(ApiCaller(member=member, key_id=key_id))
+            clock.readings = [_DEC_END, _JAN_START]
+            clock.reads = 0
+            with ticket_holder():
+                rejection = runtime.admit(model="m", stream=False, endpoint="/v1/messages")
+                assert current_ticket() is None
+        finally:
+            await runtime.close()
+
+        assert clock.reads == 1
+        assert rejection == Rejection(
+            429,
+            "Monthly credit allowance used up (10/10 credits). "
+            "It resets on 2027-01-01 00:00 UTC.",
+            1,
+        )
+        assert runtime.limiter.in_flight(member.id) == 0
+
+    async def test_admitted_ticket_uses_the_admission_reading(self, tmp_path) -> None:
+        """
+        What it does: Admits a member with credits left while the clock moves into
+        January between two readings.
+        Purpose: The ticket's period and start time come from the single reading the
+        allowance check used.
+        """
+        clock = _StepClock(_DEC_END)
+        runtime = await self._runtime(tmp_path, clock)
+        try:
+            member, key_id = await _member_with_key(runtime, allowance=10.0)
+            set_api_caller(ApiCaller(member=member, key_id=key_id))
+            clock.readings = [_DEC_END, _JAN_START]
+            clock.reads = 0
+            with ticket_holder():
+                assert runtime.admit(model="m", stream=True, endpoint="/v1/messages") is None
+                ticket = current_ticket()
+        finally:
+            await runtime.close()
+
+        assert clock.reads == 1
+        assert (ticket.period, ticket.started_at) == ("2026-12", _DEC_END)
+
+
 def _scope(path: str = "/v1/chat/completions") -> Dict[str, Any]:
     """A minimal HTTP scope."""
     return {"type": "http", "method": "POST", "path": path, "headers": []}

@@ -144,6 +144,16 @@ class TestBalance:
         assert Balance("2026-11", 15.0, 0.0, 10.0).remaining == 0.0
         assert Balance("2026-11", 1e9, 0.0, None).remaining is None
 
+    def test_exhausted(self) -> None:
+        """
+        What it does: Checks exhausted below, at and above allowance + extra, and unlimited.
+        Purpose: A balance is exhausted exactly when used >= allowance + extra.
+        """
+        assert Balance("2026-11", 11.9, 2.0, 10.0).exhausted is False
+        assert Balance("2026-11", 12.0, 2.0, 10.0).exhausted is True
+        assert Balance("2026-11", 0.0, 0.0, 0.0).exhausted is True
+        assert Balance("2026-11", 1e9, 0.0, None).exhausted is False
+
 
 @pytest.mark.asyncio
 class TestLedgerSuccess:
@@ -221,6 +231,23 @@ class TestLedgerSuccess:
         assert ledger.balance(member).used == 0.0
         clock.now = NOV_15
         assert ledger.balance(member).used == 7.0
+
+    async def test_given_time_wins_over_the_clock(self, store, clock) -> None:
+        """
+        What it does: Reads a November-exhausted member's balance with the clock in
+        December, passing a November time, then a December time.
+        Purpose: balance(now=...) and is_exhausted(now=...) read the month of the given
+        time, so a caller that already read the clock checks the same month.
+        """
+        member = await _member(store, 10.0)
+        ledger = await Ledger.create(store, clock)
+        ledger.apply_debit(member.id, "2026-11", 10.0)
+        clock.now = DEC_01
+
+        assert ledger.balance(member, now=NOV_15) == Balance("2026-11", 10.0, 0.0, 10.0)
+        assert ledger.is_exhausted(member, now=NOV_15) is True
+        assert ledger.is_exhausted(member, now=DEC_01) is False
+        assert ledger.is_exhausted(member) is False
 
     async def test_add_extra_audits(self, store, clock) -> None:
         """
