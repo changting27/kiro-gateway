@@ -1180,6 +1180,9 @@ class AccountRegistry:
             The new record (uninitialized if initialization failed).
 
         Raises:
+            asyncio.CancelledError: When cancelled. A cancellation during the
+                file check is raised once the check's thread has ended, so the
+                file is closed when the caller deletes it.
             AccountAlreadyInPoolError: The account or its login is already in the pool.
             OwnerMissingError: An owner login without its member, or with a
                 member that does not exist.
@@ -1198,8 +1201,16 @@ class AccountRegistry:
             raise PlatformInputError("Re-authorization time must be a finite number")
         label = validate_account_name(name)
         db_path = Path(db_path)
+        # The check opens the database; a cancellation waits for the thread to
+        # end, so the caller can delete the directory (on Windows an open file
+        # cannot be deleted)
+        job = asyncio.get_running_loop().run_in_executor(None, self._inspect_gateway_db, db_path)
+        if await wait_done(job):
+            if not job.cancelled():
+                job.exception()  # Retrieved, so asyncio does not report it as unhandled
+            raise asyncio.CancelledError()
         try:
-            resolved, identity = await asyncio.to_thread(self._inspect_gateway_db, db_path)
+            resolved, identity = job.result()
         except (OSError, sqlite3.Error) as e:
             raise _unreadable(e) from None
         self._check_in_pool(resolved, identity)

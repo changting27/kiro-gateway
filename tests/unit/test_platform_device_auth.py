@@ -2381,6 +2381,49 @@ class TestDeviceFlows:
         assert await env.runtime.invites.peek(token, "account") is not None
         assert flows._tasks == {} and flows._finishing == set() and self._pending_tasks() == []
 
+    @pytest.mark.asyncio
+    async def test_cancelled_during_the_token_file_check_waits_then_deletes(self, flow_env) -> None:
+        """
+        What it does: cancels an owner join's poll task from outside while add_gateway_account
+        checks the written token file in a worker thread (the check is blocked on an event).
+        Purpose: the task does not end, and the directory is not deleted, while the check
+        still has the file open (on Windows the deletion would fail and leave the token file);
+        once the check has ended, the directory is deleted and the flow reads cancelled with
+        the invite unused.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        started, release = threading.Event(), threading.Event()
+        file_there_after_release: List[bool] = []
+        real_inspect = env.registry._inspect_gateway_db
+
+        def blocked_inspect(db_path: Path) -> Tuple[str, str]:
+            started.set()
+            release.wait(5)
+            file_there_after_release.append(db_path.is_file())
+            return real_inspect(db_path)
+
+        flows = env.flows()
+        with patch.object(env.registry, "_inspect_gateway_db", side_effect=blocked_inspect):
+            flow, token = await self._owner_join(env, flows)
+            task = flows._tasks[flow.id]
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0)
+            ended_early = task.done()
+            dirs_while_checking = len(env.account_dirs())
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert ended_early is False and dirs_while_checking == 1
+        assert file_there_after_release == [True]
+        assert task.cancelled() and (flow.state, flow.result_account_id) == ("cancelled", None)
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == [] and env.manager.account_ids() == []
+        assert await env.runtime.invites.peek(token, "account") is not None
+        assert flows._tasks == {} and flows._finishing == set() and self._pending_tasks() == []
+
     @pytest.mark.parametrize("commits", [True, False])
     @pytest.mark.asyncio
     async def test_cancelled_during_the_account_row_write_settles_both_ways(
