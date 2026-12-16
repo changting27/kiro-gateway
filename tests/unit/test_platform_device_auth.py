@@ -21,7 +21,7 @@ import sqlite3
 import stat
 import threading
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -752,8 +752,17 @@ class _FlowEnv:
 
 
 @pytest_asyncio.fixture
-async def flow_env(tmp_path):
-    """A _FlowEnv; every DeviceFlowManager it made and the runtime are closed afterwards."""
+async def flow_env(tmp_path: Path) -> AsyncIterator[_FlowEnv]:
+    """
+    A _FlowEnv on an empty pool and a runtime under tmp_path.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Yields:
+        The _FlowEnv; every DeviceFlowManager it made and the runtime are closed
+        afterwards.
+    """
     clock = _Clock(START)
     credentials = tmp_path / "credentials.json"
     credentials.write_text("[]")
@@ -1548,16 +1557,24 @@ class TestDefaultPost:
         fake = _FakeOidc(["success"])
 
         class _Client:
+            """httpx.AsyncClient stand-in that records how it was opened and used."""
+
             def __init__(self, **kwargs: Any) -> None:
+                """Record the client options."""
                 opened.append(kwargs)
 
             async def __aenter__(self) -> "_Client":
+                """Enter the client context."""
                 return self
 
             async def __aexit__(self, *exc: Any) -> None:
+                """Leave the client context."""
                 return None
 
-            async def post(self, url: str, *, json: Dict[str, Any], headers: Dict[str, str]) -> httpx.Response:
+            async def post(
+                self, url: str, *, json: Dict[str, Any], headers: Dict[str, str]
+            ) -> httpx.Response:
+                """Record the request and answer from the fake OIDC endpoint."""
                 posts.append((url, headers))
                 return await fake.post(url, json)
 
@@ -1575,16 +1592,21 @@ class TestDefaultPost:
         """What it does: a connection failure in the default post becomes code network."""
 
         class _Client:
+            """httpx.AsyncClient stand-in whose every post times out."""
+
             def __init__(self, **kwargs: Any) -> None:
-                pass
+                """Accept any client options."""
 
             async def __aenter__(self) -> "_Client":
+                """Enter the client context."""
                 return self
 
             async def __aexit__(self, *exc: Any) -> None:
+                """Leave the client context."""
                 return None
 
             async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+                """Fail like a connection that timed out."""
                 raise httpx.ConnectTimeout("timed out (test)", request=httpx.Request("POST", url))
 
         with patch("kiro.platform.device_auth.httpx.AsyncClient", _Client):

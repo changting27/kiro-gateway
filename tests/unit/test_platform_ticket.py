@@ -146,21 +146,8 @@ async def _add_account_row(runtime: "PlatformRuntime", pool_id: str) -> int:
     return await runtime.store.run(write)
 
 
-class TestRecordTicketCredits:
+class TestRecordTicketCreditsSuccess:
     """Metered credits reaching the ticket."""
-
-    async def test_record_credits_without_ticket_is_noop(self) -> None:
-        """
-        What it does: Records credits with no holder, then with an empty holder.
-        Purpose: Requests outside the platform (platform off, /v1/models) never fail.
-        """
-        assert ticket_tracking_available() is False
-        record_ticket_credits("acc-a", 1.0)
-        assert current_ticket() is None
-        with ticket_holder():
-            assert ticket_tracking_available() is True
-            record_ticket_credits("acc-a", 1.0)
-            assert current_ticket() is None
 
     async def test_record_credits_sums_per_account(self) -> None:
         """
@@ -194,6 +181,10 @@ class TestRecordTicketCredits:
             record_ticket_credits(None, 0.25)
         assert ticket.credits_by_account == {None: 0.25}
 
+
+class TestRecordTicketCreditsErrors:
+    """A ticket nobody would settle is refused."""
+
     async def test_bind_ticket_without_holder_raises(self) -> None:
         """
         What it does: Binds a ticket with no middleware holder in the context.
@@ -204,6 +195,23 @@ class TestRecordTicketCredits:
         )
         with pytest.raises(RuntimeError):
             bind_ticket(ticket)
+
+
+class TestRecordTicketCreditsEdgeCases:
+    """Credits outside an admitted request are ignored."""
+
+    async def test_record_credits_without_ticket_is_noop(self) -> None:
+        """
+        What it does: Records credits with no holder, then with an empty holder.
+        Purpose: Requests outside the platform (platform off, /v1/models) never fail.
+        """
+        assert ticket_tracking_available() is False
+        record_ticket_credits("acc-a", 1.0)
+        assert current_ticket() is None
+        with ticket_holder():
+            assert ticket_tracking_available() is True
+            record_ticket_credits("acc-a", 1.0)
+            assert current_ticket() is None
 
 
 class TestSettleSuccess:

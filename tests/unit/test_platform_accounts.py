@@ -16,7 +16,7 @@ import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, AsyncIterator, ContextManager, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -258,8 +258,16 @@ class _Env:
 
 
 @pytest_asyncio.fixture
-async def env(tmp_path):
-    """An open store under tmp_path/platform plus helpers."""
+async def env(tmp_path: Path) -> AsyncIterator[_Env]:
+    """
+    An open store under tmp_path/platform plus helpers.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Yields:
+        The test environment; its store is closed afterwards.
+    """
     store = PlatformStore(tmp_path / "platform" / "platform.db")
     await store.open()
     try:
@@ -546,8 +554,19 @@ class TestSync:
                 after.reauth_needed) == ("Team A", True, 12.5, False, True)
 
 
-async def _one_account(env, refresh_token: str = "rt-a") -> Tuple[AccountManager, AccountRegistry, AccountRecord]:
-    """A pool with one imported, initialized admin-path account."""
+async def _one_account(
+    env: _Env, refresh_token: str = "rt-a"
+) -> Tuple[AccountManager, AccountRegistry, AccountRecord]:
+    """
+    Build a pool with one imported, initialized admin-path account.
+
+    Args:
+        env: The test environment.
+        refresh_token: Fictional refresh token of the account database.
+
+    Returns:
+        The manager, the registry and the account's record.
+    """
     db = _kiro_db(env.tmp_path / f"{refresh_token}.sqlite3", refresh_token)
     env.write_credentials([{"type": "sqlite", "path": str(db)}])
     manager = await env.manager()
@@ -1084,8 +1103,19 @@ class TestOwner:
     """What an account's owner can do and see."""
 
     @staticmethod
-    async def _owned(env, owner: int) -> Tuple[AccountManager, AccountRegistry, AccountRecord]:
-        """A pool with one owner_login account owned by ``owner``."""
+    async def _owned(
+        env: _Env, owner: int
+    ) -> Tuple[AccountManager, AccountRegistry, AccountRecord]:
+        """
+        Build a pool with one owner_login account owned by ``owner``.
+
+        Args:
+            env: The test environment.
+            owner: Owning member id.
+
+        Returns:
+            The manager, the registry and the account's record.
+        """
         manager = await env.manager()
         registry = await env.registry(manager)
         with _stub_network(manager):
@@ -1453,6 +1483,7 @@ class TestOverageGuaranteeFailsClosed:
         real_refresh = manager.refresh_usage
 
         async def recording_refresh(pool_id: str) -> Optional[UsageSnapshot]:
+            """Record the query, then run it."""
             queried.append(pool_id)
             return await real_refresh(pool_id)
 
@@ -1480,7 +1511,7 @@ class TestOverageGuaranteeFailsClosed:
 
     @staticmethod
     async def _three_disallowed(
-        env: "_Env", prefix: str
+        env: _Env, prefix: str
     ) -> Tuple[AccountManager, AccountRegistry, List[AccountRecord]]:
         """
         Load three accounts with overage disallowed and an old "off" snapshot each,
@@ -1602,8 +1633,16 @@ class TestUnreadablePaths:
     """Ruling R20: an unreadable account file never stops startup or leaks OSError."""
 
     @staticmethod
-    def _deny(name: str):
-        """Patch Path.is_file to raise PermissionError for files called ``name``."""
+    def _deny(name: str) -> ContextManager[Any]:
+        """
+        Patch Path.is_file to raise PermissionError for files called ``name``.
+
+        Args:
+            name: File name to deny.
+
+        Returns:
+            The patch, to use as a context manager.
+        """
         original = Path.is_file
 
         def is_file(path: Path) -> bool:

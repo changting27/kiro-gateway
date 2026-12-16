@@ -244,7 +244,16 @@ class TestLoginSuccess:
         member, key = _member_with_key(run_sync, platform_runtime)
 
         class _Registry:
+            """A registry stand-in whose only account belongs to this member."""
+
             def owned_by(self, member_id: int) -> List[str]:
+                """
+                Args:
+                    member_id: Member id.
+
+                Returns:
+                    One account name for this member, none for others.
+                """
                 return ["account"] if member_id == member.id else []
 
         monkeypatch.setattr(platform_runtime, "registry", _Registry())

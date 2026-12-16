@@ -294,9 +294,17 @@ class _Admin:
 
 
 @pytest.fixture
-def admin_session(test_client, platform_runtime, run_sync, tmp_path) -> Iterator[_Admin]:
+def admin_session(
+    test_client: TestClient, platform_runtime: Any, run_sync: Any, tmp_path: Path
+) -> Iterator[_Admin]:
     """
     A signed-in admin without an account pool (registry and device flows None).
+
+    Args:
+        test_client: The app's TestClient.
+        platform_runtime: The active runtime.
+        run_sync: The run_sync fixture.
+        tmp_path: The test's directory.
 
     Yields:
         The _Admin helper.
@@ -307,10 +315,18 @@ def admin_session(test_client, platform_runtime, run_sync, tmp_path) -> Iterator
 
 
 @pytest.fixture
-def admin(test_client, platform_runtime, run_sync, tmp_path) -> Iterator[_Admin]:
+def admin(
+    test_client: TestClient, platform_runtime: Any, run_sync: Any, tmp_path: Path
+) -> Iterator[_Admin]:
     """
     A signed-in admin with a pool of two kiro-cli accounts (A and B, imported
     from credentials.json as admin_path) and device flows on the fake OIDC.
+
+    Args:
+        test_client: The app's TestClient.
+        platform_runtime: The active runtime.
+        run_sync: The run_sync fixture.
+        tmp_path: The test's directory.
 
     Yields:
         The _Admin helper; env.db_a and env.db_b are the two database files.

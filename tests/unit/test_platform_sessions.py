@@ -15,7 +15,7 @@ import re
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pytest
 import pytest_asyncio
@@ -23,7 +23,7 @@ from loguru import logger
 from starlette.requests import Request
 
 from kiro.platform import sessions as sessions_module
-from kiro.platform.members import MemberService
+from kiro.platform.members import Member, MemberService
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
     ADMIN_SECRET_FINGERPRINT_KEY,
@@ -52,9 +52,17 @@ class _Clock:
     """Manually advanced time source."""
 
     def __init__(self, start: float = _START) -> None:
+        """
+        Args:
+            start: Initial Unix time.
+        """
         self.now = start
 
     def __call__(self) -> float:
+        """
+        Returns:
+            The current fake time.
+        """
         return self.now
 
 
@@ -65,8 +73,16 @@ def clock() -> _Clock:
 
 
 @pytest_asyncio.fixture
-async def store(tmp_path):
-    """An open store on tmp_path, closed after the test."""
+async def store(tmp_path: Path) -> AsyncIterator[PlatformStore]:
+    """
+    An open store on tmp_path, closed after the test.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Yields:
+        The open store.
+    """
     opened = PlatformStore(tmp_path / "data" / "platform.db")
     await opened.open()
     yield opened
@@ -74,19 +90,43 @@ async def store(tmp_path):
 
 
 @pytest_asyncio.fixture
-async def members(store, clock):
-    """A MemberService on the open store."""
+async def members(store: PlatformStore, clock: _Clock) -> MemberService:
+    """
+    Args:
+        store: The open store.
+        clock: The fake clock.
+
+    Returns:
+        A MemberService on the store.
+    """
     return await MemberService.create(store, clock)
 
 
 @pytest_asyncio.fixture
-async def sessions(store, members, clock):
-    """A SessionService on the open store."""
+async def sessions(store: PlatformStore, members: MemberService, clock: _Clock) -> SessionService:
+    """
+    Args:
+        store: The open store.
+        members: The member service.
+        clock: The fake clock.
+
+    Returns:
+        A SessionService on the store.
+    """
     return SessionService(store, members, clock)
 
 
-async def _member(members: MemberService, name: str = "Alice"):
-    """Create a plain member."""
+async def _member(members: MemberService, name: str = "Alice") -> Member:
+    """
+    Create a plain member (allowance 10, concurrency 3).
+
+    Args:
+        members: The member service.
+        name: Member name.
+
+    Returns:
+        The new member.
+    """
     return await members.create_member(
         name, allowance_credits=10.0, concurrency=3, actor="admin"
     )
@@ -188,14 +228,19 @@ class TestSessionService:
         real_run = store.run
 
         class _Recorder:
+            """Connection wrapper that records every executed statement."""
+
             def __init__(self, conn: sqlite3.Connection) -> None:
+                """Wrap the store's connection."""
                 self._conn = conn
 
             def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+                """Record the statement, then run it."""
                 statements.append(sql)
                 return self._conn.execute(sql, *args)
 
             def __getattr__(self, name: str) -> Any:
+                """Pass every other attribute to the real connection."""
                 return getattr(self._conn, name)
 
         async def recording_run(fn: Callable[[Any], Any]) -> Any:

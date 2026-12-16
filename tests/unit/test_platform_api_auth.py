@@ -255,7 +255,8 @@ class TestCallerContext:
         """
         import contextvars
 
-        def inner():
+        def inner() -> bool:
+            """Set a caller in the fresh context and read it back."""
             assert current_api_caller() is None
             caller = ApiCaller(member=None, key_id=None)
             set_api_caller(caller)

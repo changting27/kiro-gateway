@@ -438,9 +438,18 @@ class _Env:
 
 
 @pytest.fixture
-def env(clean_app, test_client, platform_runtime, run_sync, tmp_path) -> Iterator[_Env]:
+def env(
+    clean_app: Any, test_client: TestClient, platform_runtime: Any, run_sync: Any, tmp_path: Path
+) -> Iterator[_Env]:
     """
     The platform runtime without an account pool (registry and device flows None).
+
+    Args:
+        clean_app: The app.
+        test_client: The app's TestClient.
+        platform_runtime: The active runtime.
+        run_sync: The run_sync fixture.
+        tmp_path: The test's directory.
 
     Yields:
         The _Env helper.
@@ -453,11 +462,20 @@ def env(clean_app, test_client, platform_runtime, run_sync, tmp_path) -> Iterato
 
 
 @pytest.fixture
-def pool_env(clean_app, test_client, platform_runtime, run_sync, tmp_path) -> Iterator[_Env]:
+def pool_env(
+    clean_app: Any, test_client: TestClient, platform_runtime: Any, run_sync: Any, tmp_path: Path
+) -> Iterator[_Env]:
     """
     The platform runtime with a pool of one admin-path kiro-cli account (named
     SECRET_ACCOUNT_NAME) and device flows on the fake OIDC endpoint that stay
     pending (env.use_flows(approve=True) makes logins succeed).
+
+    Args:
+        clean_app: The app.
+        test_client: The app's TestClient.
+        platform_runtime: The active runtime.
+        run_sync: The run_sync fixture.
+        tmp_path: The test's directory.
 
     Yields:
         The _Env helper; env.admin_db is the admin account's database.

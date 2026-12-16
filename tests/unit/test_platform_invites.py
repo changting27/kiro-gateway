@@ -6,6 +6,8 @@ Unit tests for kiro.platform.invites.
 
 import asyncio
 import sqlite3
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, List, Tuple
 
 import pytest
 import pytest_asyncio
@@ -17,15 +19,23 @@ from kiro.platform.invites import (
     InviteService,
     redeem_member_invite,
 )
-from kiro.platform.members import MemberService
+from kiro.platform.members import Member, MemberService
 from kiro.platform.store import PlatformStore
 
 pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture
-async def store(tmp_path):
-    """An open store on tmp_path, closed after the test."""
+async def store(tmp_path: Path) -> AsyncIterator[PlatformStore]:
+    """
+    An open store on tmp_path, closed after the test.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Yields:
+        The open store.
+    """
     opened = PlatformStore(tmp_path / "data" / "platform.db")
     await opened.open()
     yield opened
@@ -33,8 +43,18 @@ async def store(tmp_path):
 
 
 @pytest_asyncio.fixture
-async def setup(store):
-    """(clock list, invites, members, member) with a movable clock."""
+async def setup(
+    store: PlatformStore,
+) -> Tuple[List[float], InviteService, MemberService, Member]:
+    """
+    Invite and member services sharing a movable clock, and one member.
+
+    Args:
+        store: The open store.
+
+    Returns:
+        (clock list whose first item is the time, invites, members, member).
+    """
     now = [1_000_000.0]
     clock = lambda: now[0]  # noqa: E731
     members = await MemberService.create(store, clock)
@@ -44,8 +64,15 @@ async def setup(store):
     return now, InviteService(store, clock), members, member
 
 
-async def _active_keys(store, member_id: int) -> int:
-    """Count the member's non-revoked key rows."""
+async def _active_keys(store: PlatformStore, member_id: int) -> int:
+    """
+    Args:
+        store: The open store.
+        member_id: Member id.
+
+    Returns:
+        The number of the member's non-revoked key rows.
+    """
     return await store.run(
         lambda conn: conn.execute(
             "SELECT COUNT(*) FROM member_keys WHERE member_id = ? AND revoked_at IS NULL",
@@ -114,7 +141,8 @@ async def test_db_stores_only_token_hash(setup, store) -> None:
     _, invites, _, member = setup
     token = (await invites.create("member", member.id, actor="admin")).token
 
-    def dump(conn: sqlite3.Connection):
+    def dump(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+        """Read every invites row."""
         return [tuple(r) for r in conn.execute("SELECT * FROM invites")]
 
     rows = await store.run(dump)
@@ -312,8 +340,11 @@ async def test_issue_key_after_rolls_back_the_claim_for_a_disabled_member(setup,
     _, _, members, member = setup
     await members.set_disabled(member.id, True, actor="admin")
 
-    def claim_for(member_id: int):
+    def claim_for(member_id: int) -> Callable[[sqlite3.Connection, float], int]:
+        """Build a claim that writes a settings row and names ``member_id``."""
+
         def claim(conn: sqlite3.Connection, now: float) -> int:
+            """Write inside the key transaction, then name the member."""
             conn.execute("INSERT INTO settings (key, value) VALUES ('claimed', 'yes')")
             return member_id
 

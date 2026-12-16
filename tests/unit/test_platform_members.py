@@ -6,22 +6,31 @@ Unit tests for kiro.platform.members and kiro.platform.audit.
 
 import asyncio
 import sqlite3
-from typing import Any, Callable, List
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, List, Optional, Tuple
 
 import pytest
 import pytest_asyncio
 
 from kiro.platform.audit import list_audit
 from kiro.platform.errors import PlatformInputError
-from kiro.platform.members import UNSET, MemberService
+from kiro.platform.members import UNSET, Member, MemberService
 from kiro.platform.store import PlatformStore
 
 pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture
-async def store(tmp_path):
-    """An open store on tmp_path, closed after the test."""
+async def store(tmp_path: Path) -> AsyncIterator[PlatformStore]:
+    """
+    An open store on tmp_path, closed after the test.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Yields:
+        The open store.
+    """
     opened = PlatformStore(tmp_path / "data" / "platform.db")
     await opened.open()
     yield opened
@@ -29,13 +38,28 @@ async def store(tmp_path):
 
 
 @pytest_asyncio.fixture
-async def service(store):
-    """A MemberService on the open store."""
+async def service(store: PlatformStore) -> MemberService:
+    """
+    Args:
+        store: The open store.
+
+    Returns:
+        A MemberService on it.
+    """
     return await MemberService.create(store)
 
 
-async def _member(service: MemberService, name: str = "Alice"):
-    """Create a plain member."""
+async def _member(service: MemberService, name: str = "Alice") -> Member:
+    """
+    Create a plain member (allowance 100, concurrency 3).
+
+    Args:
+        service: The member service.
+        name: Member name.
+
+    Returns:
+        The new member.
+    """
     return await service.create_member(
         name, allowance_credits=100.0, concurrency=3, actor="admin"
     )
@@ -101,7 +125,8 @@ class TestKeysSuccess:
         member = await _member(service)
         key = await service.issue_key(member.id, actor="admin")
 
-        def dump(conn: sqlite3.Connection):
+        def dump(conn: sqlite3.Connection) -> List[Tuple[Any, ...]]:
+            """Read every member_keys row."""
             return [tuple(r) for r in conn.execute("SELECT * FROM member_keys")]
 
         rows = await store.run(dump)
@@ -474,7 +499,8 @@ class TestAudit:
         assert events[1].detail == {"last4": key[-4:]}
         assert events[2].detail == {"name": "Alicia"}
 
-        def raw(conn: sqlite3.Connection):
+        def raw(conn: sqlite3.Connection) -> List[Optional[str]]:
+            """Read the stored audit details as text."""
             return [r[0] for r in conn.execute("SELECT detail_json FROM audit")]
 
         assert not any(key in (d or "") for d in await store.run(raw))

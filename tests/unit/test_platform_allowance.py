@@ -382,7 +382,7 @@ class TestLedgerErrors:
         assert rows == [(2.0,)]
 
 
-class TestConcurrencyLimiter:
+class TestConcurrencyLimiterSuccess:
     """Per-member in-flight request counts."""
 
     def test_limiter_counts_and_floors(self) -> None:
@@ -406,6 +406,22 @@ class TestConcurrencyLimiter:
         assert limiter.try_acquire(1, 2) is True
         assert limiter.in_flight(1) == 1
 
+    def test_limiter_isolates_members(self) -> None:
+        """
+        What it does: Fills one member's slots and acquires for another.
+        Purpose: One member's load never blocks a different member.
+        """
+        limiter = ConcurrencyLimiter()
+        assert limiter.try_acquire(1, 1) is True
+        assert limiter.try_acquire(1, 1) is False
+        assert limiter.try_acquire(2, 1) is True
+        assert limiter.in_flight(2) == 1
+        assert limiter.in_flight(3) == 0
+
+
+class TestConcurrencyLimiterEdgeCases:
+    """Over-release and a limit lowered while requests run."""
+
     def test_over_release_warning_names_the_member(self) -> None:
         """
         What it does: Releases a slot for a member that holds none.
@@ -421,18 +437,6 @@ class TestConcurrencyLimiter:
 
         assert messages == ["Concurrency slot released for member 'Alice' with none held"]
         assert limiter.in_flight(42) == 0
-
-    def test_limiter_isolates_members(self) -> None:
-        """
-        What it does: Fills one member's slots and acquires for another.
-        Purpose: One member's load never blocks a different member.
-        """
-        limiter = ConcurrencyLimiter()
-        assert limiter.try_acquire(1, 1) is True
-        assert limiter.try_acquire(1, 1) is False
-        assert limiter.try_acquire(2, 1) is True
-        assert limiter.in_flight(2) == 1
-        assert limiter.in_flight(3) == 0
 
     def test_lowered_limit_applies_to_new_requests(self) -> None:
         """

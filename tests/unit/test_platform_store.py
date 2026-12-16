@@ -10,7 +10,8 @@ import os
 import sqlite3
 import stat
 import time
-from typing import Any
+from pathlib import Path
+from typing import Any, AsyncIterator, Set, Tuple
 
 import pytest
 import pytest_asyncio
@@ -35,8 +36,16 @@ _TABLES = {
 
 
 @pytest_asyncio.fixture
-async def store(tmp_path):
-    """An open store on tmp_path, closed after the test."""
+async def store(tmp_path: Path) -> AsyncIterator[PlatformStore]:
+    """
+    An open store on tmp_path, closed after the test.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Yields:
+        The open store.
+    """
     opened = PlatformStore(tmp_path / "data" / "platform.db")
     await opened.open()
     yield opened
@@ -47,6 +56,10 @@ class _FailingBackup:
     """Stands in for the store connection; its backup fails after the first page."""
 
     def __init__(self, conn: sqlite3.Connection) -> None:
+        """
+        Args:
+            conn: The store's real connection.
+        """
         self._conn = conn
 
     def backup(self, target: sqlite3.Connection) -> None:
@@ -66,6 +79,11 @@ class _FailingExecute:
     """Wraps a connection; execute raises _MigrationBug for one statement."""
 
     def __init__(self, conn: sqlite3.Connection, fail_on: str) -> None:
+        """
+        Args:
+            conn: The connection to wrap.
+            fail_on: Prefix of the statement that raises.
+        """
         self._conn = conn
         self._fail_on = fail_on
 
@@ -96,6 +114,13 @@ class _OsWithFailingReplace:
         raise OSError("cannot move the snapshot into place (test)")
 
     def __getattr__(self, name: str) -> Any:
+        """
+        Args:
+            name: An os attribute.
+
+        Returns:
+            The real os attribute.
+        """
         return getattr(os, name)
 
 
@@ -107,7 +132,8 @@ class TestPlatformStoreSuccess:
         What it does: Opens a fresh store.
         Purpose: All ten tables exist and user_version is set.
         """
-        def read(conn: sqlite3.Connection):
+        def read(conn: sqlite3.Connection) -> Tuple[Set[str], int]:
+            """Read the table names and the schema version."""
             names = {
                 row[0]
                 for row in conn.execute(
