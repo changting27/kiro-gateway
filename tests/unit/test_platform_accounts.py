@@ -1043,8 +1043,8 @@ class TestAdminActions:
         """
         What it does: #75: resolving the token file raises RuntimeError, as Path.resolve()
         does for a symlink loop before Python 3.13 (simulated, so every version runs it).
-        Purpose: delete_gateway_files never raises: the file it could not check is kept,
-        the result says something is left, and one WARNING names the account id only.
+        Purpose: delete_gateway_files never raises: the file it could not check is kept
+        and one WARNING names the account id only.
         """
         db = env.gateway_db(_hex_name("a"), "rt-loop")
         registry = await env.registry(await env.manager())
@@ -1056,7 +1056,7 @@ class TestAdminActions:
             return real_resolve(path, *args, **kwargs)
 
         with patch.object(Path, "resolve", resolve), _capture_logs() as logs:
-            assert registry.delete_gateway_files(db, account_id=7) is False
+            assert registry.delete_gateway_files(db, account_id=7) is None
 
         assert db.exists()
         warnings = [m for level, m in logs if level == "WARNING"]

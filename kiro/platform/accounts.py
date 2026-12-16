@@ -1679,7 +1679,7 @@ class AccountRegistry:
         """
         return _is_inside(Path(path), self._accounts_dir)
 
-    def delete_gateway_files(self, db_path: Path, *, account_id: int) -> bool:
+    def delete_gateway_files(self, db_path: Path, *, account_id: int) -> None:
         """
         Delete a gateway-owned token database, its -wal/-shm files and its
         directory once empty, but only paths that resolve inside
@@ -1695,10 +1695,6 @@ class AccountRegistry:
         Args:
             db_path: The account's database file.
             account_id: The account's row id (the only detail logged).
-
-        Returns:
-            True if nothing is left to delete (a file outside the accounts
-            directory is skipped, not left).
         """
         left = 0
         for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
@@ -1731,7 +1727,6 @@ class AccountRegistry:
                 f"Could not delete every token file of account {account_id}; "
                 f"the startup sweep deletes what is left"
             )
-        return left == 0
 
     async def sweep_accounts_dir(self) -> SweepResult:
         """
