@@ -14,6 +14,7 @@ import time
 import pytest
 import pytest_asyncio
 
+from kiro.platform import store as store_module
 from kiro.platform.store import SCHEMA_VERSION, PlatformStore, PlatformStoreError
 
 pytestmark = pytest.mark.asyncio
@@ -56,6 +57,32 @@ class _FailingBackup:
         self._conn.backup(target, pages=1, progress=fail)
 
 
+class _MigrationBug(Exception):
+    """An error that is not a sqlite3.Error, raised in the middle of a migration."""
+
+
+class _FailingExecute:
+    """Wraps a connection; execute raises _MigrationBug for one statement."""
+
+    def __init__(self, conn: sqlite3.Connection, fail_on: str) -> None:
+        self._conn = conn
+        self._fail_on = fail_on
+
+    def execute(self, sql: str) -> sqlite3.Cursor:
+        """Run the statement, or raise for the chosen one."""
+        if sql.startswith(self._fail_on):
+            raise _MigrationBug("unexpected failure (test)")
+        return self._conn.execute(sql)
+
+    def commit(self) -> None:
+        """Commit on the wrapped connection."""
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        """Roll back on the wrapped connection."""
+        self._conn.rollback()
+
+
 def _refuse_replace(src: object, dst: object) -> None:
     """os.replace stand-in that fails like a full or read-only disk."""
     raise OSError("cannot move the snapshot into place (test)")
@@ -82,6 +109,39 @@ class TestPlatformStoreSuccess:
 
         assert _TABLES <= names
         assert version == SCHEMA_VERSION == 1
+
+    async def test_schema_version_is_the_newest_migration(self) -> None:
+        """
+        What it does: Compares SCHEMA_VERSION with the migration list, and derives the
+            version of a well-formed list.
+        Purpose: Adding a migration raises the schema version without a second edit.
+        """
+        assert SCHEMA_VERSION == max(version for version, _ in store_module._MIGRATIONS)
+        assert store_module._schema_version([(1, ("SELECT 1",)), (2, ("SELECT 2",))]) == 2
+
+    async def test_statement_with_a_semicolon_is_applied_whole(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """
+        What it does: Migrates with a statement whose default value contains ';'.
+        Purpose: Each statement runs as written; nothing splits it on ';'.
+        """
+        path = tmp_path / "platform.db"
+        migrations = [
+            (1, ("CREATE TABLE notes (body TEXT NOT NULL DEFAULT 'a;b')",
+                 "INSERT INTO notes DEFAULT VALUES")),
+        ]
+        monkeypatch.setattr(store_module, "_MIGRATIONS", migrations)
+        opened = PlatformStore(path)
+        await opened.open()
+        try:
+            body = await opened.run(
+                lambda c: c.execute("SELECT body FROM notes").fetchone()[0]
+            )
+        finally:
+            await opened.close()
+
+        assert body == "a;b"
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
     async def test_open_sets_private_permissions(self, store, tmp_path) -> None:
@@ -275,7 +335,7 @@ class TestPlatformStoreErrors:
         from kiro.platform import store as store_module
 
         path = tmp_path / "platform.db"
-        broken = [(1, "CREATE TABLE settings (key TEXT); CREATE TABLE nope (")]
+        broken = [(1, ("CREATE TABLE settings (key TEXT)", "CREATE TABLE nope ("))]
         with monkeypatch.context() as patch:
             patch.setattr(store_module, "_MIGRATIONS", broken)
             failing = PlatformStore(path)
@@ -303,6 +363,44 @@ class TestPlatformStoreErrors:
         finally:
             await healthy.close()
         assert _TABLES <= names
+
+    async def test_non_sqlite_error_in_migration_rolls_back(self, tmp_path) -> None:
+        """
+        What it does: Applies a migration whose second statement raises an error
+            that is not a sqlite3.Error, then reads the schema on the same connection.
+        Purpose: Any exception rolls the migration back, so the connection holds no
+            half-applied schema and no open transaction.
+        """
+        conn = sqlite3.connect(str(tmp_path / "platform.db"))
+        try:
+            failing = _FailingExecute(conn, fail_on="CREATE TABLE second")
+
+            with pytest.raises(_MigrationBug):
+                PlatformStore._apply_migration(
+                    failing, 1, ("CREATE TABLE first (x TEXT)", "CREATE TABLE second (y TEXT)")
+                )
+
+            tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            assert tables == []
+            assert conn.in_transaction is False
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        finally:
+            conn.close()
+
+    @pytest.mark.parametrize(
+        "versions",
+        [[], [2], [1, 3], [2, 1], [1, 1], [0, 1]],
+        ids=["empty", "starts-at-2", "gap", "unordered", "duplicate", "starts-at-0"],
+    )
+    async def test_schema_version_rejects_non_consecutive_migrations(self, versions) -> None:
+        """
+        What it does: Derives the schema version from malformed migration lists.
+        Purpose: Versions must run 1..N in order; anything else fails at import.
+        """
+        migrations = [(version, ("SELECT 1",)) for version in versions]
+
+        with pytest.raises(RuntimeError, match="consecutive"):
+            store_module._schema_version(migrations)
 
     @pytest.mark.parametrize("failure", ["backup", "replace"])
     async def test_failed_snapshot_leaves_no_file_and_the_day_can_be_retried(

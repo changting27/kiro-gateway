@@ -32,13 +32,11 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple, TypeVar
+from typing import Callable, List, Optional, Sequence, Tuple, TypeVar
 
 from loguru import logger
 
 T = TypeVar("T")
-
-SCHEMA_VERSION = 1
 
 _SNAPSHOT_RE = re.compile(r"^platform-\d{8}\.db$")
 # A snapshot being written; it is renamed to platform-YYYYMMDD.db when complete
@@ -47,44 +45,75 @@ _PARTIAL_SUFFIX = ".tmp"
 # A partial file older than this is left over from a crash and is deleted
 STALE_PARTIAL_SECONDS = 86400
 
-_SCHEMA_V1 = """
-CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('admin','member')), allowance_credits REAL,
-  concurrency INTEGER NOT NULL, created_at REAL NOT NULL, disabled_at REAL);
-CREATE TABLE member_keys (id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id),
-  key_hash TEXT NOT NULL UNIQUE, last4 TEXT NOT NULL, created_at REAL NOT NULL,
-  last_used_at REAL, revoked_at REAL);
-CREATE TABLE invites (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('member','account')),
-  token_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL,
-  target_member_id INTEGER NOT NULL REFERENCES members(id), expires_at REAL NOT NULL, used_at REAL);
-CREATE TABLE accounts (id INTEGER PRIMARY KEY, pool_id TEXT NOT NULL UNIQUE, name TEXT,
-  source TEXT NOT NULL CHECK (source IN ('admin_path','admin_login','owner_login')),
-  owner_member_id INTEGER REFERENCES members(id), entry_json TEXT NOT NULL, db_path TEXT,
-  gateway_owned INTEGER NOT NULL DEFAULT 0, share_cap_credits REAL,
-  overage_allowed INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0,
-  reauth_needed INTEGER NOT NULL DEFAULT 0, reauth_due_at REAL,
-  created_at REAL NOT NULL, removed_at REAL);
-CREATE TABLE usage (id INTEGER PRIMARY KEY, ts REAL NOT NULL, period TEXT NOT NULL,
-  member_id INTEGER NOT NULL, account_id INTEGER, api TEXT, model TEXT, stream INTEGER,
-  status INTEGER, outcome TEXT, credits REAL NOT NULL DEFAULT 0, request_id TEXT);
-CREATE INDEX usage_member_ts ON usage(member_id, ts);
-CREATE INDEX usage_ts ON usage(ts);
-CREATE TABLE ledger (member_id INTEGER NOT NULL, period TEXT NOT NULL,
-  used_credits REAL NOT NULL DEFAULT 0, extra_credits REAL NOT NULL DEFAULT 0,
-  PRIMARY KEY (member_id, period));
-CREATE TABLE account_usage (account_id INTEGER NOT NULL, period TEXT NOT NULL,
-  member_id INTEGER NOT NULL, credits REAL NOT NULL DEFAULT 0,
-  PRIMARY KEY (account_id, period, member_id));
-CREATE TABLE audit (id INTEGER PRIMARY KEY, ts REAL NOT NULL, actor TEXT NOT NULL,
-  action TEXT NOT NULL, target TEXT, detail_json TEXT);
-CREATE TABLE web_sessions (id_hash TEXT PRIMARY KEY, member_id INTEGER, is_admin INTEGER NOT NULL,
-  csrf_token TEXT NOT NULL, created_at REAL NOT NULL, last_seen_at REAL NOT NULL);
-"""
+# Version 1 schema, one DDL statement per entry
+_SCHEMA_V1: Tuple[str, ...] = (
+    "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+    "role TEXT NOT NULL CHECK (role IN ('admin','member')), allowance_credits REAL, "
+    "concurrency INTEGER NOT NULL, created_at REAL NOT NULL, disabled_at REAL)",
+    "CREATE TABLE member_keys (id INTEGER PRIMARY KEY, "
+    "member_id INTEGER NOT NULL REFERENCES members(id), "
+    "key_hash TEXT NOT NULL UNIQUE, last4 TEXT NOT NULL, created_at REAL NOT NULL, "
+    "last_used_at REAL, revoked_at REAL)",
+    "CREATE TABLE invites (id INTEGER PRIMARY KEY, "
+    "kind TEXT NOT NULL CHECK (kind IN ('member','account')), "
+    "token_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL, "
+    "target_member_id INTEGER NOT NULL REFERENCES members(id), expires_at REAL NOT NULL, "
+    "used_at REAL)",
+    "CREATE TABLE accounts (id INTEGER PRIMARY KEY, pool_id TEXT NOT NULL UNIQUE, name TEXT, "
+    "source TEXT NOT NULL CHECK (source IN ('admin_path','admin_login','owner_login')), "
+    "owner_member_id INTEGER REFERENCES members(id), entry_json TEXT NOT NULL, db_path TEXT, "
+    "gateway_owned INTEGER NOT NULL DEFAULT 0, share_cap_credits REAL, "
+    "overage_allowed INTEGER NOT NULL DEFAULT 1, paused INTEGER NOT NULL DEFAULT 0, "
+    "reauth_needed INTEGER NOT NULL DEFAULT 0, reauth_due_at REAL, "
+    "created_at REAL NOT NULL, removed_at REAL)",
+    "CREATE TABLE usage (id INTEGER PRIMARY KEY, ts REAL NOT NULL, period TEXT NOT NULL, "
+    "member_id INTEGER NOT NULL, account_id INTEGER, api TEXT, model TEXT, stream INTEGER, "
+    "status INTEGER, outcome TEXT, credits REAL NOT NULL DEFAULT 0, request_id TEXT)",
+    "CREATE INDEX usage_member_ts ON usage(member_id, ts)",
+    "CREATE INDEX usage_ts ON usage(ts)",
+    "CREATE TABLE ledger (member_id INTEGER NOT NULL, period TEXT NOT NULL, "
+    "used_credits REAL NOT NULL DEFAULT 0, extra_credits REAL NOT NULL DEFAULT 0, "
+    "PRIMARY KEY (member_id, period))",
+    "CREATE TABLE account_usage (account_id INTEGER NOT NULL, period TEXT NOT NULL, "
+    "member_id INTEGER NOT NULL, credits REAL NOT NULL DEFAULT 0, "
+    "PRIMARY KEY (account_id, period, member_id))",
+    "CREATE TABLE audit (id INTEGER PRIMARY KEY, ts REAL NOT NULL, actor TEXT NOT NULL, "
+    "action TEXT NOT NULL, target TEXT, detail_json TEXT)",
+    "CREATE TABLE web_sessions (id_hash TEXT PRIMARY KEY, member_id INTEGER, "
+    "is_admin INTEGER NOT NULL, "
+    "csrf_token TEXT NOT NULL, created_at REAL NOT NULL, last_seen_at REAL NOT NULL)",
+)
 
-# Ordered (target version, DDL script) pairs. Each migration runs in its own
-# explicit transaction, so a failure leaves the database at the previous version.
-_MIGRATIONS: List[Tuple[int, str]] = [(1, _SCHEMA_V1)]
+# Ordered (target version, DDL statements) pairs, numbered 1..N. Each migration
+# runs in its own explicit transaction, so a failure leaves the database at the
+# previous version.
+_MIGRATIONS: List[Tuple[int, Tuple[str, ...]]] = [(1, _SCHEMA_V1)]
+
+
+def _schema_version(migrations: Sequence[Tuple[int, Tuple[str, ...]]]) -> int:
+    """
+    Derive the schema version from the migration list.
+
+    Args:
+        migrations: (target version, statements) pairs.
+
+    Returns:
+        The newest target version.
+
+    Raises:
+        RuntimeError: Unless the versions are consecutive from 1, in order.
+    """
+    versions = [version for version, _ in migrations]
+    if not versions or versions != list(range(1, len(versions) + 1)):
+        raise RuntimeError(
+            f"Platform schema migrations must be numbered with consecutive versions "
+            f"1..N in order; got {versions}"
+        )
+    return versions[-1]
+
+
+SCHEMA_VERSION = _schema_version(_MIGRATIONS)
 
 
 class PlatformStoreError(RuntimeError):
@@ -150,12 +179,14 @@ class PlatformStore:
                 f"Platform database schema v{version} was written by a newer gateway "
                 f"version (this one supports v{SCHEMA_VERSION}). Upgrade the gateway."
             )
-        for target, script in _MIGRATIONS:
+        for target, statements in _MIGRATIONS:
             if version < target:
-                self._apply_migration(conn, target, script)
+                self._apply_migration(conn, target, statements)
 
     @staticmethod
-    def _apply_migration(conn: sqlite3.Connection, target: int, script: str) -> None:
+    def _apply_migration(
+        conn: sqlite3.Connection, target: int, statements: Tuple[str, ...]
+    ) -> None:
         """
         Apply one migration in a single transaction.
 
@@ -165,21 +196,23 @@ class PlatformStore:
         Args:
             conn: Connection on the worker thread.
             target: Schema version this migration produces.
-            script: Semicolon-separated DDL statements.
+            statements: DDL statements, each executed as written.
 
         Raises:
-            sqlite3.Error: If a statement fails; the migration is rolled back.
+            sqlite3.Error: If a statement fails. Any exception, of this type or
+                another, rolls the migration back before it propagates.
         """
         conn.execute("BEGIN")
+        committed = False
         try:
-            for statement in script.split(";"):
-                if statement.strip():
-                    conn.execute(statement)
+            for statement in statements:
+                conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {int(target)}")
-        except sqlite3.Error:
-            conn.rollback()
-            raise
-        conn.commit()
+            conn.commit()
+            committed = True
+        finally:
+            if not committed:
+                conn.rollback()
 
     async def _call(self, fn: Callable[[], T]) -> T:
         """
