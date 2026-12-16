@@ -312,9 +312,6 @@ class TestModelsEndpointIntegration:
             )
         assert response2.status_code == 200
 
-        # The pinned clock stamped every model, so the lists can be compared exactly
-        assert response1.json()["data"]
-        assert {m["created"] for m in response1.json()["data"]} == {int(frozen_now)}
         # Responses should be identical
         assert response1.json()["data"] == response2.json()["data"]
         assert {m["created"] for m in response1.json()["data"]} == {int(frozen_now)}
