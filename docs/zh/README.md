@@ -399,7 +399,7 @@ PROXY_API_KEY="your-own-gateway-password"
 ### 首次登录
 
 1. 打开 `http://127.0.0.1:8000/admin`，用 `PLATFORM_ADMIN_SECRET` 登录。
-2. 您原有的 `PROXY_API_KEY` 会保留，成为管理员成员自己的 API 密钥，现有客户端无需改动。管理员成员的并发上限是最高值 64；新成员默认使用 `PLATFORM_DEFAULT_CONCURRENCY`（默认 `24`）。
+2. 您原有的 `PROXY_API_KEY` 会保留，成为管理员成员自己的 API 密钥，现有客户端无需改动。管理员成员的并发上限是最高值 64；新成员默认使用 `PLATFORM_DEFAULT_CONCURRENCY`（默认 `24`）。该设置的取值范围是 1 到 64：小于 1 按 1 处理，大于 64 时启动会失败并给出提示。
 3. 用密钥登录的成员只能看到成员页面。管理员页面始终需要管理员密钥。
 
 开启平台后，`credentials.json` 只在第一次启动时导入一次。此后以平台数据库为准：之后对 `credentials.json` 的修改会被忽略，网关会输出一行 INFO 日志说明这一点。账户请在管理员页面管理。网关允许在没有任何账户时启动，方便您在页面上添加第一个账户；添加之前会持续输出 WARNING。
@@ -426,7 +426,7 @@ PROXY_API_KEY="your-own-gateway-password"
   不支持 Builder ID 的起始地址。
 - **所有者邀请。** 选择一位成员并创建邀请。成员打开链接后自己登录 AWS，由此创建一个归该成员所有的账户。所有者可以暂停或恢复该账户，并查看其他人用了多少。账户名称对所有者不可见，他们的页面按加入日期标识每个账户。
 
-管理员可以对每个账户设置：暂停、限制其他成员每月可使用的额度上限，以及允许或禁止 overage。overage 默认允许。禁止后，只有最近一次用量查询确认 Kiro 端 overage 已关闭时，才会使用该账户；用量查询失败或状态未知时不会使用。每次启动时，网关会先重新查询这些账户的用量，然后才开始处理请求。`ACCOUNT_USAGE_POLL_INTERVAL`（默认 `21600` 秒）决定网关多快能发现您在 Kiro 端所做的更改；需要更快发现时，请在 `.env` 中调小它。
+管理员可以对每个账户设置：暂停、限制其他成员每月可使用的额度上限，以及允许或禁止 overage。overage 默认允许。禁止后，只有最近一次用量查询确认 Kiro 端 overage 已关闭时，才会使用该账户；用量查询失败或状态未知时不会使用。每次启动时，网关会先重新查询这些账户的用量，然后才开始处理请求。查询逐个进行，两次之间间隔 8 到 20 秒，所以每多一个这样的账户，启动最多会多花约 30 秒。开始查询前会先输出一行 INFO 日志，给出最长耗时：`Refreshing usage of N overage-restricted account(s) before serving; this takes up to ~S s`。`ACCOUNT_USAGE_POLL_INTERVAL`（默认 `21600` 秒）决定网关多快能发现您在 Kiro 端所做的更改；需要更快发现时，请在 `.env` 中调小它。
 
 刷新令牌已被吊销（`invalid_grant`）的账户会标记为"需要重新授权"并被跳过。页面会在存储的重新授权日期前 14 天提醒。对于管理员所有的账户，请用 kiro-cli 重新登录，然后点击"重新检查"；由网关登录的账户可以直接在页面上重新授权。
 
@@ -448,8 +448,16 @@ PROXY_API_KEY="your-own-gateway-password"
 
 设置 `PLATFORM_TEAM_MODE=true` 或 `PLATFORM_ALLOW_PLAIN_HTTP=true`，或 `SERVER_HOST` 不是回环地址（默认的 `0.0.0.0` 也算）时，团队模式生效。团队模式下，必须满足以下之一，网关才会启动：
 
-- **由网关自己提供 TLS。** 同时设置 `SSL_CERTFILE` 和 `SSL_KEYFILE`，且都指向已存在的文件。
-- **前面有 TLS 反向代理。** 设置 `PLATFORM_ALLOW_PLAIN_HTTP=true`。代理必须原样转发 `Host` 头，否则浏览器的写操作会通不过 Origin 检查。把 `FORWARDED_ALLOW_IPS` 设为代理的地址，例如 `FORWARDED_ALLOW_IPS=203.0.113.10`。网关会拒绝 `FORWARDED_ALLOW_IPS=*`，因为这样 uvicorn 会信任客户端自己提供的 `X-Forwarded-For`。使用 docker-compose 的桥接网络时，填写桥接网关的地址。
+- **由网关自己提供 TLS。** 同时设置 `SSL_CERTFILE` 和 `SSL_KEYFILE`，且都指向已存在的文件。团队模式下只设置其中一个时，启动会失败并给出提示。不在团队模式，或未开启平台时，只设置其中一个会输出一条 WARNING，服务器以明文 HTTP 运行。
+- **前面有 TLS 反向代理。** 设置 `PLATFORM_ALLOW_PLAIN_HTTP=true`。代理必须原样转发 `Host` 头，否则浏览器的写操作会通不过 Origin 检查。把 `FORWARDED_ALLOW_IPS` 设为代理的地址，例如 `FORWARDED_ALLOW_IPS=203.0.113.10`。网关会拒绝 `FORWARDED_ALLOW_IPS=*`，因为这样 uvicorn 会信任客户端自己提供的 `X-Forwarded-For`。同时请设置 [`PLATFORM_ALLOWED_HOSTS`](#允许的主机名)。
+
+  网关运行在 Docker 中、代理运行在 Docker 宿主机上时，连接是从 Docker 网络的网关地址到达网关的，所以要填这个地址。在 Docker 默认的 bridge 网络上，它通常是 `172.17.0.1`：
+
+  ```env
+  FORWARDED_ALLOW_IPS=172.17.0.1
+  ```
+
+  运行 `docker network inspect bridge`，在 `IPAM.Config` 下的 `Gateway` 字段里可以看到您的实际地址。本仓库的 `docker-compose.yml` 使用自己的网络，请改为运行 `docker network inspect kiro-gateway-network`。如果代理也运行在同一网络的容器里，请填写那个容器的地址。
 
   反向代理和网关在同一台主机上时，同样算团队模式：只要设置了 `PLATFORM_ALLOW_PLAIN_HTTP=true`，即使 `SERVER_HOST` 是回环地址，团队模式也会生效。请把网关绑定在只有代理能访问到的地址上，代理在同一台主机时就是 `SERVER_HOST=127.0.0.1`。否则其他机器可以绕过代理的 TLS，直接访问网关的明文 HTTP 端口。
 
@@ -457,8 +465,27 @@ PROXY_API_KEY="your-own-gateway-password"
 
 调试日志会把请求体写到磁盘，所以团队模式下每次启动都是关闭的，不管 `DEBUG_MODE` 写了什么（会有一条 WARNING 说明已忽略）。管理员可以在"设置"里打开它，到下次重启为止，打开期间页面顶部会显示红色横幅。
 
+### 允许的主机名
+
+网页界面（`/admin`、`/me`、`/login`、`/invite`、`/join`、`/api/...`、`/static/...`）和 `/metrics` 只响应允许的主机名。这是为了防止 DNS 重绑定：恶意网页把自己的域名解析到您网关的地址上，浏览器就会把网关当成那个网页所在站点的一部分。`/v1/...` API 和 `/health` 从不检查。
+
+- **不在团队模式时**，允许的主机名是 `localhost`、`127.0.0.1`、`[::1]` 和 `SERVER_HOST`（此时它是回环地址），无需设置。
+- **团队模式下**，请列出大家打开网关时使用的主机名，用逗号分隔，不带协议和路径：
+
+  ```env
+  PLATFORM_ALLOWED_HOSTS="gateway.example.com"
+  ```
+
+  条目里的端口和请求 `Host` 头里的端口都会被忽略，回环名称始终允许。某个条目不是主机名时，启动会失败并给出提示。
+- **团队模式下列表为空时**，不做这项检查，启动时会输出一条 WARNING。网关在 TLS 反向代理后面时也属于团队模式，所以同样要设置这个列表。
+
+`Host` 头不在列表里的请求会收到 HTTP 421，错误为 `bad_host`。用未列出的 IP 地址直接打开网关也是如此，例如 `https://203.0.113.10/admin`。如果大家需要这样打开网关，请把该地址加入列表。
+
 ### 升级说明
 
+- 升级到此版本后第一次启动时，所有管理员网页会话都会退出登录一次，因为保存的管理员密钥指纹换了格式。请用 `PLATFORM_ADMIN_SECRET` 重新登录。成员会话不受影响。
+- `platform.db` 中的管理员密钥指纹现在是加盐的 scrypt 哈希，拿到数据库副本的人每猜一次密钥都要做一次 scrypt 计算。升级前生成的每日快照里仍是旧的 HMAC-SHA256 指纹，用它验证猜测很快；这些快照最多要过 `PLATFORM_SNAPSHOT_KEEP` 天才会被轮换掉。如果您在意这一点，请删除 `snapshots/` 中的这些快照，或者更换 `PLATFORM_ADMIN_SECRET`。
+- 未开启平台时，没有已初始化账户的情况下使用原生 web search 的 Anthropic 请求，以前会直接返回 HTTP 500。现在返回 HTTP 503，以及正常的 Anthropic 错误体（`api_error`，`No initialized accounts available`）。
 - `PLATFORM_DEFAULT_CONCURRENCY` 的默认值改为 `24`（原来是 `3`），新安装时创建的管理员成员并发上限为 64。已有成员保持原来的上限，包括旧版本以 `3` 创建的管理员成员。如需调高，请在"成员"页面修改。
 - 未开启平台且 `PROXY_API_KEY=""` 时，以前请求头 `Authorization: Bearer `（空密钥）也能通过，现在会返回 401。请把 `PROXY_API_KEY` 设为非空值，并在客户端里使用它。
 - 平台启动过一次之后再修改 `PROXY_API_KEY`，管理员成员的密钥仍是旧值，使用新值的客户端会收到 401（启动时会有一条 WARNING 提示）。请在"成员"页面重新邀请管理员成员，打开链接拿到新密钥，再更新这些客户端。
@@ -466,6 +493,8 @@ PROXY_API_KEY="your-own-gateway-password"
 ### 数据存放位置
 
 `PLATFORM_DATA_DIR` 下存放 `platform.db`、每日快照，以及由网关登录的账户。默认位置是 `~/.local/state/kiro-gateway/platform`；设置了 `LOCALAPPDATA` 时（Windows）为 `%LOCALAPPDATA%\kiro-gateway\platform`。数据库每天写一次快照，保留最近 7 份（`PLATFORM_SNAPSHOT_KEEP`，设为 `0` 则不保留）。逐请求的用量记录保留 90 天（`PLATFORM_USAGE_RETENTION_DAYS`）。请把该目录（至少 `snapshots/`）纳入日常备份。
+
+每次启动时，网关会在开始处理请求之前清理 `<data_dir>/accounts/`：删除数据库中没有任何账户引用的账户目录（例如中断的设备登录或删除失败后留下的目录），以及仍在使用的目录里超过一小时的临时令牌文件。它只处理以网关自己的命名方式（32 个十六进制字符）命名的目录，从不跟随符号链接，也不会碰 `<data_dir>/accounts/` 以外的任何内容。清理结果会以一行 INFO 日志给出数量。
 
 ### 安全说明
 
