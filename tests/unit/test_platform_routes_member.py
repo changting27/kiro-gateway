@@ -20,7 +20,7 @@ import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -99,6 +99,23 @@ PUBLIC_ROUTES: List[Tuple[str, str]] = [
     ("GET", "/api/join/{token}"),
     *JOIN_MEMBER_ROUTES,
 ]
+
+
+@pytest.fixture
+def platform_clock() -> Callable[[], float]:
+    """
+    Freeze the platform runtime's clock at the time the test starts.
+
+    The test reads the same clock (env.now) as the server, so periods, reset
+    times and day buckets always agree, even when a UTC month starts while
+    the test runs. The frozen time is the real time, so the account pool's
+    own time.time() checks stay consistent with it.
+
+    Returns:
+        A clock that always returns the same time.
+    """
+    frozen = time.time()
+    return lambda: frozen
 
 
 def _sample(path: str) -> str:
@@ -206,10 +223,18 @@ class _FakeOidc:
     returns a fresh token set once per login.
     """
 
-    def __init__(self) -> None:
-        """Start with no approved login."""
+    def __init__(self, clock: Any) -> None:
+        """
+        Start with no approved login.
+
+        Args:
+            clock: The platform runtime's time source (for the registration expiry).
+        """
         self.approve = False
         self.logins = 0
+        self.clock = clock
+        # Every endpoint URL called, in order: no URL means no login was started
+        self.urls: List[str] = []
 
     async def post(self, url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
         """
@@ -223,12 +248,13 @@ class _FakeOidc:
         Returns:
             The scripted response.
         """
+        self.urls.append(url)
         request = httpx.Request("POST", url)
         if url.endswith("/client/register"):
             return httpx.Response(200, json={
                 "clientId": "client-EXAMPLE",
                 "clientSecret": CLIENT_SECRET,
-                "clientSecretExpiresAt": int(time.time() + 90 * DAY),
+                "clientSecretExpiresAt": int(self.clock() + 90 * DAY),
             }, request=request)
         if url.endswith("/device_authorization"):
             return httpx.Response(200, json={
@@ -300,7 +326,7 @@ class _Env:
         self.tmp_path = tmp_path
         self.browsers: List[TestClient] = []
         self.manager: Optional[AccountManager] = None
-        self.oidc = _FakeOidc()
+        self.oidc = _FakeOidc(runtime.clock)
         self.flows: Optional[DeviceFlowManager] = None
         self.created_flows: List[DeviceFlowManager] = []
         self.admin_db: Optional[Path] = None
@@ -356,9 +382,14 @@ class _Env:
         """Create an invite ("member" or "account") as the admin; returns the token."""
         return self.run_sync(self.runtime.invites.create(kind, member_id, actor="admin")).token
 
+    @property
+    def now(self) -> float:
+        """The runtime's current time (frozen by platform_clock)."""
+        return self.runtime.clock()
+
     def debit(self, member_id: int, credits: float) -> None:
         """Record used credits for the current month, in the database and the ledger."""
-        period = period_of(time.time())
+        period = period_of(self.now)
 
         self.run_sync(self.runtime.store.run(
             lambda conn: record_debit(conn, member_id, period, credits)
@@ -421,15 +452,23 @@ class _Env:
         return self.flows
 
     def settle(self, flow_id: str) -> None:
-        """Wait on the app's loop until a flow's poll task has finished."""
-        task = self.flows._tasks.get(flow_id)
-        if task is None:
-            return
+        """Wait on the app's loop until a flow has left "pending" (its public state)."""
+
+        async def finished() -> None:
+            while True:
+                flow = self.flows.get(flow_id)
+                if flow is None or flow.public_dict()["state"] != "pending":
+                    return
+                await asyncio.sleep(0.01)
 
         async def wait() -> None:
-            await asyncio.wait_for(asyncio.shield(task), 5.0)
+            await asyncio.wait_for(finished(), 5.0)
 
         self.call(wait)
+
+    def logins_started(self) -> int:
+        """How many device logins asked the fake AWS endpoint for a device code."""
+        return sum(url.endswith("/device_authorization") for url in self.oidc.urls)
 
     def close_browsers(self) -> None:
         """Close every browser this environment opened."""
@@ -634,7 +673,7 @@ class TestMyUsageSuccess:
         alice, alice_key = env.member("Alice", allowance=500.0, concurrency=4)
         _, root_key = env.member("Root", allowance=None)
         env.debit(alice.id, 190.0)
-        now = time.time()
+        now = env.now
         env.usage_row(alice.id, 190.0, ts=now)
 
         limited = env.member_browser(alice_key).get("/api/me/usage")
@@ -699,7 +738,7 @@ class TestMyUsageSuccess:
         """
         alice, alice_key = env.member("Alice")
         bob, _ = env.member("Bob")
-        now = time.time()
+        now = env.now
         for index in range(25):
             env.usage_row(alice.id, 1.0, ts=now - 100 + index, model=f"model-{index}")
         env.usage_row(bob.id, 7.0, ts=now, model="bob-model", account_id=1)
@@ -823,9 +862,9 @@ class TestConnectedAccounts:
         env = pool_env
         olivia, olivia_key = env.member("Olivia")
         bob, bob_key = env.member("Bob")
-        record = env.owned_account(olivia.id, reauth_due_at=time.time() + 5 * DAY)
+        record = env.owned_account(olivia.id, reauth_due_at=env.now + 5 * DAY)
         _admin_rules(env, record.id)
-        period = period_of(time.time())
+        period = period_of(env.now)
         env.runtime.registry.apply_usage(record.pool_id, period, olivia.id, 2.0)
         env.runtime.registry.apply_usage(record.pool_id, period, bob.id, 5.0)
         browser = env.member_browser(olivia_key)
@@ -862,9 +901,9 @@ class TestConnectedAccounts:
         env = pool_env
         olivia, olivia_key = env.member("Olivia")
         bob, _ = env.member("Bob")
-        record = env.owned_account(olivia.id, reauth_due_at=time.time() + 5 * DAY)
+        record = env.owned_account(olivia.id, reauth_due_at=env.now + 5 * DAY)
         registry = env.runtime.registry
-        now = time.time()
+        now = env.now
         registry.apply_usage(record.pool_id, period_of(now), bob.id, 5.0)
         registry.apply_usage(record.pool_id, period_of(now), olivia.id, 2.0)
         registry.apply_usage(record.pool_id, period_of(now - 40 * DAY), bob.id, 100.0)
@@ -909,7 +948,7 @@ class TestConnectedAccounts:
         current = env.runtime.registry.get(record.id)
         assert current is not None and current.paused is False
         assert env.runtime.registry.get(admin_record.id) is not None
-        assert not env.flows._flows
+        assert env.logins_started() == 0
 
     def test_owner_pause_resume_and_leave(self, pool_env) -> None:
         """
@@ -1420,7 +1459,12 @@ class TestInvites:
         assert peek.json() == {"valid": False, "name": None}
         _assert_error(redeem, 410, "invite_invalid")
         assert join.json() == {"valid": False, "needs_login": True, "member_matches": False}
-        assert len(env.runtime.throttle._failures[(THROTTLE_MEMBER, OTHER_IP)]) == 3
+        # Exactly three failures counted: one more is allowed, the fifth blocks
+        throttle = env.runtime.throttle
+        throttle.record_failure(OTHER_IP, THROTTLE_MEMBER)
+        assert throttle.retry_after(OTHER_IP, THROTTLE_MEMBER) is None
+        throttle.record_failure(OTHER_IP, THROTTLE_MEMBER)
+        assert throttle.retry_after(OTHER_IP, THROTTLE_MEMBER) is not None
 
     def test_tokens_never_reach_the_logs(self, pool_env) -> None:
         """
@@ -1503,7 +1547,7 @@ class TestJoin:
         _assert_error(no_body, 400, "consent_required")
         _assert_error(unconfigured, 503, "login_unavailable")
         assert calls == []
-        assert not env.flows._flows
+        assert env.logins_started() == 0
         assert browser.get(f"/api/join/{token}").json()["valid"] is True
 
     def test_start_checks_run_in_order(self, pool_env) -> None:
@@ -1547,7 +1591,7 @@ class TestJoin:
         response = env.member_browser(olivia_key).send("POST", f"/api/join/{token}/start", body)
 
         _assert_error(response, 400, "invalid_input")
-        assert not env.flows._flows
+        assert env.logins_started() == 0
 
     def test_join_peek_of_bad_token_counts_toward_throttle(self, pool_env) -> None:
         """
@@ -1573,7 +1617,7 @@ class TestJoin:
 
         _assert_error(peek, 429, "too_many_attempts")
         _assert_error(start, 429, "too_many_attempts")
-        assert not env.flows._flows
+        assert env.logins_started() == 0
 
     def test_join_flow_success_reports_next_page(self, pool_env) -> None:
         """
@@ -1598,6 +1642,7 @@ class TestJoin:
 
         assert started.status_code == 201, started.text
         assert set(started.json()) == PUBLIC_FLOW_KEYS
+        assert env.logins_started() == 1
         assert polled.status_code == 200
         assert polled.json()["state"] == "succeeded"
         assert polled.json()["next"] == "/me#accounts"

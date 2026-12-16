@@ -17,7 +17,7 @@ import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -135,6 +135,8 @@ class _FakeOidc:
     def __init__(self) -> None:
         """Start with a working endpoint."""
         self.fail_register = False
+        # Every endpoint URL called, in order: no URL means AWS was not called
+        self.urls: List[str] = []
 
     async def post(self, url: str, body: Dict[str, Any], timeout: float) -> httpx.Response:
         """
@@ -148,6 +150,7 @@ class _FakeOidc:
         Returns:
             The scripted response.
         """
+        self.urls.append(url)
         request = httpx.Request("POST", url)
         if url.endswith("/client/register"):
             if self.fail_register:
@@ -201,6 +204,11 @@ class _Admin:
         self.oidc = _FakeOidc()
         self.flows: Optional[DeviceFlowManager] = None
 
+    @property
+    def now(self) -> float:
+        """The runtime's current time (frozen by platform_clock)."""
+        return self.runtime.clock()
+
     # --- requests ---
 
     def login(self) -> None:
@@ -239,7 +247,7 @@ class _Admin:
         account_id: Optional[int] = None, period: Optional[str] = None,
     ) -> None:
         """Insert one usage row, as the settle step writes it."""
-        now = time.time() if ts is None else ts
+        now = self.now if ts is None else ts
 
         def write(conn: sqlite3.Connection) -> None:
             conn.execute(
@@ -258,7 +266,7 @@ class _Admin:
             conn.execute(
                 "INSERT INTO account_usage (account_id, period, member_id, credits) "
                 "VALUES (?, ?, ?, ?)",
-                (account_id, period_of(time.time()), member_id, credits),
+                (account_id, period_of(self.now), member_id, credits),
             )
 
         self.run_sync(self.runtime.store.run(write))
@@ -292,6 +300,23 @@ class _Admin:
             self.runtime.registry.add_gateway_account, db, source="owner_login",
             owner_member_id=owner_id, name=None, reauth_due_at=None, actor=f"member:{owner_id}",
         )
+
+
+@pytest.fixture
+def platform_clock() -> Callable[[], float]:
+    """
+    Freeze the platform runtime's clock at the time the test starts.
+
+    The test reads the same clock (env.now) as the server, so periods, reset
+    times and invite expiries always agree, even when a UTC month starts while
+    the test runs. The frozen time is the real time, so the account pool's
+    own time.time() checks stay consistent with it.
+
+    Returns:
+        A clock that always returns the same time.
+    """
+    frozen = time.time()
+    return lambda: frozen
 
 
 @pytest.fixture
@@ -531,7 +556,6 @@ class TestMembersSuccess:
         settings default applies; the token redeems once for a key; no key in the response.
         """
         env = admin_session
-        before = time.time()
 
         response = env.send(
             "POST", "/members", {"name": "Alice", "allowance": 50, "concurrency": 2}
@@ -545,7 +569,7 @@ class TestMembersSuccess:
         assert body["member"]["name"] == "Alice" and body["member"]["allowance"] == 50
         assert body["member"]["concurrency"] == 2 and body["member"]["key_last4"] is None
         assert body["invite_url"].startswith("/invite/")
-        assert before + INVITE_TTL_SECONDS <= body["expires_at"] <= time.time() + INVITE_TTL_SECONDS
+        assert body["expires_at"] == env.now + INVITE_TTL_SECONDS
         stored = env.run_sync(
             env.runtime.invites.peek(body["invite_url"][len("/invite/"):], "member")
         )
@@ -575,14 +599,14 @@ class TestMembersSuccess:
         env = admin_session
         runtime = env.runtime
         member = env.member("Alice", allowance=100.0, concurrency=2)
-        period = period_of(time.time())
+        period = period_of(env.now)
         runtime.ledger.apply_debit(member.id, period, 30.0)
         env.run_sync(runtime.ledger.add_extra(member.id, 20.0, actor="admin"))
         assert runtime.limiter.try_acquire(member.id, 2)
         key = env.run_sync(runtime.members.issue_key(member.id, actor="admin"))
         env.usage_row(member.id, 10.0)
         env.usage_row(member.id, 20.0)
-        env.usage_row(member.id, 5.0, ts=time.time() - 40 * DAY)
+        env.usage_row(member.id, 5.0, ts=env.now - 40 * DAY)
 
         try:
             response = env.get("/members")
@@ -874,7 +898,7 @@ class TestAccountsSuccess:
         account_b = env.manager.get_account(record_b.pool_id)
         account_b.quota_state = QUOTA_EXHAUSTED
         account_b.quota_until = time.time() + 3600
-        period = period_of(time.time())
+        period = period_of(env.now)
         env.runtime.registry.apply_usage(owned.pool_id, period, other.id, 4.0)
         env.runtime.registry.apply_usage(owned.pool_id, period, owner.id, 9.0)
 
@@ -1081,7 +1105,9 @@ class TestDeviceLogin:
         _assert_error(response, 502, "login_unavailable")
         assert "RegisterClient" in response.json()["message"]
         assert CLIENT_SECRET not in response.text
-        assert not env.flows._flows
+        # No flow stays pending: a new admin login is not "already in progress"
+        env.oidc.fail_register = False
+        assert env.send("POST", "/accounts/login", {}).status_code == 201
 
     def test_login_not_configured_and_second_login(self, admin) -> None:
         """
@@ -1116,7 +1142,7 @@ class TestDeviceLogin:
         response = env.send("POST", "/accounts/login", body)
 
         _assert_error(response, 400, "invalid_input")
-        assert not env.flows._flows
+        assert env.oidc.urls == []
 
 
 class TestOwnerInvite:
@@ -1133,7 +1159,6 @@ class TestOwnerInvite:
         member = env.member("Olivia")
         disabled = env.member("Dan")
         env.run_sync(env.runtime.members.set_disabled(disabled.id, True, actor="admin"))
-        before = time.time()
 
         response = env.send("POST", "/accounts/owner-invite", {"member_id": member.id})
         unknown = env.send("POST", "/accounts/owner-invite", {"member_id": 9999})
@@ -1143,7 +1168,7 @@ class TestOwnerInvite:
         body = response.json()
         assert set(body) == {"invite_url", "expires_at"}
         assert body["invite_url"].startswith("/join/")
-        assert before + INVITE_TTL_SECONDS <= body["expires_at"] <= time.time() + INVITE_TTL_SECONDS
+        assert body["expires_at"] == env.now + INVITE_TTL_SECONDS
         token = body["invite_url"][len("/join/"):]
         invite = env.run_sync(env.runtime.invites.peek(token, "account"))
         assert invite is not None and invite.target_member_id == member.id
@@ -1418,7 +1443,7 @@ class TestUsage:
         record_a, record_b = _ready(env)
         alice = env.member("Alice")
         bob = env.member("Bob")
-        now = time.time()
+        now = env.now
         this_month = period_of(now)
         env.usage_row(alice.id, 2.0, account_id=record_a.id)
         env.usage_row(alice.id, 3.0, account_id=record_a.id)
@@ -1459,7 +1484,7 @@ class TestUsage:
         env = admin_session
         alice = env.member("Alice")
         bob = env.member("Bob")
-        now = time.time()
+        now = env.now
         env.usage_row(alice.id, 1.0, ts=now - 30, account_id=3)
         env.usage_row(bob.id, 2.0, ts=now - 20)
         env.usage_row(alice.id, 3.0, ts=now - 10, account_id=3)
@@ -1514,10 +1539,10 @@ class TestOverviewAuditSettings:
         alice, bob, carol = env.member("Alice"), env.member("Bob"), env.member("Carol")
         env.usage_row(alice.id, 1.25)
         env.usage_row(bob.id, 2.5)
-        env.usage_row(carol.id, 9.0, ts=time.time() - 40 * DAY)
+        env.usage_row(carol.id, 9.0, ts=env.now - 40 * DAY)
         monkeypatch.setattr(config, "DEBUG_MODE", "all")  # ignored: the runtime decides
         env.runtime.debug_mode.set(False, actor="admin")
-        before = time.time()
+        before = env.now
 
         body = env.get("/overview").json()
 

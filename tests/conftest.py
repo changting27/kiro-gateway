@@ -891,8 +891,22 @@ def run_sync() -> Callable[[Coroutine[Any, Any, T]], T]:
 
 
 @pytest.fixture
+def platform_clock() -> Callable[[], float]:
+    """
+    The time source platform_runtime builds its services with.
+
+    A test module overrides this fixture to give the runtime a clock it
+    controls, so values the test computes match what the server computes.
+
+    Returns:
+        time.time.
+    """
+    return time.time
+
+
+@pytest.fixture
 def platform_runtime(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform_clock: Callable[[], float]
 ) -> Iterator["PlatformRuntime"]:
     """
     An active PlatformRuntime on tmp_path with PLATFORM_ENABLED on.
@@ -903,6 +917,7 @@ def platform_runtime(
     Args:
         tmp_path: The test's temporary directory (the runtime's data lives under it).
         monkeypatch: Patches kiro.config.PLATFORM_ENABLED for the test.
+        platform_clock: The runtime's time source (time.time unless overridden).
 
     Yields:
         The PlatformRuntime.
@@ -913,7 +928,7 @@ def platform_runtime(
     from kiro.platform.settings import PlatformSettings
 
     settings = PlatformSettings.for_tests(tmp_path / "platform")
-    runtime = run_in_thread(PlatformRuntime.create(settings))
+    runtime = run_in_thread(PlatformRuntime.create(settings, platform_clock))
     try:
         set_active_runtime(runtime)
         monkeypatch.setattr(kiro.config, "PLATFORM_ENABLED", True)

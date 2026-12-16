@@ -170,7 +170,8 @@ Test modules must never import from a `conftest` file (`from conftest import ...
 
 `tests/conftest.py`:
 
-- `platform_runtime`: a sync fixture that builds an active `PlatformRuntime` on `tmp_path` (fictional settings from `PlatformSettings.for_tests`), turns `kiro.config.PLATFORM_ENABLED` on for the test, and deactivates and closes the runtime afterwards. Only `kiro.config.PLATFORM_ENABLED` is patched, so a `test_client` lifespan still follows `main.PLATFORM_ENABLED`.
+- `platform_runtime`: a sync fixture that builds an active `PlatformRuntime` on `tmp_path` (fictional settings from `PlatformSettings.for_tests`), built with the `platform_clock` time source, turns `kiro.config.PLATFORM_ENABLED` on for the test, and deactivates and closes the runtime afterwards. Only `kiro.config.PLATFORM_ENABLED` is patched, so a `test_client` lifespan still follows `main.PLATFORM_ENABLED`.
+- `platform_clock`: the time source `platform_runtime` uses, `time.time` by default. A test module overrides this fixture to give the runtime a clock it controls, so the periods and times a test computes match the server's (the member and admin route tests freeze it at the time the test starts).
 - `run_sync`: runs a coroutine to completion on a fresh event loop in a worker thread, so sync fixtures and tests can drive async setup without touching the test's own loop.
 - `platform_rows`: `platform_rows(sql)` runs one SELECT on the `platform_runtime` database with its own connection and returns the rows as tuples.
 - The test sandbox points `PLATFORM_DATA_DIR` at a temporary directory and protects the real platform data directories.
