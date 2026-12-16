@@ -50,7 +50,7 @@ from kiro.platform.accounts import (
     AccountRegistry,
     validate_account_name,
 )
-from kiro.platform.errors import PlatformInputError
+from kiro.platform.errors import AccountAlreadyInPoolError, OwnerMissingError, PlatformInputError
 from kiro.platform.invites import InviteService
 
 # Moved out of this module; every public name is re-exported so existing
@@ -104,6 +104,8 @@ STATE_CANCELLED = "cancelled"
 # DeviceFlow.error values set by the manager (besides OIDC error codes)
 ERROR_INVITE_USED = "invite_used"
 ERROR_ALREADY_IN_POOL = "already_in_pool"
+ERROR_OWNER_MISSING = "owner_missing"
+ERROR_ADD_FAILED = "add_failed"
 ERROR_ACCOUNT_REMOVED = "account_removed"
 ERROR_WRITE_FAILED = "write_failed"
 ERROR_INTERNAL = "internal_error"
@@ -585,7 +587,9 @@ class DeviceFlowManager:
         """
         Write a new account under <data_dir>/accounts/<uuid>/ and add it to the pool.
 
-        On any failure the new directory is deleted and the flow fails.
+        On any failure the new directory is deleted and the flow fails. A
+        refused add fails it with already_in_pool (a duplicate), owner_missing
+        (no such member) or add_failed (any other refusal).
 
         Args:
             flow: An admin_add or owner_join flow.
@@ -613,9 +617,20 @@ class DeviceFlowManager:
                 reauth_due_at=registration.expires_at,
                 actor=flow.actor,
             )
-        except PlatformInputError:
+        except AccountAlreadyInPoolError:
             self._remove_flow_directory(directory)
             self._finish(flow, STATE_FAILED, ERROR_ALREADY_IN_POOL)
+            return
+        except OwnerMissingError:
+            self._remove_flow_directory(directory)
+            self._finish(flow, STATE_FAILED, ERROR_OWNER_MISSING)
+            return
+        except PlatformInputError as e:
+            logger.warning(
+                f"Device flow {flow.id} ({flow.purpose}): the account was refused ({type(e).__name__})"
+            )
+            self._remove_flow_directory(directory)
+            self._finish(flow, STATE_FAILED, ERROR_ADD_FAILED)
             return
         except (sqlite3.Error, PlatformStoreError) as e:
             logger.error(

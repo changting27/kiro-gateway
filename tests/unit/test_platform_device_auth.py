@@ -52,7 +52,7 @@ from kiro.platform.device_auth import (
     TokenSet,
     write_kiro_cli_db,
 )
-from kiro.platform.errors import PlatformInputError
+from kiro.platform.errors import AccountAlreadyInPoolError, PlatformInputError
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.settings import PlatformSettings
 from kiro.platform.store import PlatformStoreError
@@ -1247,7 +1247,7 @@ class TestDeviceFlows:
             "rmdir": [
                 patch.object(
                     env.registry, "add_gateway_account",
-                    side_effect=PlatformInputError("This account is already in the pool"),
+                    side_effect=AccountAlreadyInPoolError("This account is already in the pool"),
                 ),
                 patch("pathlib.Path.rmdir", side_effect=OSError(39, marker)),
             ],
@@ -1291,6 +1291,56 @@ class TestDeviceFlows:
         (record,) = env.registry.list_records()
         assert env.account_dirs() == [Path(record.db_path).parent]
         assert Path(record.db_path).is_file()
+
+    @pytest.mark.parametrize(
+        ("refusal", "error"),
+        [
+            ("member_gone", "owner_missing"),
+            ("unreadable", "add_failed"),
+            ("other_input", "add_failed"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_add_refusals_report_their_own_code(self, flow_env, refusal, error) -> None:
+        """
+        What it does: add_gateway_account refuses a signed-in owner join with a
+        PlatformInputError that is not the duplicate: the member row is gone, the written
+        file cannot be read, or another input check fails.
+        Purpose: only a duplicate reads already_in_pool; a missing member is owner_missing
+        and anything else add_failed. The directory is deleted and nothing joins the pool.
+        """
+        env = flow_env
+        owner = await env.member("Owner")
+        token = (await env.runtime.invites.create("account", owner, actor="admin")).token
+        real_add = env.registry.add_gateway_account
+
+        async def add_for_missing_member(*args: Any, **kwargs: Any) -> Any:
+            return await real_add(*args, **{**kwargs, "owner_member_id": owner + 1000})
+
+        refusals = {
+            "member_gone": patch.object(
+                env.registry, "add_gateway_account", side_effect=add_for_missing_member
+            ),
+            "unreadable": patch.object(
+                env.registry, "_inspect_gateway_db", side_effect=OSError(5, "I/O error (test)")
+            ),
+            "other_input": patch.object(
+                env.registry, "add_gateway_account",
+                side_effect=PlatformInputError("Re-authorization time must be a finite number"),
+            ),
+        }
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+
+        with refusals[refusal]:
+            flow = await _settle(flows, await flows.start(
+                purpose="owner_join", actor=f"member:{owner}", owner_member_id=owner, invite_token=token
+            ))
+
+        assert (flow.state, flow.error, flow.result_account_id) == ("failed", error, None)
+        assert env.account_dirs() == []
+        assert env.registry.list_records() == []
+        assert env.manager.account_ids() == []
 
     @pytest.mark.asyncio
     async def test_write_failure_fails_the_flow_and_cleans_up(self, flow_env) -> None:

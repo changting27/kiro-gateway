@@ -25,3 +25,11 @@ class PlatformInputError(ValueError):
 
     The JSON APIs map this error to HTTP 400.
     """
+
+
+class AccountAlreadyInPoolError(PlatformInputError):
+    """The account, or another file holding the same login, is already in the pool."""
+
+
+class OwnerMissingError(PlatformInputError):
+    """An owner login names no member, or a member that does not exist."""

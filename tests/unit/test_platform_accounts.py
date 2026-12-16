@@ -58,7 +58,7 @@ from kiro.platform.accounts import (
     read_registration_expiry,
 )
 from kiro.platform.audit import list_audit
-from kiro.platform.errors import PlatformInputError
+from kiro.platform.errors import AccountAlreadyInPoolError, OwnerMissingError, PlatformInputError
 from kiro.platform.members import MemberService
 from kiro.platform.store import PlatformStore
 from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_holder
@@ -1074,22 +1074,22 @@ class TestAdminActions:
         copy = env.gateway_db("acct2", "rt-owned")
 
         with _stub_network(manager):
-            with pytest.raises(PlatformInputError):
+            with pytest.raises(PlatformInputError) as outside_error:
                 await registry.add_gateway_account(
                     outside, source="admin_login", owner_member_id=None, name=None,
                     reauth_due_at=None, actor="admin",
                 )
-            with pytest.raises(PlatformInputError):
+            with pytest.raises(PlatformInputError) as source_error:
                 await registry.add_gateway_account(
                     db, source="admin_path", owner_member_id=None, name=None,
                     reauth_due_at=None, actor="admin",
                 )
-            with pytest.raises(PlatformInputError):
+            with pytest.raises(OwnerMissingError):
                 await registry.add_gateway_account(
                     db, source="owner_login", owner_member_id=None, name=None,
                     reauth_due_at=None, actor="admin",
                 )
-            with pytest.raises(PlatformInputError):
+            with pytest.raises(OwnerMissingError, match="Member not found"):
                 await registry.add_gateway_account(
                     db, source="owner_login", owner_member_id=999, name=None,
                     reauth_due_at=None, actor="member:999",
@@ -1098,14 +1098,44 @@ class TestAdminActions:
                 db, source="owner_login", owner_member_id=owner, name=None,
                 reauth_due_at=EXPIRY, actor=f"member:{owner}",
             )
-            with pytest.raises(PlatformInputError, match="already in the pool"):
+            with pytest.raises(AccountAlreadyInPoolError, match="already in the pool"):
                 await registry.add_gateway_account(
                     copy, source="admin_login", owner_member_id=None, name=None,
                     reauth_due_at=None, actor="admin",
                 )
 
+        # Only the duplicate and the missing owner have their own types
+        for caught in (outside_error, source_error):
+            assert not isinstance(caught.value, (AccountAlreadyInPoolError, OwnerMissingError))
+
         assert (record.source, record.owner_member_id, record.gateway_owned) == ("owner_login", owner, True)
         assert manager.account_ids() == [record.pool_id]
+        assert len(env.rows("SELECT id FROM accounts")) == 1
+
+    @pytest.mark.asyncio
+    async def test_duplicate_joining_meanwhile_is_already_in_pool(self, env) -> None:
+        """
+        What it does: the same login joins the manager between the in-memory pool check
+        and the add (the manager raises DuplicateAccountError).
+        Purpose: that race is reported as AccountAlreadyInPoolError, like the checked duplicate.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        db = env.gateway_db("acct1", "rt-owned")
+        copy = env.gateway_db("acct2", "rt-owned")
+
+        with _stub_network(manager):
+            await registry.add_gateway_account(
+                db, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+            with patch.object(registry, "_check_in_pool"), \
+                    pytest.raises(AccountAlreadyInPoolError, match="already in the pool"):
+                await registry.add_gateway_account(
+                    copy, source="admin_login", owner_member_id=None, name=None,
+                    reauth_due_at=None, actor="admin",
+                )
+
         assert len(env.rows("SELECT id FROM accounts")) == 1
 
     @pytest.mark.asyncio

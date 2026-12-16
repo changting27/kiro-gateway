@@ -59,7 +59,7 @@ from kiro.account_manager import (
 )
 from kiro.auth import SQLITE_REGISTRATION_KEYS
 from kiro.platform.audit import record_audit
-from kiro.platform.errors import PlatformInputError
+from kiro.platform.errors import AccountAlreadyInPoolError, OwnerMissingError, PlatformInputError
 from kiro.platform.periods import period_of
 from kiro.platform.store import PlatformStore
 from kiro.platform.ticket import current_ticket
@@ -1041,14 +1041,14 @@ class AccountRegistry:
             identity: Its login identity key, or None.
 
         Raises:
-            PlatformInputError: Same resolved path or same login identity.
+            AccountAlreadyInPoolError: Same resolved path or same login identity.
         """
         if (
             resolved in self._by_pool
             or self.manager.get_account(resolved) is not None
             or (identity is not None and self.manager.account_with_identity(identity) is not None)
         ):
-            raise PlatformInputError("This account is already in the pool")
+            raise AccountAlreadyInPoolError("This account is already in the pool")
 
     def _inspect_admin_path(self, path: str) -> Tuple[Path, str, str]:
         """
@@ -1171,13 +1171,17 @@ class AccountRegistry:
             The new record (uninitialized if initialization failed).
 
         Raises:
-            PlatformInputError: For a bad source, a missing owner, a file outside
-                <data_dir>/accounts/ or without a login, or an account already in the pool.
+            AccountAlreadyInPoolError: The account or its login is already in the pool.
+            OwnerMissingError: An owner login without its member, or with a
+                member that does not exist.
+            PlatformInputError: For a bad source, a file outside
+                <data_dir>/accounts/, unreadable or without a login, or another
+                invalid argument.
         """
         if source not in _GATEWAY_SOURCES:
             raise PlatformInputError("Gateway accounts come from an admin or owner login")
         if source == SOURCE_OWNER_LOGIN and owner_member_id is None:
-            raise PlatformInputError("An owner login needs its member")
+            raise OwnerMissingError("An owner login needs its member")
         if reauth_due_at is not None and not (
             isinstance(reauth_due_at, (int, float)) and math.isfinite(reauth_due_at)
         ):
@@ -1223,8 +1227,10 @@ class AccountRegistry:
             The committed record.
 
         Raises:
-            PlatformInputError: The account or its login joined the pool
-                meanwhile, or the owner does not exist.
+            AccountAlreadyInPoolError: The account or its login joined the pool meanwhile.
+            OwnerMissingError: The owner does not exist.
+            PlatformInputError: The manager refused the entry, or the file
+                cannot be resolved.
         """
         try:
             entry = {"type": "sqlite", "path": str(db_path.resolve())}
@@ -1233,7 +1239,7 @@ class AccountRegistry:
         try:
             pool_id = await self.manager.add_account(entry)
         except DuplicateAccountError:
-            raise PlatformInputError("This account is already in the pool") from None
+            raise AccountAlreadyInPoolError("This account is already in the pool") from None
         except ValueError as e:
             raise PlatformInputError(f"The account could not be added: {e}") from None
         self._pending.add(pool_id)
@@ -1245,7 +1251,7 @@ class AccountRegistry:
             if owner_member_id is not None and conn.execute(
                 "SELECT 1 FROM members WHERE id = ?", (owner_member_id,)
             ).fetchone() is None:
-                raise PlatformInputError("Member not found")
+                raise OwnerMissingError("Member not found")
             # The database file is the account id (a resolved path)
             values = (
                 name, source, owner_member_id, json.dumps(entry), pool_id, gateway_owned,
