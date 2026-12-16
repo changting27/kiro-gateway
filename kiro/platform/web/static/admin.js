@@ -209,7 +209,8 @@ function accountPanel(item) {
       await patchAccount(item, { share_cap: parsed.value });
       return null;
     });
-  const overage = switchControl(S.admin.accounts.overage, item.overage_allowed, (checked, input) => {
+  const overageHintId = uid("overage-hint");
+  const overageSwitch = switchControl(S.admin.accounts.overage, item.overage_allowed, (checked, input) => {
     busy(input, async () => {
       try {
         await patchAccount(item, { overage_allowed: checked });
@@ -219,6 +220,9 @@ function accountPanel(item) {
       }
     });
   });
+  overageSwitch.querySelector("input").setAttribute("aria-describedby", overageHintId);
+  const overage = el("div", { class: "stack" }, overageSwitch,
+    el("p", { class: "hint", id: overageHintId }, S.admin.accounts.overageHint));
   const pause = button(item.paused ? S.admin.accounts.resume : S.admin.accounts.pause);
   pause.addEventListener("click", () => busy(pause, () => patchAccount(item, { paused: !item.paused })));
   const recheck = button(S.admin.accounts.recheck);

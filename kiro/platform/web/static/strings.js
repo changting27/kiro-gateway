@@ -14,7 +14,6 @@ export const S = {
     "save": "保存",
     "close": "关闭",
     "loading": "正在加载…",
-    "unlimited": "不限",
     "credits": "{n} credits",
     "date": "{m} 月 {d} 日",
     "dateWithYear": "{y} 年 {m} 月 {d} 日",
@@ -202,7 +201,6 @@ export const S = {
     "usage": {
       "heading": "我的用量",
       "period": "{month} · {date}重置",
-      "resets": "{date}重置",
       "remaining": "还可以用 {n} credits",
       "unlimited": "本月不限额度",
       "percent": "本月 {percent}% · {count} 次请求",
@@ -293,7 +291,6 @@ export const S = {
         "admin_login": "管理员 AWS 登录",
         "owner_login": "账号主人接入"
       },
-      "manage": "管理",
       "rename": "重命名",
       "nameLabel": "名称",
       "pause": "暂停",
@@ -346,7 +343,6 @@ export const S = {
       "concurrency": "并发 {n}",
       "noKey": "没有 Key",
       "disabled": "已停用",
-      "manage": "管理",
       "edit": "修改",
       "addExtra": "追加额度",
       "disable": "停用",
@@ -357,14 +353,11 @@ export const S = {
       "revoked": "已吊销 {n} 个 Key。",
       "reinvite": "重新邀请",
       "createTitle": "新建成员",
-      "editTitle": "修改成员",
-      "extraTitle": "追加额度",
       "nameLabel": "名称",
       "allowanceLabel": "每月额度（credits）",
       "unlimited": "不限",
       "concurrencyLabel": "并发上限（1-64）",
       "extraLabel": "追加 credits（只对本月有效）",
-      "inviteTitle": "邀请链接",
       "inviteFor": "把这个链接发给 {name}。",
       "invalidName": "请输入名称。",
       "invalidAllowance": "每月额度要是 0 或更大的数字。",
@@ -394,7 +387,6 @@ export const S = {
     },
     "audit": {
       "heading": "审计",
-      "loadMore": "加载更多",
       "empty": "还没有记录。"
     },
     "settings": {

@@ -1302,7 +1302,7 @@ _MEMBER_COPY = (
     "还可以用 {n} credits",
     "本月 {percent}% · {count} 次请求",
     "并发上限 {n} · 超出后返回 429",
-    "{date}重置",
+    "{month} · {date}重置",
     "流式",
     "重置",
     "Key 只在生成时显示一次，网关只保存哈希。重置后旧 Key 立即失效。",
@@ -2001,6 +2001,36 @@ class TestPagesEdgeCases:
             assert status in strings["admin"]["status"], status
         for code in flow_errors:
             assert code in strings["flow"]["errors"], code
+
+    def test_every_string_is_used(self) -> None:
+        """
+        What it does: Lists every leaf of strings.js and looks for it in the scripts.
+        Purpose: No string is left unused. A leaf counts as used when a script names
+                 its path, or reads its parent object by key (codes, statuses,
+                 messages and reasons), directly or after destructuring it.
+        """
+        scripts = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in _STATIC_DIR.glob("*.js") if path.name != "strings.js"
+        )
+        used = {dotted.strip(".") for dotted in _STRING_PATH_RE.findall(scripts)}
+        # Read by a computed key: S.errors[code], S.admin.status[item.status], ...
+        keyed = set(re.findall(r"\bS\.([A-Za-z_][\w.]*)\s*\[", scripts))
+        # ... or destructured first: const { messages } = S.errors; messages[text]
+        for names, parent in re.findall(r"\{([\w\s,]+)\}\s*=\s*S\.([\w.]+)", scripts):
+            keyed |= {f"{parent}.{name.strip()}" for name in names.split(",")}
+
+        def leaves(node: Any, parts: Tuple[str, ...]) -> List[Tuple[str, ...]]:
+            if isinstance(node, dict):
+                return [leaf for key, value in node.items() for leaf in leaves(value, parts + (key,))]
+            return [parts]
+
+        unused = [
+            ".".join(parts) for parts in leaves(_strings(), ())
+            if ".".join(parts) not in used and ".".join(parts[:-1]) not in keyed
+        ]
+        assert unused == []
+        assert {"admin.status", "audit.actions", "flow.errors", "errors.reasons"} <= keyed
 
     def test_join_page_sections_have_no_admin_rule_terms(self) -> None:
         """
