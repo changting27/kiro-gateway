@@ -121,13 +121,44 @@ export class ApiError extends Error {
   }
 }
 
-/** The Chinese text for a server error code (the server's English message as a last resort). */
+const UNKNOWN_FIELD = "(unknown field)";
+const FIELD_PATH = /^[\w.]*(?:\(unknown field\))?$/;
+
+function own(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+/** A known service message, also with a " (detail)" or ": detail" tail. */
+function knownMessage(message) {
+  const { messages } = S.errors;
+  const candidates = [message, message.replace(/ \([^()]*\)$/, ""), message.split(": ")[0]];
+  const hit = candidates.find((text) => own(messages, text));
+  return hit === undefined ? null : messages[hit];
+}
+
+/** "<field>: <reason>" (kiro/exceptions.py and the routes) in Chinese, or null. */
+function fieldMessage(message) {
+  const at = message.indexOf(": ");
+  const name = message.slice(0, at);
+  if (at <= 0 || !FIELD_PATH.test(name)) return null;
+  const { fields, reasons } = S.errors;
+  const field = own(fields, name) ? fields[name] : name.replace(UNKNOWN_FIELD, fields[UNKNOWN_FIELD]);
+  const reason = message.slice(at + 2);
+  const number = /-?\d+(?:\.\d+)?/.exec(reason);
+  const template = number ? reason.replace(number[0], "{n}") : null;
+  let text = null;
+  if (own(reasons, reason)) text = reasons[reason];
+  else if (template && own(reasons, template)) text = fmt(reasons[template], { n: number[0] });
+  return text ? fmt(S.errors.invalidField, { field, reason: text }) : fmt(S.errors.invalidFieldGeneric, { field });
+}
+
+/** The Chinese text for a server error code; never the server's English message. */
 export function errorText(status, code, message) {
   if (code === "invalid_input") {
-    const known = S.errors.messages[message];
-    return known || fmt(S.errors.invalid_input, { message: message || "" });
+    const text = String(message || "");
+    return knownMessage(text) || fieldMessage(text) || S.errors.invalid_input;
   }
-  if (code && Object.prototype.hasOwnProperty.call(S.errors, code) && code !== "messages") {
+  if (code && own(S.errors, code) && typeof S.errors[code] === "string") {
     return S.errors[code];
   }
   return fmt(S.errors.unknown, { status });

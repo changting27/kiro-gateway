@@ -1821,10 +1821,10 @@ _OTHER_PATHS = (
 )
 
 
-@_needs_node
 class TestScriptHelpers:
-    """The shared helpers of common.js, run in Node.js."""
+    """The shared helpers of common.js (run in Node.js) and what they rely on."""
 
+    @_needs_node
     def test_one_same_origin_path_rule(self, tmp_path) -> None:
         """
         What it does: Runs samePath, safeNext and safeHref on local and foreign paths.
@@ -1862,3 +1862,78 @@ class TestScriptHelpers:
         for path in _STATIC_DIR.glob("*.js"):
             count = path.read_text(encoding="utf-8").count('startsWith("//")')
             assert count == (1 if path.name == "common.js" else 0), path.name
+
+    @_needs_node
+    def test_error_text_is_chinese(self, tmp_path) -> None:
+        """
+        What it does: Runs errorText on invalid_input messages the server sends
+        (fixed reasons, schema limits, the extra-field placeholder, the database
+        import messages, unknown ones) and on bad_host and an unknown code.
+        Purpose: The UI shows Chinese text, naming the field when there is one;
+                 no English reason or message reaches the page.
+        """
+        cases = [
+            [400, "invalid_input", "secret: Required"],
+            [400, "invalid_input", "secret: At most 256 characters"],
+            [400, "invalid_input", "(unknown field): Not allowed"],
+            [400, "invalid_input", "body: Invalid JSON"],
+            [400, "invalid_input", "allowance: Some new reason"],
+            [400, "invalid_input", "Cannot expand ~user in the path"],
+            [400, "invalid_input", "The database file cannot be read (Permission denied)"],
+            [400, "invalid_input", "Database file not found"],
+            [400, "invalid_input", "The account could not be added: Account is already loaded"],
+            [400, "invalid_input", "A brand new English sentence"],
+            [400, "invalid_input", ""],
+            [421, "bad_host", "This host name is not allowed."],
+            [418, "teapot", "I'm a teapot"],
+        ]
+
+        texts = _run_common_js(tmp_path, (
+            'import { errorText } from "./common.js";\n'
+            f"const cases = {json.dumps(cases)};\n"
+            "console.log(JSON.stringify(cases.map((c) => errorText(...c))));\n"
+        ))
+
+        strings = _strings()["errors"]
+        assert texts[0] == "输入有误（secret）：必填"
+        assert texts[1] == "输入有误（secret）：最多 256 个字符"
+        assert texts[2] == "输入有误（未知字段）：不允许提交这个字段"
+        assert texts[3] == "输入有误（请求内容）：不是有效的 JSON"
+        assert texts[4] == "输入有误（allowance），请检查后重试。"
+        assert texts[5] == strings["messages"]["Cannot expand ~user in the path"]
+        assert texts[6] == strings["messages"]["The database file cannot be read"]
+        assert texts[7] == "找不到这个数据库文件。"
+        assert texts[8] == strings["messages"]["The account could not be added"]
+        assert texts[9] == texts[10] == "输入有误，请检查后重试。"
+        assert texts[11] == strings["bad_host"]
+        assert texts[12] == "出了点问题（HTTP 418），请稍后重试。"
+        for text, (_, _, message) in zip(texts, cases):
+            words = set(re.findall(r"[A-Za-z]{3,}", text)) - {"secret", "allowance", "HTTP", "JSON"}
+            assert not words, (message, text)
+
+    def test_every_server_reason_and_code_has_chinese_text(self) -> None:
+        """
+        What it does: Collects every validation reason kiro/exceptions.py can
+        send and every error code the platform answers with.
+        Purpose: errorText finds Chinese text for each, so a new reason or code
+                 cannot reach the page in English or as the generic text alone.
+        """
+        import kiro.exceptions as exceptions
+
+        strings = _strings()["errors"]
+        reasons = set(exceptions._FIXED_REASONS.values()) | {
+            template.replace("{}", "{n}") for template, _ in exceptions._LIMIT_REASONS.values()
+        } | {exceptions._WRONG_TYPE_REASON, exceptions._GENERIC_REASON}
+        sources = _platform_sources() + (_WEB_DIR.parents[1] / "exceptions.py").read_text(
+            encoding="utf-8"
+        )
+        reasons |= set(re.findall(r"\"(?:\{\w+\}|[a-z_]+): ([A-Z][^\"]*)\"", sources))
+        codes = set(re.findall(r"PlatformApiError\(\s*\d+,\s*\"([a-z_]+)\"", sources))
+        codes |= set(re.findall(r"\"error\": \"([a-z_]+)\"", sources))
+        assert {"Invalid JSON", "Use the format YYYY-MM", "Must not be null"} <= reasons
+        assert {"bad_host", "invalid_input", "wrong_member"} <= codes
+
+        for reason in reasons:
+            assert reason in strings["reasons"], reason
+        for code in codes:
+            assert isinstance(strings.get(code), str), code
