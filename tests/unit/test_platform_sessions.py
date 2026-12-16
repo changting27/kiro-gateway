@@ -5,6 +5,7 @@ Unit tests for kiro.platform.sessions: web sessions, the login throttle and
 the request helpers.
 """
 
+import ast
 import asyncio
 import contextlib
 import dataclasses
@@ -334,12 +335,15 @@ async def _fingerprint_row(store: PlatformStore) -> Optional[str]:
 
 
 # The stored admin-secret fingerprint: scrypt$n$r$p$<16-byte salt hex>$<32-byte hash hex>
-_SCRYPT_FORM = re.compile(r"^scrypt\$16384\$8\$1\$([0-9a-f]{32})\$([0-9a-f]{64})$")
+_SCRYPT_FORM = re.compile(r"^scrypt\$(\d+)\$(\d+)\$(\d+)\$([0-9a-f]{32})\$([0-9a-f]{64})$")
+_PRODUCTION_SCRYPT_N = 2**14
+# The cost tests/conftest.py sets for the whole session
+_TEST_SCRYPT_N = 2**4
 
 
-def _scrypt_guess(secret: bytes, salt: bytes) -> bytes:
+def _scrypt_guess(secret: bytes, salt: bytes, n: int) -> bytes:
     """The scrypt hash an attacker must compute for one guess."""
-    return hashlib.scrypt(secret, salt=salt, n=2**14, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
+    return hashlib.scrypt(secret, salt=salt, n=n, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
 
 
 async def _setting(store: PlatformStore, key: str) -> Optional[str]:
@@ -507,7 +511,9 @@ class TestAdminSecretChange:
 
         match = _SCRYPT_FORM.match(stored)
         assert match is not None, stored
-        salt, digest = bytes.fromhex(match.group(1)), bytes.fromhex(match.group(2))
+        n, r, p = (int(match.group(i)) for i in (1, 2, 3))
+        assert (n, r, p) == (sessions_module.FINGERPRINT_SCRYPT_N, 8, 1)
+        salt, digest = bytes.fromhex(match.group(4)), bytes.fromhex(match.group(5))
         secret = settings.admin_secret.encode("utf-8")
         fast_forms = [
             hmac.new(pepper, secret, hashlib.sha256).hexdigest(),
@@ -517,8 +523,8 @@ class TestAdminSecretChange:
             hmac.new(salt, secret, hashlib.sha256).hexdigest(),
         ]
         assert not any(form in stored for form in fast_forms)
-        assert _scrypt_guess(secret, salt) == digest
-        assert _scrypt_guess(b"wrong-guess-EXAMPLE", salt) != digest
+        assert _scrypt_guess(secret, salt, n) == digest
+        assert _scrypt_guess(b"wrong-guess-EXAMPLE", salt, n) != digest
         assert other_stored != stored
         assert admin_secret_fingerprint_matches(settings.admin_secret, other_stored)
 
@@ -563,29 +569,88 @@ class TestAdminSecretChange:
             "not-a-fingerprint",
             "scrypt$16384$8$1$zz$zz",
             "scrypt$16384$8$1$" + "00" * 16 + "$" + "00" * 31,
-            "scrypt$1024$8$1$" + "00" * 16 + "$" + "00" * 32,
             "pbkdf2$16384$8$1$" + "00" * 16 + "$" + "00" * 32,
+            "scrypt$016$8$1$" + "00" * 16 + "$" + "00" * 32,
+            "scrypt$1000$8$1$" + "00" * 16 + "$" + "00" * 32,
+            "scrypt$1048576$8$1$" + "00" * 16 + "$" + "00" * 32,
+            "scrypt$1024$8$1$" + "00" * 16 + "$" + "00" * 32,
         ],
-        ids=["empty", "garbage", "bad-hex", "short-hash", "other-cost", "other-scheme"],
+        ids=[
+            "empty", "garbage", "bad-hex", "short-hash", "other-scheme", "leading-zero",
+            "n-not-a-power-of-two", "over-maxmem", "other-secret",
+        ],
     )
-    async def test_unreadable_fingerprint_counts_as_changed_without_weak_scrypt(
-        self, store, sessions, monkeypatch, stored
+    async def test_unreadable_or_foreign_fingerprint_counts_as_changed(
+        self, store, sessions, stored
     ) -> None:
         """
-        What it does: Stores fingerprints that are not this format (wrong length,
-            hex, cost or scheme), then checks the unchanged secret.
-        Purpose: Each counts as changed and is replaced; scrypt only ever runs with
-            the fixed cost (a stored value cannot lower n).
+        What it does: Stores values that are not this format, that scrypt refuses
+            (n not a power of two, memory over maxmem) or that another secret gave,
+            then checks the unchanged secret.
+        Purpose: Each counts as changed without an error: admin sessions end and a
+            fingerprint at the current cost replaces the value.
         """
         await _set_fingerprint_row(store, stored)
         admin_raw, _ = await sessions.create(member_id=None, is_admin=True)
-        calls = _spy_scrypt(monkeypatch)
 
         ended = await sessions.sign_out_admins_on_secret_change("s" * 32)
 
+        replaced = await _fingerprint_row(store)
         assert ended == 1 and await sessions.resolve(admin_raw) is None
-        assert admin_secret_fingerprint_matches("s" * 32, await _fingerprint_row(store))
-        assert calls and all(call["n"] == 2**14 for call in calls)
+        assert admin_secret_fingerprint_matches("s" * 32, replaced)
+        assert int(_SCRYPT_FORM.match(replaced).group(1)) == sessions_module.FINGERPRINT_SCRYPT_N
+
+    async def test_production_scrypt_cost_is_2_pow_14(self) -> None:
+        """
+        What it does: Reads the FINGERPRINT_SCRYPT_N assignment from the module
+            source (the attribute is lowered for the test session).
+        Purpose: Production fingerprints keep n = 2**14; the test session runs at
+            2**4 only because tests/conftest.py patches the attribute.
+        """
+        tree = ast.parse(open(sessions_module.__file__, encoding="utf-8").read())
+        values = [
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(getattr(t, "id", None) == "FINGERPRINT_SCRYPT_N" for t in node.targets)
+        ]
+
+        assert len(values) == 1
+        expression = compile(ast.Expression(values[0]), "<n>", "eval")
+        source_value = eval(expression, {"__builtins__": {}})
+        assert source_value == _PRODUCTION_SCRYPT_N
+        assert sessions_module.FINGERPRINT_SCRYPT_N == _TEST_SCRYPT_N
+
+    async def test_value_stored_at_low_cost_still_verifies_after_the_cost_changes(
+        self, store, sessions, monkeypatch
+    ) -> None:
+        """
+        What it does: Stores a fingerprint derived with n = 2**4, raises the module
+            cost to 2**14, then checks the same secret.
+        Purpose: Verification uses the n, r and p stored in the value, not the
+            current constant: the value still matches, scrypt runs with n = 2**4,
+            the admin session is kept and the value is not rewritten. A value
+            derived now records the new cost.
+        """
+        monkeypatch.setattr(sessions_module, "FINGERPRINT_SCRYPT_N", _TEST_SCRYPT_N)
+        assert await sessions.sign_out_admins_on_secret_change("s" * 32) == 0
+        stored = await _fingerprint_row(store)
+        assert int(_SCRYPT_FORM.match(stored).group(1)) == _TEST_SCRYPT_N
+        admin_raw, admin_session = await sessions.create(member_id=None, is_admin=True)
+        monkeypatch.setattr(sessions_module, "FINGERPRINT_SCRYPT_N", _PRODUCTION_SCRYPT_N)
+        calls = _spy_scrypt(monkeypatch)
+
+        matched = admin_secret_fingerprint_matches("s" * 32, stored)
+        ended = await sessions.sign_out_admins_on_secret_change("s" * 32)
+
+        assert matched is True
+        assert ended == 0
+        assert [call["n"] for call in calls] == [_TEST_SCRYPT_N, _TEST_SCRYPT_N]
+        assert await _fingerprint_row(store) == stored
+        assert await sessions.resolve(admin_raw) == admin_session
+        assert not admin_secret_fingerprint_matches("t" * 32, stored)
+        fresh = sessions_module.derive_admin_secret_fingerprint("s" * 32)
+        assert int(_SCRYPT_FORM.match(fresh).group(1)) == _PRODUCTION_SCRYPT_N
 
     async def test_check_runs_once_per_start_off_the_event_loop(
         self, tmp_path, clock, monkeypatch

@@ -842,6 +842,26 @@ def run_in_thread(coro: Coroutine[Any, Any, T]) -> T:
     return outcome["value"]
 
 
+@pytest.fixture(scope="session", autouse=True)
+def low_cost_admin_secret_scrypt():
+    """
+    Derive admin-secret fingerprints at scrypt n = 2**4 for the whole session.
+
+    Every PlatformRuntime start runs scrypt once, at 2**14 in production
+    (about 30 ms), and most platform tests start a runtime. Stored values
+    record their own n and verify with it, so the lower cost changes no
+    behaviour; test_platform_sessions.py checks the production constant.
+
+    Yields:
+        None.
+    """
+    from kiro.platform import sessions
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sessions, "FINGERPRINT_SCRYPT_N", 2**4)
+        yield
+
+
 @pytest.fixture
 def run_sync():
     """

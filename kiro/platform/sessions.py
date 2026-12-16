@@ -57,18 +57,20 @@ if TYPE_CHECKING:
 
 # settings row holding the scrypt fingerprint of the admin secret
 ADMIN_SECRET_FINGERPRINT_KEY = "admin_secret_fingerprint"
-# scrypt cost of the fingerprint, stored as scrypt$<n>$<r>$<p>$<salt hex>$<hash hex>.
+# scrypt cost of new fingerprints, stored as scrypt$<n>$<r>$<p>$<salt hex>$<hash hex>.
 # A stolen platform.db or snapshot then costs one scrypt call per guessed secret.
+# Read at call time (tests/conftest.py lowers n for the test session); a stored
+# value is verified with the parameters it records.
 FINGERPRINT_SCRYPT_N = 2**14
 FINGERPRINT_SCRYPT_R = 8
 FINGERPRINT_SCRYPT_P = 1
 FINGERPRINT_SCRYPT_MAXMEM = 64 * 1024 * 1024
 FINGERPRINT_SALT_BYTES = 16
 FINGERPRINT_HASH_BYTES = 32
-# Matched with fullmatch; groups are the salt and the hash
+# Matched with fullmatch; groups are n, r, p, the salt and the hash. The digit
+# limits keep a tampered value from asking for an absurd cost.
 _FINGERPRINT_RE = re.compile(
-    "scrypt"
-    rf"\${FINGERPRINT_SCRYPT_N}\${FINGERPRINT_SCRYPT_R}\${FINGERPRINT_SCRYPT_P}"
+    r"scrypt\$([1-9][0-9]{0,7})\$([1-9][0-9]?)\$([1-9][0-9]?)"
     rf"\$([0-9a-f]{{{2 * FINGERPRINT_SALT_BYTES}}})"
     rf"\$([0-9a-f]{{{2 * FINGERPRINT_HASH_BYTES}}})"
 )
@@ -550,13 +552,47 @@ class LoginThrottle:
         self._failures.pop(self._key(ip, kind), None)
 
 
-def _scrypt(secret: str, salt: bytes) -> bytes:
+@dataclass(frozen=True)
+class _StoredFingerprint:
+    """The parts of a stored scrypt$<n>$<r>$<p>$<salt>$<hash> value."""
+
+    n: int
+    r: int
+    p: int
+    salt: bytes
+    digest: bytes
+
+
+def _parse_fingerprint(stored: str) -> Optional[_StoredFingerprint]:
     """
-    Derive the scrypt hash of the admin secret with the fixed fingerprint cost.
+    Args:
+        stored: The stored fingerprint.
+
+    Returns:
+        Its parts, or None when it is not this format (including the HMAC
+        form of earlier versions) or n is not a power of two of at least 2.
+    """
+    match = _FINGERPRINT_RE.fullmatch(stored)
+    if match is None:
+        return None
+    n, r, p = (int(match.group(i)) for i in (1, 2, 3))
+    if n < 2 or n & (n - 1):
+        return None
+    return _StoredFingerprint(
+        n=n, r=r, p=p, salt=bytes.fromhex(match.group(4)), digest=bytes.fromhex(match.group(5))
+    )
+
+
+def _scrypt(secret: str, salt: bytes, *, n: int, r: int, p: int) -> bytes:
+    """
+    Derive the scrypt hash of the admin secret.
 
     Args:
         secret: The admin secret.
         salt: FINGERPRINT_SALT_BYTES random bytes.
+        n: CPU and memory cost (a power of two).
+        r: Block size.
+        p: Parallelism.
 
     Returns:
         FINGERPRINT_HASH_BYTES bytes.
@@ -564,6 +600,8 @@ def _scrypt(secret: str, salt: bytes) -> bytes:
     Raises:
         RuntimeError: If this Python has no hashlib.scrypt; there is no
             weaker fallback.
+        ValueError: If scrypt refuses the parameters (for example memory
+            above FINGERPRINT_SCRYPT_MAXMEM).
     """
     scrypt = getattr(hashlib, "scrypt", None)
     if scrypt is None:
@@ -574,9 +612,9 @@ def _scrypt(secret: str, salt: bytes) -> bytes:
     return scrypt(
         secret.encode("utf-8"),
         salt=salt,
-        n=FINGERPRINT_SCRYPT_N,
-        r=FINGERPRINT_SCRYPT_R,
-        p=FINGERPRINT_SCRYPT_P,
+        n=n,
+        r=r,
+        p=p,
         maxmem=FINGERPRINT_SCRYPT_MAXMEM,
         dklen=FINGERPRINT_HASH_BYTES,
     )
@@ -584,7 +622,8 @@ def _scrypt(secret: str, salt: bytes) -> bytes:
 
 def derive_admin_secret_fingerprint(secret: str) -> str:
     """
-    Fingerprint the admin secret with a new random salt. Slow (one scrypt call).
+    Fingerprint the admin secret with a new random salt at the current cost.
+    Slow (one scrypt call).
 
     Args:
         secret: The admin secret.
@@ -595,38 +634,59 @@ def derive_admin_secret_fingerprint(secret: str) -> str:
     Raises:
         RuntimeError: If this Python has no hashlib.scrypt.
     """
+    n, r, p = FINGERPRINT_SCRYPT_N, FINGERPRINT_SCRYPT_R, FINGERPRINT_SCRYPT_P
     salt = secrets.token_bytes(FINGERPRINT_SALT_BYTES)
-    digest = _scrypt(secret, salt)
-    return (
-        f"scrypt${FINGERPRINT_SCRYPT_N}${FINGERPRINT_SCRYPT_R}${FINGERPRINT_SCRYPT_P}"
-        f"${salt.hex()}${digest.hex()}"
-    )
+    digest = _scrypt(secret, salt, n=n, r=r, p=p)
+    return f"scrypt${n}${r}${p}${salt.hex()}${digest.hex()}"
+
+
+def _verify_fingerprint(secret: str, stored: str) -> Optional[bool]:
+    """
+    Check the admin secret against a stored fingerprint, with the n, r and p
+    the value records. Slow (one scrypt call).
+
+    Args:
+        secret: The admin secret.
+        stored: The stored fingerprint.
+
+    Returns:
+        True or False, or None when the value is not a fingerprint this
+        version can check (another format, or parameters scrypt refuses).
+
+    Raises:
+        RuntimeError: If this Python has no hashlib.scrypt.
+    """
+    parsed = _parse_fingerprint(stored)
+    if parsed is None:
+        return None
+    try:
+        digest = _scrypt(secret, parsed.salt, n=parsed.n, r=parsed.r, p=parsed.p)
+    except ValueError as exc:
+        logger.debug(f"Stored admin secret fingerprint has unusable scrypt parameters: {exc}")
+        return None
+    return hmac.compare_digest(digest, parsed.digest)
 
 
 def admin_secret_fingerprint_matches(secret: str, stored: Optional[str]) -> bool:
     """
     Check the admin secret against a stored fingerprint. Slow (one scrypt call).
 
-    Only the current format with the fixed cost is accepted, so a stored value
-    cannot choose a cheaper scrypt; anything else, including the HMAC form
-    stored by earlier versions, does not match without running scrypt.
+    The value is checked with the n, r and p it records, so a value written
+    at another cost still verifies. Anything that is not this format,
+    including the HMAC form stored by earlier versions, does not match.
 
     Args:
         secret: The admin secret.
         stored: The stored fingerprint, or None.
 
     Returns:
-        True when the fingerprint is in the current format and was derived
-        from this secret.
+        True when the fingerprint is in this format and was derived from
+        this secret.
 
     Raises:
         RuntimeError: If this Python has no hashlib.scrypt.
     """
-    match = _FINGERPRINT_RE.fullmatch(stored) if isinstance(stored, str) else None
-    if match is None:
-        return False
-    digest = _scrypt(secret, bytes.fromhex(match.group(1)))
-    return hmac.compare_digest(digest, bytes.fromhex(match.group(2)))
+    return isinstance(stored, str) and _verify_fingerprint(secret, stored) is True
 
 
 def _check_admin_secret(secret: str, stored: Optional[str]) -> Tuple[str, Optional[str]]:
@@ -648,12 +708,11 @@ def _check_admin_secret(secret: str, stored: Optional[str]) -> Tuple[str, Option
     """
     if stored is None:
         outcome = _FINGERPRINT_MISSING
-    elif _FINGERPRINT_RE.fullmatch(stored) is None:
-        outcome = _FINGERPRINT_OUTDATED
-    elif admin_secret_fingerprint_matches(secret, stored):
-        return _FINGERPRINT_UNCHANGED, None
     else:
-        outcome = _FINGERPRINT_CHANGED
+        verified = _verify_fingerprint(secret, stored)
+        if verified is True:
+            return _FINGERPRINT_UNCHANGED, None
+        outcome = _FINGERPRINT_OUTDATED if verified is None else _FINGERPRINT_CHANGED
     return outcome, derive_admin_secret_fingerprint(secret)
 
 
