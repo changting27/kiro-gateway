@@ -484,7 +484,7 @@ An optional package, active only when `PLATFORM_ENABLED=true` (and `ACCOUNT_SYST
 | `allowance.py`, `usage.py` | Monthly credit ledger and concurrency limiter; read-only usage queries |
 | `accounts.py`, `device_auth.py` | Account rows kept in step with the `AccountManager`, the selection policy, AWS device login |
 | `runtime.py`, `active.py`, `ticket.py`, `api_auth.py` | The wiring object, the process-wide active-runtime holder, the per-request ticket, the key check |
-| `routes_web.py`, `routes_admin.py`, `routes_member.py`, `web/` | Pages, admin and member JSON APIs, static files (Chinese UI strings in `strings.js`) |
+| `routes_web.py`, `routes_admin.py` (with `routes_admin_members.py`, `routes_admin_accounts.py`, `routes_admin_usage.py`), `routes_member.py`, `route_helpers.py`, `web/` | Pages, admin and member JSON APIs, helpers the routers share, static files (Chinese UI strings in `strings.js`) |
 
 All state lives in `PLATFORM_DATA_DIR`. Once the first start has imported `credentials.json`, the platform database is the source of truth for accounts.
 

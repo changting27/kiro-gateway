@@ -22,7 +22,8 @@ Helpers shared by the platform's JSON routers (web, admin and member).
 
 They map service errors to PlatformApiError, look up the parts of the
 runtime that exist only once the account pool is attached, and start a web
-session for a browser.
+session for a browser. The admin routers (routes_admin and its parts) also
+share their audit actor, query-id bound, member lookups and invite view here.
 """
 
 import contextlib
@@ -36,6 +37,7 @@ from pydantic import BaseModel, ConfigDict
 from kiro.platform.accounts import AccountRegistry
 from kiro.platform.device_auth import DeviceFlowManager
 from kiro.platform.errors import PlatformInputError
+from kiro.platform.invites import CreatedInvite
 from kiro.platform.members import Member
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.store import PlatformStoreError
@@ -52,6 +54,12 @@ from kiro.platform.sessions import (
 # What check_throttle refused, as named in its log line.
 ATTEMPT_LOGIN = "login"
 ATTEMPT_TOKEN_LOOKUP = "token lookup"
+
+# Audit actor of every admin action
+ADMIN_ACTOR = "admin"
+
+# Largest id a query string may name (SQLite INTEGER range)
+MAX_QUERY_ID = 2**63 - 1
 
 
 class StrictBody(BaseModel):
@@ -228,3 +236,69 @@ def member_view(member: Member) -> Dict[str, Any]:
         The member's id and name.
     """
     return {"id": member.id, "name": member.name}
+
+
+def reject_nulls(body: BaseModel, fields: Tuple[str, ...]) -> None:
+    """
+    Refuse an explicit null for fields that cannot be cleared.
+
+    Args:
+        body: The parsed body.
+        fields: Field names that must not be null when sent.
+
+    Raises:
+        PlatformApiError: 400 invalid_input naming the first such field.
+    """
+    for name in fields:
+        if name in body.model_fields_set and getattr(body, name) is None:
+            raise PlatformApiError(400, "invalid_input", f"{name}: Must not be null")
+
+
+def member_or_404(runtime: PlatformRuntime, member_id: int) -> Member:
+    """
+    Args:
+        runtime: The platform runtime.
+        member_id: Member id from the request.
+
+    Returns:
+        The member.
+
+    Raises:
+        PlatformApiError: 404 not_found.
+    """
+    member = runtime.members.get(member_id)
+    if member is None:
+        raise PlatformApiError(404, "not_found", "Member not found.")
+    return member
+
+
+def enabled_member_or_error(runtime: PlatformRuntime, member_id: int) -> Member:
+    """
+    Args:
+        runtime: The platform runtime.
+        member_id: Member id from the request.
+
+    Returns:
+        The member, which is enabled.
+
+    Raises:
+        PlatformApiError: 404 not_found, or 400 invalid_input for a disabled member.
+    """
+    member = member_or_404(runtime, member_id)
+    if member.disabled_at is not None:
+        raise PlatformApiError(
+            400, "invalid_input", "This member is disabled. Enable the member first."
+        )
+    return member
+
+
+def invite_view(path: str, invite: CreatedInvite) -> Dict[str, Any]:
+    """
+    Args:
+        path: MEMBER_INVITE_PATH or OWNER_INVITE_PATH.
+        invite: The new invite; its token is shown only in this response.
+
+    Returns:
+        {"invite_url": relative link, "expires_at"}.
+    """
+    return {"invite_url": f"{path}{invite.token}", "expires_at": invite.expires_at}

@@ -113,7 +113,7 @@ tests/
 │   ├── test_platform_device_auth.py            # AWS device-code client, kiro-cli database writer, device-flow manager (expiry, retries)
 │   ├── test_platform_invites.py                # One-time invite tokens (create, peek, atomic consume, concurrent redeem)
 │   ├── test_platform_members.py                # Members, hashed keys, key reset and revoke, audit log
-│   ├── test_platform_routes_admin.py           # Admin JSON API (members, accounts, usage, audit, settings)
+│   ├── test_platform_routes_admin.py           # Admin JSON API (members, accounts, usage, audit, settings; routes_admin and its routes_admin_* parts)
 │   ├── test_platform_routes_member.py          # Member pages API, invite redemption, account owner join flow
 │   ├── test_platform_routes_web.py             # Sign-in and session endpoints, CSRF, Origin and Host checks, login throttle, pages and static files
 │   ├── test_platform_sessions.py               # Web sessions, login throttle, request helpers
