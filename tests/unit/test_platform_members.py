@@ -169,29 +169,48 @@ class TestKeysConcurrency:
         assert service.resolve(newer).key_id == active[0]
         assert service.resolve(older) is None
 
-    async def test_revoke_racing_a_new_key_keeps_the_new_key(
-        self, service, store, monkeypatch
+    @pytest.mark.parametrize("first", ["revoke", "issue"])
+    @pytest.mark.parametrize("reverse_resume", [False, True], ids=["in-order", "reversed"])
+    async def test_revoke_racing_issue_key_indexes_only_the_active_key(
+        self, service, store, monkeypatch, first, reverse_resume
     ) -> None:
         """
-        What it does: Revokes a member's keys and issues a new key at once; the
-            revoke commits first but its caller updates the index last.
-        Purpose: The revoke drops only keys it revoked, so the new key, active in
-            the database, still resolves.
+        What it does: Revokes a member's keys and issues a new key at once, with
+            either one committing first, and the callers' post-commit steps run in
+            commit order or reversed.
+        Purpose: The index ends up matching the database in all four cases. When
+            the revoke commits first the new key stays active and resolves. When
+            the issue commits first the revoke also revokes the new key, so
+            nothing resolves (a revoke that resumes first must not let the issue
+            index the key it revoked).
         """
         member = await _member(service)
         old = await service.issue_key(member.id, actor="admin")
-        _resume_second_caller_first(store, monkeypatch)
+        if reverse_resume:
+            _resume_second_caller_first(store, monkeypatch)
 
-        revoked, new = await asyncio.gather(
-            service.revoke_keys(member.id, actor="admin"),
-            service.issue_key(member.id, actor="admin"),
-        )
+        if first == "revoke":
+            revoked, new = await asyncio.gather(
+                service.revoke_keys(member.id, actor="admin"),
+                service.issue_key(member.id, actor="admin"),
+            )
+        else:
+            new, revoked = await asyncio.gather(
+                service.issue_key(member.id, actor="admin"),
+                service.revoke_keys(member.id, actor="admin"),
+            )
 
         active = await _active_key_ids(store, member.id)
         assert revoked == 1
         assert service.resolve(old) is None
-        assert service.resolve(new).key_id == active[0]
-        assert service.key_info(member.id).id == active[0]
+        if first == "revoke":
+            assert len(active) == 1
+            assert service.resolve(new).key_id == active[0]
+            assert service.key_info(member.id).id == active[0]
+        else:
+            assert active == []
+            assert service.resolve(new) is None
+            assert service.key_info(member.id) is None
 
 
 class TestKeysErrors:

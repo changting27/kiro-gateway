@@ -340,6 +340,11 @@ _SCRYPT_FORM = re.compile(r"^scrypt\$(\d+)\$(\d+)\$(\d+)\$([0-9a-f]{32})\$([0-9a
 _PRODUCTION_SCRYPT_N = 2**14
 # The cost tests/conftest.py sets for the whole session
 _TEST_SCRYPT_N = 2**4
+# INFO line when the stored value is not a fingerprint this version can check
+_OUTDATED_LOG = (
+    "Admin secret fingerprint missing, unreadable or outdated; signed out {count} "
+    "admin session(s) and stored a new one"
+)
 
 
 def _scrypt_guess(secret: bytes, salt: bytes, n: int) -> bytes:
@@ -556,49 +561,82 @@ class TestAdminSecretChange:
         assert await sessions.resolve(member_raw) is not None
         assert _SCRYPT_FORM.match(stored) and admin_secret_fingerprint_matches(secret, stored)
         assert again == 0 and await sessions.resolve(fresh_raw) is not None
-        assert [m for m in logs if "signed out" in m] == [
-            "Admin secret fingerprint upgraded to scrypt; signed out 1 admin session(s)"
-        ]
+        assert [m for m in logs if "signed out" in m] == [_OUTDATED_LOG.format(count=1)]
         for value in (secret, legacy, stored):
             assert not any(value in m for m in logs)
 
     @pytest.mark.parametrize(
-        "stored",
+        "stored,outcome",
         [
-            "",
-            "not-a-fingerprint",
-            "scrypt$16384$8$1$zz$zz",
-            "scrypt$16384$8$1$" + "00" * 16 + "$" + "00" * 31,
-            "pbkdf2$16384$8$1$" + "00" * 16 + "$" + "00" * 32,
-            "scrypt$016$8$1$" + "00" * 16 + "$" + "00" * 32,
-            "scrypt$1000$8$1$" + "00" * 16 + "$" + "00" * 32,
-            "scrypt$1048576$8$1$" + "00" * 16 + "$" + "00" * 32,
-            "scrypt$1024$8$1$" + "00" * 16 + "$" + "00" * 32,
+            ("", "outdated"),
+            ("not-a-fingerprint", "outdated"),
+            ("scrypt$16384$8$1$zz$zz", "outdated"),
+            ("scrypt$16384$8$1$" + "00" * 16 + "$" + "00" * 31, "outdated"),
+            ("pbkdf2$16384$8$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$016$8$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$1000$8$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$8$8$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$65536$8$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$1048576$8$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$16384$16$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$16384$8$2$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$16384$1$1$" + "00" * 16 + "$" + "00" * 32, "outdated"),
+            ("scrypt$1024$8$1$" + "00" * 16 + "$" + "00" * 32, "changed"),
         ],
         ids=[
             "empty", "garbage", "bad-hex", "short-hash", "other-scheme", "leading-zero",
-            "n-not-a-power-of-two", "over-maxmem", "other-secret",
+            "n-not-a-power-of-two", "n-below-2-pow-4", "n-above-2-pow-15", "n-over-maxmem",
+            "other-r", "other-p", "lower-r", "other-secret",
         ],
     )
-    async def test_unreadable_or_foreign_fingerprint_counts_as_changed(
-        self, store, sessions, stored
+    async def test_unreadable_or_foreign_fingerprint_is_replaced(
+        self, store, sessions, monkeypatch, stored, outcome
     ) -> None:
         """
-        What it does: Stores values that are not this format, that scrypt refuses
-            (n not a power of two, memory over maxmem) or that another secret gave,
-            then checks the unchanged secret.
-        Purpose: Each counts as changed without an error: admin sessions end and a
-            fingerprint at the current cost replaces the value.
+        What it does: Stores values that are not this format, that carry an n
+            outside 2**4..2**15 or an r or p this version does not write, or that
+            another secret gave, then checks the unchanged secret.
+        Purpose: Each ends the admin sessions and is replaced by a fingerprint at
+            the current cost, without an error. Values with other parameters are
+            outdated: scrypt never runs with them (only the new value is derived).
+            A value of another secret is checked and counts as changed. Each
+            outcome logs its own line.
         """
         await _set_fingerprint_row(store, stored)
         admin_raw, _ = await sessions.create(member_id=None, is_admin=True)
+        calls = _spy_scrypt(monkeypatch)
 
-        ended = await sessions.sign_out_admins_on_secret_change("s" * 32)
+        with _capture_logs() as logs:
+            ended = await sessions.sign_out_admins_on_secret_change("s" * 32)
+        scrypt_n = [call["n"] for call in calls]
 
         replaced = await _fingerprint_row(store)
+        current_n = sessions_module.FINGERPRINT_SCRYPT_N
         assert ended == 1 and await sessions.resolve(admin_raw) is None
+        assert int(_SCRYPT_FORM.match(replaced).group(1)) == current_n
         assert admin_secret_fingerprint_matches("s" * 32, replaced)
-        assert int(_SCRYPT_FORM.match(replaced).group(1)) == sessions_module.FINGERPRINT_SCRYPT_N
+        signed_out = [m for m in logs if "signed out" in m]
+        if outcome == "outdated":
+            assert scrypt_n == [current_n]
+            assert signed_out == [_OUTDATED_LOG.format(count=1)]
+        else:
+            assert scrypt_n == [1024, current_n]
+            assert signed_out == ["Admin secret changed; signed out 1 admin session(s)"]
+
+    @pytest.mark.parametrize("n", [2**4, 2**15], ids=["2-pow-4", "2-pow-15"])
+    async def test_fingerprint_at_the_cost_bounds_verifies(self, monkeypatch, n) -> None:
+        """
+        What it does: Derives fingerprints with n at the lowest and highest
+            accepted cost and checks them against the right and a wrong secret.
+        Purpose: Both bounds are accepted with r = 8, p = 1, and still tell secrets apart.
+        """
+        monkeypatch.setattr(sessions_module, "FINGERPRINT_SCRYPT_N", n)
+
+        stored = sessions_module.derive_admin_secret_fingerprint("s" * 32)
+
+        assert stored.startswith(f"scrypt${n}$8$1$")
+        assert admin_secret_fingerprint_matches("s" * 32, stored)
+        assert not admin_secret_fingerprint_matches("t" * 32, stored)
 
     async def test_production_scrypt_cost_is_2_pow_14(self) -> None:
         """

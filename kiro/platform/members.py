@@ -245,6 +245,9 @@ class MemberService:
         self._index: Dict[str, Tuple[int, int]] = {}
         self._key_hash: Dict[int, str] = {}
         self._key_info: Dict[int, KeyInfo] = {}
+        # Per member, the highest key id a committed revoke_keys covered; such
+        # keys are revoked in the database and are never indexed again
+        self._revoked_up_to: Dict[int, int] = {}
         for info, key_hash in keys:
             self._index_key(info, key_hash)
 
@@ -305,14 +308,18 @@ class MemberService:
         Make a key the member's one active key in memory.
 
         Key ids grow with every key issued and issuing a key revokes the
-        member's older keys, so the highest id is the active one. A key older
-        than the indexed one is ignored: two concurrent issues for one member
-        can update the index in either order after their commits.
+        member's older keys, so the highest id is the active one. Callers
+        update the index after their commits, in any order, so two keys are
+        ignored: one older than the indexed key (two concurrent issues), and
+        one a committed revoke_keys already covered (a revoke that committed
+        after this key's issue but updated the index first).
 
         Args:
             info: Key facts.
             key_hash: Hash of the key.
         """
+        if info.id <= self._revoked_up_to.get(info.member_id, 0):
+            return
         current = self._key_info.get(info.member_id)
         if current is not None and current.id > info.id:
             return
@@ -789,9 +796,13 @@ class MemberService:
             return count, last_id
 
         count, last_id = await self._store.run(write)
-        # Every key up to last_id is revoked now; a key issued after the
-        # revoke committed has a higher id and stays in the index
+        # Every key up to last_id is revoked now. The mark keeps a concurrent
+        # issue that committed before this revoke from indexing its key later;
+        # a key issued after the revoke committed has a higher id and stays
         if last_id is not None:
+            self._revoked_up_to[member_id] = max(
+                last_id, self._revoked_up_to.get(member_id, 0)
+            )
             self._drop_key(member_id, up_to_id=last_id)
         return count
 
