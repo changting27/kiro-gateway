@@ -44,7 +44,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import httpx
 from loguru import logger
@@ -186,6 +186,22 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
 
 
+def _unreadable_reason(error: Union[OSError, sqlite3.Error]) -> str:
+    """
+    Describe why a credentials file could not be read, without its path.
+
+    Args:
+        error: The OSError, or the sqlite3.Error SQLite raised opening or reading it.
+
+    Returns:
+        The OS error text (e.g. "Permission denied"), SQLite's message, or the
+        error's type name when neither is set.
+    """
+    if isinstance(error, OSError):
+        return error.strerror or type(error).__name__
+    return str(error) or type(error).__name__
+
+
 def _hash_identity(identity: str) -> str:
     """
     Hash a login identity into the short key used for de-duplication and logs.
@@ -310,20 +326,30 @@ def _has_auth_kv_table(path: Path) -> bool:
     Check, read-only, whether a file is a SQLite database with an auth_kv table.
 
     Args:
-        path: Candidate kiro-cli database.
+        path: Candidate kiro-cli database (callers check that it is a file first).
 
     Returns:
-        True if the file opens as SQLite and has an auth_kv table.
+        True if the file has an auth_kv table; False if it is not a SQLite
+        database (or its path cannot be a file URI) or has no such table.
+
+    Raises:
+        sqlite3.OperationalError: If SQLite cannot open or read the file (for
+            example it is locked, unreadable or gone), so callers report it like
+            an OSError instead of as "not a kiro-cli database".
+        OSError: If the path cannot be resolved.
     """
     try:
         conn = _open_readonly(path)
-    except (sqlite3.Error, OSError, ValueError):
+    except ValueError:
         return False
     try:
         row = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='auth_kv'"
         ).fetchone()
-    except sqlite3.Error:
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError:
+        # "file is not a database" and other non-database content
         return False
     finally:
         conn.close()
@@ -796,8 +822,8 @@ class AccountManager:
             The account ID: the database's resolved path, as load_credentials() computes it
 
         Raises:
-            ValueError: For any other entry shape, a missing file, or a file
-                without an auth_kv table
+            ValueError: For any other entry shape, a missing file, a file
+                without an auth_kv table, or a file that cannot be read
             DuplicateAccountError: (a ValueError) For an account already in the
                 pool, or a database holding the same login (refresh token) as a
                 pool account
@@ -824,10 +850,12 @@ class AccountManager:
                 raise ValueError(f"Not a kiro-cli database (no auth_kv table): {path}")
             account_id = str(db_path.resolve())
             identity_key = _identity_key_for_path(db_path, "sqlite")
-        except OSError as e:
-            # e.g. PermissionError from stat() on an unreadable directory
-            reason = e.strerror or type(e).__name__
-            raise ValueError(f"Credentials file cannot be read: {path} ({reason})") from None
+        except (OSError, sqlite3.Error) as e:
+            # e.g. PermissionError from stat() on an unreadable directory, or a
+            # locked or unreadable database SQLite cannot open
+            raise ValueError(
+                f"Credentials file cannot be read: {path} ({_unreadable_reason(e)})"
+            ) from None
 
         async with self._lock:
             if account_id in self._accounts:

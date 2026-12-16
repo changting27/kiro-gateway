@@ -34,7 +34,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
 
 import httpx
 from loguru import logger
@@ -49,6 +49,7 @@ from kiro.account_manager import (
     _has_auth_kv_table,
     _identity_key_for_path,
     _open_readonly,
+    _unreadable_reason,
     _usage_poll_account_pause,
 )
 from kiro.auth import SQLITE_REGISTRATION_KEYS
@@ -246,16 +247,16 @@ def _overage_confirmed_off(account: Optional[Account]) -> bool:
     )
 
 
-def _unreadable(error: OSError) -> PlatformInputError:
+def _unreadable(error: Union[OSError, sqlite3.Error]) -> PlatformInputError:
     """
     Args:
-        error: Filesystem error while checking a database file.
+        error: Filesystem error, or SQLite error opening or reading, while
+            checking a database file.
 
     Returns:
-        A safe, user-facing input error.
+        A safe, user-facing input error (the reason, never the path).
     """
-    reason = error.strerror or type(error).__name__
-    return PlatformInputError(f"The database file cannot be read ({reason})")
+    return PlatformInputError(f"The database file cannot be read ({_unreadable_reason(error)})")
 
 
 def _parse_utc_timestamp(value: object) -> Optional[float]:
@@ -860,7 +861,7 @@ class AccountRegistry:
                     "This file is in the gateway's own accounts directory and cannot be added by path"
                 )
             self._check_in_pool(db_path)
-        except OSError as e:
+        except (OSError, sqlite3.Error) as e:
             raise _unreadable(e) from None
         return await self._add(
             db_path, source=SOURCE_ADMIN_PATH, owner_member_id=None, name=label,
@@ -913,7 +914,7 @@ class AccountRegistry:
             if not _has_auth_kv_table(db_path) or _identity_key_for_path(db_path, "sqlite") is None:
                 raise PlatformInputError("The written account database holds no login")
             self._check_in_pool(db_path)
-        except OSError as e:
+        except (OSError, sqlite3.Error) as e:
             raise _unreadable(e) from None
         return await self._add(
             db_path, source=source, owner_member_id=owner_member_id, name=label,

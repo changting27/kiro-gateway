@@ -25,6 +25,7 @@ import pytest
 import pytest_asyncio
 from loguru import logger
 
+import kiro.account_manager as account_manager_module
 from kiro.account_manager import (
     _USAGE_POLL_ACCOUNT_PAUSE_RANGE,
     QUOTA_BLOCKED,
@@ -1736,6 +1737,53 @@ class TestUnreadablePaths:
         assert record is not None
         assert account_status(record, restarted.get_account(record.pool_id), DEC_04) == STATUS_UNINITIALIZED
         assert any(level == "WARNING" and "cannot be read" in m for level, m in logs)
+
+    @staticmethod
+    def _refuse_sqlite_open(name: str) -> ContextManager[Any]:
+        """
+        Patch the read-only SQLite open to raise OperationalError for files called ``name``.
+
+        Args:
+            name: File name SQLite cannot open.
+
+        Returns:
+            The patch, to use as a context manager.
+        """
+        original = account_manager_module._open_readonly
+
+        def open_readonly(path: Path) -> sqlite3.Connection:
+            if Path(path).name == name:
+                raise sqlite3.OperationalError("unable to open database file")
+            return original(path)
+
+        return patch.object(account_manager_module, "_open_readonly", open_readonly)
+
+    @pytest.mark.asyncio
+    async def test_add_paths_map_sqlite_open_errors(self, env) -> None:
+        """
+        What it does: #81: SQLite cannot open the file (OperationalError) during the checks.
+        Purpose: add_admin_path and add_gateway_account raise "cannot be read" with
+        SQLite's reason, as for an OSError, instead of "not a kiro-cli database" or
+        "holds no login"; nothing is added.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        locked = _kiro_db(env.tmp_path / "locked.sqlite3", "rt-locked")
+        gateway = env.gateway_db("acct1", "rt-gateway")
+        unreadable = r"cannot be read \(unable to open database file\)"
+
+        with _stub_network(manager), self._refuse_sqlite_open("locked.sqlite3"):
+            with pytest.raises(PlatformInputError, match=unreadable):
+                await registry.add_admin_path(str(locked), name=None, actor="admin")
+        with _stub_network(manager), self._refuse_sqlite_open("data.sqlite3"):
+            with pytest.raises(PlatformInputError, match=unreadable):
+                await registry.add_gateway_account(
+                    gateway, source="admin_login", owner_member_id=None, name=None,
+                    reauth_due_at=None, actor="admin",
+                )
+
+        assert manager.account_ids() == [] and registry.list_records() == []
+        assert env.rows("SELECT id FROM accounts") == []
 
     @pytest.mark.asyncio
     async def test_add_paths_raise_platform_input_error(self, env) -> None:

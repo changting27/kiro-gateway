@@ -4395,6 +4395,58 @@ class TestRuntimeAccountChanges:
         assert str(target.resolve()) not in manager._accounts
 
     @pytest.mark.asyncio
+    async def test_add_account_maps_sqlite_open_errors_to_value_error(self, tmp_path):
+        """
+        What it does: SQLite cannot open the database (OperationalError), as for a locked
+        or unreadable file.
+        Purpose: add_account raises the same "cannot be read" ValueError as for an
+        OSError, with SQLite's reason, instead of "not a kiro-cli database".
+        """
+        manager, _, _ = await _sqlite_pool(tmp_path, 1)
+        target = _make_kiro_db(tmp_path / "locked.sqlite3", refresh_token="rt-locked")
+        real_open = account_manager_module._open_readonly
+
+        def open_readonly(path):
+            if Path(path).name == "locked.sqlite3":
+                raise sqlite3.OperationalError("unable to open database file")
+            return real_open(path)
+
+        with patch.object(account_manager_module, "_open_readonly", open_readonly):
+            with pytest.raises(ValueError, match="cannot be read") as exc_info:
+                await manager.add_account({"type": "sqlite", "path": str(target)})
+
+        assert "(unable to open database file)" in str(exc_info.value)
+        assert not isinstance(exc_info.value, sqlite3.Error)
+        assert str(target.resolve()) not in manager._accounts
+
+    def test_has_auth_kv_table_raises_only_when_sqlite_cannot_read(self, tmp_path):
+        """
+        What it does: Checks a kiro-cli database, a text file, a database without
+        auth_kv and a path SQLite cannot open.
+        Purpose: A file that is not a kiro-cli database is False; a file SQLite
+        cannot open raises sqlite3.OperationalError (so callers report it as
+        unreadable) and is never created.
+        """
+        db = _make_kiro_db(tmp_path / "a.sqlite3", refresh_token="rt-1")
+        text = tmp_path / "notes.txt"
+        text.write_text("not a database")
+        no_table = tmp_path / "other.sqlite3"
+        conn = sqlite3.connect(str(no_table))
+        try:
+            conn.execute("CREATE TABLE something (x TEXT)")
+            conn.commit()
+        finally:
+            conn.close()
+        missing = tmp_path / "missing.sqlite3"
+
+        assert account_manager_module._has_auth_kv_table(db) is True
+        assert account_manager_module._has_auth_kv_table(text) is False
+        assert account_manager_module._has_auth_kv_table(no_table) is False
+        with pytest.raises(sqlite3.OperationalError):
+            account_manager_module._has_auth_kv_table(missing)
+        assert not missing.exists()
+
+    @pytest.mark.asyncio
     async def test_remove_account_survives_unresolvable_entry(self, tmp_path):
         """
         What it does: Ruling R20: resolving the account's credentials entry raises PermissionError.
