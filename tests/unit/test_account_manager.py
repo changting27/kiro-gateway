@@ -995,6 +995,40 @@ class TestAccountManagerInitializeAccount:
         assert success is True  # Should succeed with fallback
         assert manager._accounts[account_id].model_cache is not None
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("retired", [False, True])
+    async def test_ensure_initialized_rebuilds_a_retired_auth_manager(self, tmp_path, retired):
+        """
+        What it does: calls _ensure_initialized for an account whose auth manager is live,
+        or retired (its credentials file was replaced by a new login).
+        Purpose: a live auth manager counts as initialized and is kept; a retired one counts
+        as not initialized, so the account is initialized again and gets a new auth manager.
+        """
+        test_json = tmp_path / "test.json"
+        test_json.write_text(json.dumps({"refreshToken": "refresh_EXAMPLE"}))
+        creds_file = tmp_path / "credentials.json"
+        creds_file.write_text(json.dumps([{"type": "json", "path": str(test_json), "enabled": True}]))
+        manager = AccountManager(
+            credentials_file=str(creds_file), state_file=str(tmp_path / "state.json")
+        )
+        await manager.load_credentials()
+        account_id = str(test_json.resolve())
+        old = KiroAuthManager(creds_file=str(test_json))
+        if retired:
+            old.retire()
+        manager._accounts[account_id].auth_manager = old
+        new = KiroAuthManager(creds_file=str(test_json))
+
+        async def initialize(account: str) -> bool:
+            manager._accounts[account].auth_manager = new
+            return True
+
+        with patch.object(manager, "_initialize_account", side_effect=initialize) as init:
+            assert await manager._ensure_initialized(account_id) is True
+
+        assert init.await_count == (1 if retired else 0)
+        assert manager._accounts[account_id].auth_manager is (new if retired else old)
+
 
 class TestAccountManagerGetNextAccount:
     """

@@ -1098,7 +1098,12 @@ class KiroAuthManager:
                 "This account's credentials were replaced by a new login; "
                 "send the request again"
             )
-    
+
+    @property
+    def retired(self) -> bool:
+        """True once retire() has been called: these credentials must not be used again."""
+        return self._retired
+
     @property
     def profile_arn(self) -> Optional[str]:
         """AWS CodeWhisperer profile ARN."""

@@ -1883,7 +1883,10 @@ class AccountManager:
         Initialize an account once, outside self._lock.
 
         Concurrent callers for the same account wait on its init lock, and only
-        the first one runs _initialize_account(). Must not be called with self._lock held.
+        the first one runs _initialize_account(). A retired auth manager (its
+        credentials file was replaced by a new login) counts as not initialized,
+        so the account is initialized again from the file. Must not be called
+        with self._lock held.
 
         Args:
             account_id: Account ID to initialize
@@ -1896,7 +1899,7 @@ class AccountManager:
         if account is None:
             return False
         async with self._get_init_lock(account_id):
-            if account.auth_manager is not None:
+            if account.auth_manager is not None and account.auth_manager.retired is not True:
                 return True
             return await self._initialize_account(account_id)
 

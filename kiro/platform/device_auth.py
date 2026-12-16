@@ -799,7 +799,9 @@ class DeviceFlowManager:
         is released: a token request or refresh waiting for the lock, or
         arriving before reinitialization, raises ValueError (the request fails
         over) and saves nothing. The account is reinitialized from the new
-        file after the lock is released.
+        file after the lock is released: by replace_gateway_tokens, or here
+        when that fails, is cancelled or raises, so the pool never keeps the
+        retired auth manager.
 
         Args:
             flow: A reauth flow.
@@ -854,11 +856,19 @@ class DeviceFlowManager:
         if not written:
             self._finish(flow, STATE_FAILED, ERROR_WRITE_FAILED)
             return
+        # From here the file holds the new login and the old auth manager is
+        # retired. Unless replace_gateway_tokens reinitializes the account or
+        # the account is gone, it is reinitialized here on every exit (a
+        # database error, a cancellation or an unexpected error), so the pool
+        # does not keep the retired auth manager.
+        settled = False
         try:
             await self._registry.replace_gateway_tokens(
                 record.id, reauth_due_at=registration.expires_at, actor=flow.actor
             )
+            settled = True
         except PlatformInputError:
+            settled = True
             self._discard_reauth_write(flow, record.id, db_path)
             return
         except (sqlite3.Error, PlatformStoreError) as e:
@@ -868,7 +878,34 @@ class DeviceFlowManager:
             )
             self._finish(flow, STATE_FAILED, ERROR_INTERNAL)
             return
+        finally:
+            if not settled and self._registry.get(record.id) is not None:
+                await self._reinitialize_after_reauth(flow, record.id, record.pool_id)
         self._finish(flow, STATE_SUCCEEDED, account_id=record.id)
+
+    async def _reinitialize_after_reauth(self, flow: DeviceFlow, account_id: int, pool_id: str) -> None:
+        """
+        Initialize an account again from its new token file, best effort.
+
+        For a reauth that replaced the file (retiring the old auth manager) but
+        did not finish through replace_gateway_tokens, which would otherwise
+        reinitialize the account. Without this the pool would keep the retired
+        auth manager and every request on the account would fail. A failure is
+        logged with the exception type only, never raised.
+
+        Args:
+            flow: The reauth flow.
+            account_id: The account's row id.
+            pool_id: The account's id in the pool.
+        """
+        failed = f"Device flow {flow.id} ({flow.purpose}): account {account_id} could not be reinitialized"
+        try:
+            initialized = await self._registry.manager.reinitialize_account(pool_id)
+        except (OSError, sqlite3.Error) as e:
+            logger.warning(f"{failed} from its new token file ({type(e).__name__})")
+            return
+        if not initialized:
+            logger.warning(f"{failed} from its new token file")
 
     def _discard_reauth_write(self, flow: DeviceFlow, account_id: int, db_path: Path) -> None:
         """

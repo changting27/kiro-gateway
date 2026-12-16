@@ -514,6 +514,23 @@ class TestKiroAuthManagerRetire:
 
         assert (manager._access_token, manager._refresh_token, manager._expires_at) == (None, None, None)
 
+    def test_retired_property_reports_retire_and_is_read_only(self):
+        """
+        What it does: reads the retired property before and after retire(), then tries to
+        assign it.
+        Purpose: callers (the account pool) can tell a retired manager apart, and cannot
+        un-retire one by assignment.
+        """
+        manager = KiroAuthManager(refresh_token="refresh_EXAMPLE")
+        assert manager.retired is False
+
+        manager.retire()
+
+        assert manager.retired is True
+        with pytest.raises(AttributeError):
+            manager.retired = False
+        assert manager.retired is True
+
     @pytest.mark.parametrize("store", ["sqlite", "file"])
     def test_save_methods_write_nothing(self, tmp_path, store):
         """
