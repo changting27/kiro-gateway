@@ -560,6 +560,24 @@ class Account:
     usage_query_failed: bool = False
 
 
+def _auth_ready(account: Account) -> bool:
+    """
+    Whether an account's auth manager can be used.
+
+    A retired auth manager (its credentials file was replaced by a new login)
+    is not ready: its token calls fail, so the account must be initialized
+    again from the file. Only ``retired is True`` counts, so test doubles
+    whose ``retired`` is not a bool stay ready.
+
+    Args:
+        account: The account.
+
+    Returns:
+        True when the account has an auth manager that is not retired.
+    """
+    return account.auth_manager is not None and account.auth_manager.retired is not True
+
+
 @dataclass
 class ModelAccountList:
     """
@@ -946,11 +964,12 @@ class AccountManager:
 
         Returns:
             The new snapshot, or None (snapshot unchanged) when the account is
-            unknown or uninitialized, the query failed, or the result was stale
+            unknown or uninitialized (no auth manager, or a retired one), the
+            query failed, or the result was stale
         """
         async with self._lock:
             account = self._accounts.get(account_id)
-            if account is None or account.auth_manager is None:
+            if account is None or not _auth_ready(account):
                 return None
             auth_manager = account.auth_manager
             state_before = account.quota_state
@@ -1247,8 +1266,9 @@ class AccountManager:
 
         Accounts are queried one at a time, outside the lock, with a random pause
         between them. An account that is not initialized yet (for example, its
-        startup initialization failed) is initialized first, so its usage is
-        watched even before a request uses it. A result is applied under the lock
+        startup initialization failed, or its auth manager was retired by a new
+        login) is initialized first, so its usage is watched even before a
+        request uses it. A result is applied under the lock
         only if the account's quota state did not change while the query ran.
 
         Args:
@@ -1264,7 +1284,7 @@ class AccountManager:
             pending = self._accounts.get(account_id)
             if pending is None:
                 continue
-            if pending.auth_manager is None:
+            if not _auth_ready(pending):
                 if not await self._ensure_initialized(account_id):
                     logger.debug(
                         f"Usage poll skipped account {account_id}: initialization failed"
@@ -1273,7 +1293,7 @@ class AccountManager:
 
             async with self._lock:
                 account = self._accounts.get(account_id)
-                if account is None or account.auth_manager is None:
+                if account is None or not _auth_ready(account):
                     continue
                 auth_manager = account.auth_manager
                 state_before = account.quota_state
@@ -1899,7 +1919,7 @@ class AccountManager:
         if account is None:
             return False
         async with self._get_init_lock(account_id):
-            if account.auth_manager is not None and account.auth_manager.retired is not True:
+            if _auth_ready(account):
                 return True
             return await self._initialize_account(account_id)
 
@@ -2286,10 +2306,11 @@ class AccountManager:
         policy this is get_first_account() returning None instead of raising.
 
         Returns:
-            The account, or None if no initialized account is eligible
+            The account, or None if no initialized account (one with an auth
+            manager that is not retired) is eligible
         """
         for account in self._accounts.values():
-            if account.auth_manager is not None and self._policy_accepts(account):
+            if _auth_ready(account) and self._policy_accepts(account):
                 return account
         return None
 

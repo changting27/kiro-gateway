@@ -1816,6 +1816,18 @@ def _make_quota_manager(tmp_path, count: int = 2) -> AccountManager:
     return manager
 
 
+def _retired_auth_manager() -> KiroAuthManager:
+    """
+    A real KiroAuthManager on a fictional refresh token, retired as after a new login.
+
+    Returns:
+        The retired auth manager.
+    """
+    auth_manager = KiroAuthManager(refresh_token="refresh-token-EXAMPLE-retired")
+    auth_manager.retire()
+    return auth_manager
+
+
 def _snapshot(current: float, limit: float, next_reset_at, fetched_at: float = QUOTA_NOW) -> UsageSnapshot:
     """
     Build a UsageSnapshot with overage disabled.
@@ -3487,6 +3499,53 @@ class TestAccountManagerUsagePoller:
         assert calls == [FIRST_POLL_DELAY, ACCOUNT_PAUSE, POLL_INTERVAL]
 
     @pytest.mark.asyncio
+    async def test_poller_reinitializes_a_retired_auth_manager(self, tmp_path):
+        """
+        What it does: acc1's auth manager is a real, retired KiroAuthManager (its token
+        file was replaced by a new login).
+        Purpose: The poller treats it as not initialized: it initializes the account again
+        and queries the usage with the new auth manager, never with the retired one.
+        """
+        manager = _make_quota_manager(tmp_path)
+        account = manager._accounts["acc1"]
+        retired = _retired_auth_manager()
+        account.auth_manager = retired
+        fresh_auth = MagicMock()
+
+        async def initialize(account_id):
+            manager._accounts[account_id].auth_manager = fresh_auth
+            return True
+
+        fetch = AsyncMock(return_value=_snapshot(1.0, 700.0, QUOTA_NOW + 86400))
+
+        with patch.object(manager, "_initialize_account", AsyncMock(side_effect=initialize)) as init:
+            await _run_poller(manager, fetch)
+
+        init.assert_awaited_once_with("acc1")
+        queried = [c.args[0] for c in fetch.await_args_list]
+        assert queried == [manager._accounts["acc0"].auth_manager, fresh_auth]
+        assert retired not in queried
+        assert account.usage_snapshot is not None
+
+    @pytest.mark.asyncio
+    async def test_poller_skips_a_retired_account_whose_reinit_fails(self, tmp_path):
+        """
+        What it does: acc1's auth manager is retired and its initialization fails.
+        Purpose: It is skipped without a usage query (the retired object is never queried),
+        and the other account is polled.
+        """
+        manager = _make_quota_manager(tmp_path)
+        manager._accounts["acc1"].auth_manager = _retired_auth_manager()
+        fetch = AsyncMock(return_value=_snapshot(1.0, 700.0, QUOTA_NOW + 86400))
+
+        with patch.object(manager, "_initialize_account", AsyncMock(return_value=False)) as init:
+            await _run_poller(manager, fetch)
+
+        init.assert_awaited_once_with("acc1")
+        assert [c.args[0] for c in fetch.await_args_list] == [manager._accounts["acc0"].auth_manager]
+        assert manager._accounts["acc1"].usage_snapshot is None
+
+    @pytest.mark.asyncio
     async def test_poller_skips_account_whose_init_fails(self, tmp_path):
         """
         What it does: An uninitialized account still cannot be initialized.
@@ -4325,6 +4384,45 @@ class TestRuntimeAccountChanges:
         assert manager.get_first_eligible_account().id == "acc2"
         manager.set_selection_policy(lambda account: False)
         assert manager.get_first_eligible_account() is None
+
+    @pytest.mark.asyncio
+    async def test_get_first_eligible_account_skips_retired_auth_managers(self, tmp_path):
+        """
+        What it does: acc0's auth manager is a real, retired KiroAuthManager; then acc1's
+        is an object whose ``retired`` is True; acc2 keeps a plain Mock auth manager.
+        Purpose: Native web search never gets an account whose credentials were replaced
+        (its token calls would fail); a Mock's non-bool ``retired`` still counts as ready.
+        """
+        manager = _make_quota_manager(tmp_path, 3)
+        manager._accounts["acc0"].auth_manager = _retired_auth_manager()
+
+        assert manager.get_first_eligible_account().id == "acc1"
+        manager._accounts["acc1"].auth_manager = MagicMock(retired=True)
+        assert manager.get_first_eligible_account().id == "acc2"
+        manager._accounts["acc2"].auth_manager = _retired_auth_manager()
+        assert manager.get_first_eligible_account() is None
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_skips_a_retired_auth_manager(self, tmp_path):
+        """
+        What it does: Refreshes the usage of an account whose auth manager is a real,
+        retired KiroAuthManager.
+        Purpose: It counts as uninitialized: None, no query, no usage_query_failed flag
+        and the snapshot unchanged; a live account is still queried.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        retired_account = manager._accounts["acc1"]
+        retired_account.auth_manager = _retired_auth_manager()
+        snapshot = _future_snapshot(10, 1000)
+        fetch = AsyncMock(return_value=snapshot)
+
+        with patch("kiro.account_manager.fetch_usage_limits", fetch):
+            assert await manager.refresh_usage("acc1") is None
+            assert await manager.refresh_usage("acc0") is snapshot
+
+        fetch.assert_awaited_once_with(manager._accounts["acc0"].auth_manager)
+        assert retired_account.usage_snapshot is None
+        assert retired_account.usage_query_failed is False
 
     @pytest.mark.asyncio
     async def test_refresh_usage_applies_snapshot_and_survives_failure(self, tmp_path):
