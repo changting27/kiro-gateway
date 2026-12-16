@@ -1104,11 +1104,12 @@ class AccountRegistry:
         """
         Change columns of a live row in one transaction with its audit row.
         Unless ``always`` is set, nothing is written (and nothing audited)
-        when no value changes.
+        when no value changes. With ``always`` and no changes, only the audit
+        row is written.
 
         Args:
             account_id: Row id.
-            changes: Column -> new value.
+            changes: Column -> new value (may be empty).
             actor: Audit actor.
             action: Audit action.
             detail: Audit detail.
@@ -1134,9 +1135,12 @@ class AccountRegistry:
             current = {column: getattr(record, column) for column in changes}
             if not always and all(current[c] == changes[c] for c in changes):
                 return record
-            assignments = ", ".join(f"{column} = ?" for column in changes)
-            values = [int(v) if isinstance(v, bool) else v for v in changes.values()]
-            conn.execute(f"UPDATE accounts SET {assignments} WHERE id = ?", (*values, account_id))
+            if changes:
+                assignments = ", ".join(f"{column} = ?" for column in changes)
+                values = [int(v) if isinstance(v, bool) else v for v in changes.values()]
+                conn.execute(
+                    f"UPDATE accounts SET {assignments} WHERE id = ?", (*values, account_id)
+                )
             record_audit(conn, now, actor, action, _audit_target(account_id), detail)
             return replace(record, **changes)
 
@@ -1301,7 +1305,8 @@ class AccountRegistry:
         Initialize an account again (e.g. after the admin logged in with kiro-cli).
 
         On success the reauth flag is cleared and the registration expiry is
-        read again from the file.
+        read again from the file. Every re-check is audited (account.recheck
+        with ok), through _update.
 
         Args:
             account_id: Row id.
@@ -1311,7 +1316,7 @@ class AccountRegistry:
             The record after the check.
 
         Raises:
-            PlatformInputError: Unknown account.
+            PlatformInputError: Unknown account, or one removed during the check.
         """
         record = self._live(account_id)
         ok = await self._ensure_in_manager(record) and await self.manager.reinitialize_account(
@@ -1326,24 +1331,12 @@ class AccountRegistry:
             )
             if expiry is not None:
                 changes["reauth_due_at"] = expiry
-        now = self._clock()
-
-        def write(conn: sqlite3.Connection) -> None:
-            if changes:
-                assignments = ", ".join(f"{column} = ?" for column in changes)
-                conn.execute(
-                    f"UPDATE accounts SET {assignments} WHERE id = ? AND removed_at IS NULL",
-                    (*[int(v) if isinstance(v, bool) else v for v in changes.values()], account_id),
-                )
-            record_audit(conn, now, actor, "account.recheck", _audit_target(account_id), {"ok": ok})
-
-        await self._store.run(write)
-        current = self._records.get(account_id)
-        if current is not None and changes:
-            current = replace(current, **changes)
-            self._remember(current)
+        updated = await self._update(
+            account_id, changes, actor=actor, action="account.recheck", detail={"ok": ok},
+            always=True,
+        )
         logger.info(f"Account {account_id} re-check {'succeeded' if ok else 'failed'}")
-        return current or record
+        return updated
 
     async def replace_gateway_tokens(
         self, account_id: int, *, reauth_due_at: Optional[float], actor: str

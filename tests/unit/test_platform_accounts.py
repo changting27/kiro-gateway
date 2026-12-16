@@ -1068,6 +1068,52 @@ class TestAdminActions:
         assert registry.is_eligible(manager.get_account(record.pool_id)) is True
 
     @pytest.mark.asyncio
+    async def test_recheck_of_account_removed_meanwhile_is_not_found(self, env) -> None:
+        """
+        What it does: The account is removed while recheck initializes it again.
+        Purpose: recheck writes through _update: it raises "Account not found",
+        audits no account.recheck for the removed row and leaves that row unchanged.
+        """
+        manager, registry, record = await _one_account(env)
+        await registry.mark_reauth_needed(record.pool_id)
+
+        async def reinitialize(pool_id: str) -> bool:
+            await registry.remove(record.id, actor="admin")
+            return True
+
+        with _stub_network(manager), \
+                patch.object(manager, "reinitialize_account", side_effect=reinitialize):
+            with pytest.raises(PlatformInputError, match="Account not found"):
+                await registry.recheck(record.id, actor="admin")
+
+        assert env.rows("SELECT id FROM audit WHERE action = 'account.recheck'") == []
+        assert env.rows(
+            "SELECT reauth_needed, removed_at IS NOT NULL FROM accounts WHERE id = ?", (record.id,)
+        ) == [(1, 1)]
+        assert registry.get(record.id) is None
+
+    @pytest.mark.asyncio
+    async def test_failed_recheck_is_audited_without_changes(self, env) -> None:
+        """
+        What it does: A re-check whose initialization fails.
+        Purpose: One account.recheck audit row with ok false; the row and the
+        in-memory record keep reauth_needed and the stored expiry.
+        """
+        manager, registry, record = await _one_account(env)
+        await registry.mark_reauth_needed(record.pool_id)
+
+        with _stub_network(manager) as network:
+            network.init_ok = False
+            result = await registry.recheck(record.id, actor="admin")
+
+        assert (result.reauth_needed, result.reauth_due_at) == (True, EXPIRY)
+        assert registry.get(record.id) == result
+        assert env.rows(
+            "SELECT actor, detail_json FROM audit WHERE action = 'account.recheck'"
+        ) == [("admin", json.dumps({"ok": False}))]
+        assert env.rows("SELECT reauth_needed FROM accounts WHERE id = ?", (record.id,)) == [(1,)]
+
+    @pytest.mark.asyncio
     async def test_recheck_restores_account_whose_file_came_back(self, env) -> None:
         """What it does: a row left uninitialized at startup (file gone) is re-checked after the file returns."""
         a = _kiro_db(env.tmp_path / "a.sqlite3", "rt-a")
