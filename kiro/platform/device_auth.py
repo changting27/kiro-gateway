@@ -34,6 +34,7 @@ an exception by its type only, never by its text.
 """
 
 import asyncio
+import contextlib
 import functools
 import secrets
 import sqlite3
@@ -741,6 +742,12 @@ class DeviceFlowManager:
         disk for an account that is gone. That holds when the task is
         cancelled during the write too (the write ends first).
 
+        While the file is written and replaced, the account's current auth
+        manager (if initialized) has its lock held, so a refresh it has in
+        flight saves to the old file first and cannot overwrite the new one.
+        A refresh waiting for the lock runs afterwards and reads the new file
+        when it reloads. The account is reinitialized after the lock is released.
+
         Args:
             flow: A reauth flow.
             registration: The flow's client.
@@ -767,8 +774,17 @@ class DeviceFlowManager:
             )
             self._finish(flow, STATE_FAILED, ERROR_WRITE_FAILED)
             return
+        # Hold the old auth manager's lock while the file is replaced: a refresh
+        # in flight would otherwise save the old tokens over the new file. Only
+        # the write runs under it, and the write never takes that lock.
+        account = self._registry.manager.get_account(record.pool_id)
+        auth_manager = account.auth_manager if account is not None else None
+        old_tokens_lock = (
+            auth_manager._lock if auth_manager is not None else contextlib.nullcontext()
+        )
         try:
-            written = await self._write_db(db_path, registration, tokens)
+            async with old_tokens_lock:
+                written = await self._write_db(db_path, registration, tokens)
         except asyncio.CancelledError:
             # The write has ended; a removed account must not keep the new file
             if self._registry.get(record.id) is None:

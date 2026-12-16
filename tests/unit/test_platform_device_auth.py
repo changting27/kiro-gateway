@@ -733,7 +733,10 @@ class _Network:
     async def initialize(self, account_id: str) -> bool:
         """Stand-in for AccountManager._initialize_account."""
         self.inits.append(account_id)
-        self.manager.get_account(account_id).auth_manager = MagicMock()
+        auth_manager = MagicMock()
+        # A real KiroAuthManager's refresh lock (MagicMock's own _lock is a thread RLock)
+        auth_manager._lock = asyncio.Lock()
+        self.manager.get_account(account_id).auth_manager = auth_manager
         return True
 
     async def fetch(self, auth_manager: Any) -> Any:
@@ -1481,6 +1484,68 @@ class TestDeviceFlows:
         assert ended_early is False and task.cancelled()
         assert (flow.state, flow.error) == ("failed", "account_removed")
         assert not db_path.exists() and env.account_dirs() == []
+
+    @pytest.mark.asyncio
+    async def test_reauth_waits_for_a_refresh_of_the_old_tokens(self, flow_env) -> None:
+        """
+        What it does: the account's real auth manager is refreshing its old tokens (it holds
+        its lock; the refresh request is blocked) when the re-authorization gets its tokens.
+        Purpose: the token file is not replaced until that refresh has saved and released the
+        lock, so the old lineage cannot be written over the new file; the final file holds
+        the new login's tokens.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        db_path = Path(record.db_path)
+        old = KiroAuthManager(sqlite_db=str(db_path))
+        assert old.auth_type == AuthType.AWS_SSO_OIDC
+        env.manager.get_account(record.pool_id).auth_manager = old
+        refreshing, release = asyncio.Event(), asyncio.Event()
+
+        async def blocked_refresh(
+            url: str, payload: Dict[str, Any], headers: Dict[str, str], label: str
+        ) -> httpx.Response:
+            refreshing.set()
+            await release.wait()
+            return _response(url, 200, {
+                "accessToken": "access-token-EXAMPLE-OLD",
+                "refreshToken": "refresh-token-EXAMPLE-OLD",
+                "expiresIn": TOKEN_EXPIRES_IN,
+            })
+
+        real_replace = os.replace
+        replaced = threading.Event()
+
+        def recording_replace(src: Any, dst: Any) -> None:
+            real_replace(src, dst)
+            if Path(dst) == db_path:
+                replaced.set()
+
+        env.fake.token_script = ["success"]
+        with patch.object(old, "_post_refresh_request", new=blocked_refresh), \
+                patch("kiro.auth.SQLITE_READONLY", False), \
+                patch("kiro.platform.kiro_cli_db.os.replace", side_effect=recording_replace):
+            refresh = asyncio.create_task(old.force_refresh())
+            await asyncio.wait_for(refreshing.wait(), 5.0)
+            flow = await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+            for _ in range(200):
+                if flow.id in flows._finishing:
+                    break
+                await asyncio.sleep(0)
+            finishing = flow.id in flows._finishing
+            replaced_during_refresh = await asyncio.to_thread(replaced.wait, 0.2)
+            release.set()
+            await asyncio.wait_for(refresh, 5.0)
+            await _settle(flows, flow)
+
+        assert KiroAuthManager(sqlite_db=str(db_path))._refresh_token == f"{REFRESH_TOKEN}-2"
+        assert finishing is True and replaced_during_refresh is False
+        assert replaced.is_set()
+        assert (flow.state, flow.result_account_id) == ("succeeded", record.id)
+        assert not old._lock.locked()
 
     @pytest.mark.asyncio
     async def test_reauth_refused_after_write_deletes_the_new_file(self, flow_env) -> None:
