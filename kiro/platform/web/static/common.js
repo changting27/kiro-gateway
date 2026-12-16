@@ -765,6 +765,35 @@ export function renderSection(title, userNavigated, ...content) {
   return main;
 }
 
+/**
+ * Show one section of a page at a time. show(id, userNavigated) loads
+ * sections[id]() ({title, nodes}) and renders it unless another show()
+ * started meanwhile (a failed load was already toasted by api());
+ * refresh() redraws the section on screen.
+ */
+export function sectionRouter(sections) {
+  let token = 0;
+  let current = null;
+  async function show(id, userNavigated) {
+    token += 1;
+    const mine = token;
+    let content;
+    try {
+      content = await sections[id]();
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      return;
+    }
+    if (mine !== token) return;
+    current = id;
+    renderSection(content.title, userNavigated, ...content.nodes);
+  }
+  const refresh = () => {
+    if (current) show(current, false);
+  };
+  return { show, refresh };
+}
+
 /** A grouped inset list with an optional small header. */
 export function group(header, ...rows) {
   const id = header ? uid("group") : null;

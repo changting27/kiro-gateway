@@ -5,7 +5,7 @@ import { S } from "./strings.js";
 import {
   ApiError, api, barChart, buildShell, busy, button, clear, confirmButton, copyField,
   deviceFlowPanel, dot, el, emptyRow, field, fmt, formatCredits, formatResetDate, formatTime,
-  getSession, group, monthLabel, progressBar, recentPeriods, renderSection, row,
+  getSession, group, monthLabel, progressBar, recentPeriods, row, sectionRouter,
   setLoginReturn, switchControl, toast, uid,
 } from "./common.js";
 
@@ -19,29 +19,11 @@ const STATUS_DOTS = {
   overage_blocked: "red", reauth_needed: "red", paused: "grey", uninitialized: "grey",
 };
 
-let renderToken = 0;
-let currentSection = null;
 const openRows = new Set();
-
-/** Render a section unless the user moved on while it loaded. */
-async function show(id, userNavigated) {
-  renderToken += 1;
-  const mine = renderToken;
-  let content;
-  try {
-    content = await SECTIONS[id]();
-  } catch (error) {
-    if (!(error instanceof ApiError)) throw error;
-    return;
-  }
-  if (mine !== renderToken) return;
-  currentSection = id;
-  renderSection(content.title, userNavigated, ...content.nodes);
-}
 
 /** Redraw the current section in place (after a change). */
 function refresh() {
-  if (currentSection) show(currentSection, false);
+  router.refresh();
 }
 
 /** A <details> row that remembers whether it is open across redraws. */
@@ -703,6 +685,7 @@ const SECTIONS = {
   audit: auditSection,
   settings: settingsSection,
 };
+const router = sectionRouter(SECTIONS);
 
 async function start() {
   setLoginReturn("/admin");
@@ -716,7 +699,7 @@ async function start() {
   buildShell({
     who: S.admin.who,
     items: Object.keys(SECTIONS).map((id) => ({ id, label: S.admin.nav[id] })),
-    onSelect: show,
+    onSelect: router.show,
   });
 }
 

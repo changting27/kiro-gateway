@@ -4,25 +4,11 @@ import { S } from "./strings.js";
 import {
   ApiError, api, barChart, buildShell, busy, button, clear, confirmButton, deviceFlowPanel,
   el, emptyRow, fmt, formatCredits, formatDate, formatRelative, formatResetDate, formatTime,
-  getSession, group, keyBlock, monthLabel, renderSection, ringSvg, row, setLoginReturn, toast,
+  getSession, group, keyBlock, monthLabel, renderSection, ringSvg, row, sectionRouter,
+  setLoginReturn, toast,
 } from "./common.js";
 
 const SUBTITLE = "subtitle";
-let renderToken = 0;
-
-/** Render a section unless the user moved on while it loaded. */
-async function show(load, userNavigated) {
-  renderToken += 1;
-  const mine = renderToken;
-  let content;
-  try {
-    content = await load();
-  } catch (error) {
-    if (!(error instanceof ApiError)) throw error;
-    return;
-  }
-  if (mine === renderToken) renderSection(content.title, userNavigated, ...content.nodes);
-}
 
 function usageCard(data) {
   const unlimited = data.allowance === null;
@@ -149,9 +135,10 @@ async function accountsSection() {
 }
 
 const SECTIONS = { usage: usageSection, key: keySection, accounts: accountsSection };
+const router = sectionRouter(SECTIONS);
 
 function route(id, userNavigated) {
-  show(SECTIONS[id], userNavigated);
+  router.show(id, userNavigated);
 }
 
 async function start() {
