@@ -105,8 +105,13 @@ CODE_SERVER_ERROR = "server_error"
 CODE_INVALID_RESPONSE = "invalid_response"
 CODE_ACCESS_DENIED = "access_denied"
 CODE_EXPIRED_TOKEN = "expired_token"
+CODE_INVALID_GRANT = "invalid_grant"
 _CODE_PENDING = "authorization_pending"
 _CODE_SLOW_DOWN = "slow_down"
+# CreateToken failures the poll loop retries until the device code expires
+_RETRIED_POLL_CODES = (CODE_NETWORK, CODE_SERVER_ERROR)
+# An invalid_grant this close to expiry (plus one interval) means the code expired
+INVALID_GRANT_EXPIRY_MARGIN_SECONDS = 5
 
 # Name of the token database inside each <data_dir>/accounts/<id>/ directory
 ACCOUNT_DB_NAME = "data.sqlite3"
@@ -1038,6 +1043,13 @@ class DeviceFlowManager:
         """
         Poll CreateToken until the login succeeds, fails or expires.
 
+        A network error or a 5xx answer is retried at the same interval until
+        the device code expires. AWS answers invalid_grant, not expired_token,
+        for a device code that has just run out (Ruling R41), so an
+        invalid_grant at or after ``expires_at - interval -
+        INVALID_GRANT_EXPIRY_MARGIN_SECONDS`` ends the flow as expired; an
+        earlier one fails it with invalid_grant.
+
         Args:
             flow: The pending flow.
             oidc: Client for this flow's region.
@@ -1059,13 +1071,16 @@ class DeviceFlowManager:
                 logger.debug(f"Device flow {flow.id} ({flow.purpose}): slowing down to {flow.interval}s")
                 continue
             except DeviceAuthError as e:
-                if e.code == CODE_NETWORK:
+                if e.code in _RETRIED_POLL_CODES:
+                    reason = "could not be reached" if e.code == CODE_NETWORK else "had a server error"
                     logger.warning(
-                        f"Device flow {flow.id} ({flow.purpose}): AWS could not be reached; "
-                        f"polling continues"
+                        f"Device flow {flow.id} ({flow.purpose}): AWS {reason}; polling continues"
                     )
                     continue
-                if e.code == CODE_EXPIRED_TOKEN:
+                expiring = self._clock() >= (
+                    flow.expires_at - flow.interval - INVALID_GRANT_EXPIRY_MARGIN_SECONDS
+                )
+                if e.code == CODE_EXPIRED_TOKEN or (e.code == CODE_INVALID_GRANT and expiring):
                     self._finish(flow, STATE_EXPIRED)
                 else:
                     self._finish(flow, STATE_FAILED, e.code)

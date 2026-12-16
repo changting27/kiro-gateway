@@ -961,10 +961,14 @@ class TestDeviceFlows:
         assert env.registry.list_records() == []
         assert await env.actions("account.add") == 0
 
-    @pytest.mark.parametrize("code", ["server_error", "invalid_grant", "invalid_client"])
+    @pytest.mark.parametrize("code", ["invalid_grant", "invalid_client"])
     @pytest.mark.asyncio
     async def test_other_poll_errors_fail_with_their_code(self, flow_env, code) -> None:
-        """What it does: a 5xx or another OIDC error ends the flow with that code and writes nothing."""
+        """
+        What it does: another OIDC error well before the device code expires.
+        Purpose: the flow ends failed with that code (an early invalid_grant included)
+        and writes nothing.
+        """
         env = flow_env
         env.fake.token_script = ["pending", code, "success"]
         flows = env.flows()
@@ -1010,6 +1014,90 @@ class TestDeviceFlows:
         assert all(t < flow.expires_at for t in env.fake.token_times)
         expected_calls = {"clock": 5, "clock_jump": 2, "server": 2}[cause]
         assert len(env.fake.token_times) == expected_calls
+
+    @pytest.mark.parametrize(
+        ("pending_polls", "expected"),
+        [(2, ("failed", "invalid_grant")), (3, ("expired", None)), (4, ("expired", None))],
+        ids=["before-margin", "at-margin", "after-margin"],
+    )
+    @pytest.mark.asyncio
+    async def test_invalid_grant_near_expiry_reports_expired(
+        self, flow_env, pending_polls, expected
+    ) -> None:
+        """
+        What it does: Ruling R41 (live finding L1): AWS answers invalid_grant instead of
+        expired_token once the device code has run out. With expiresIn 30 and interval 5
+        the polls run at +5, +10, ...; the margin starts at expires_at - interval - 5 = +20.
+        Purpose: an invalid_grant at or after the margin (+20, +25) ends the flow expired;
+        one before it (+15) stays failed/invalid_grant. Nothing is written either way.
+        """
+        env = flow_env
+        env.fake.device_payload["expiresIn"] = 30
+        env.fake.token_script = ["pending"] * pending_polls + ["invalid_grant", "success"]
+        flows = env.flows()
+
+        flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert env.fake.token_times[-1] == START + 5 * (pending_polls + 1)
+        assert (flow.state, flow.error) == expected
+        assert env.fake.logins == 0
+        assert env.account_dirs() == []
+
+    @pytest.mark.asyncio
+    async def test_invalid_grant_margin_uses_the_current_interval(self, flow_env) -> None:
+        """
+        What it does: slow_down raises the interval to 10 s, then invalid_grant arrives at
+        +25 with expiresIn 40 (margin 40 - 10 - 5 = +25).
+        Purpose: the margin follows the interval in use when the answer arrives.
+        """
+        env = flow_env
+        env.fake.device_payload["expiresIn"] = 40
+        env.fake.token_script = ["slow_down", "pending", "invalid_grant"]
+        flows = env.flows()
+
+        flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert env.fake.token_times == [START + 5, START + 15, START + 25]
+        assert (flow.state, flow.error) == ("expired", None)
+
+    @pytest.mark.asyncio
+    async def test_server_errors_retry_until_success(self, flow_env) -> None:
+        """
+        What it does: Ruling R41: two 5xx answers to CreateToken, then success.
+        Purpose: a server error is retried like a network error (WARNING, same interval)
+        and the login completes.
+        """
+        env = flow_env
+        env.fake.token_script = ["server_error", "pending", "server_error", "success"]
+        flows = env.flows()
+
+        with _capture_logs() as logs:
+            flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert flow.state == "succeeded"
+        assert env.sleeper.delays == [5, 5, 5, 5]
+        warnings = [m for level, m in logs if level == "WARNING" and flow.id in m]
+        assert len(warnings) == 2 and all("server error" in m for m in warnings)
+        assert len(env.registry.list_records()) == 1
+
+    @pytest.mark.asyncio
+    async def test_server_errors_until_expiry_report_expired(self, flow_env) -> None:
+        """
+        What it does: every CreateToken answer is a 5xx until the device code expires.
+        Purpose: polling keeps going until expiry, then the flow reports expired and
+        writes nothing; no call is made at or after expires_at.
+        """
+        env = flow_env
+        env.fake.device_payload["expiresIn"] = 30
+        env.fake.token_script = ["server_error"] * 10
+        flows = env.flows()
+
+        flow = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+
+        assert (flow.state, flow.error) == ("expired", None)
+        assert len(env.fake.token_times) == 5
+        assert all(t < flow.expires_at for t in env.fake.token_times)
+        assert env.account_dirs() == []
 
     @pytest.mark.asyncio
     async def test_network_errors_retry_until_success(self, flow_env) -> None:
