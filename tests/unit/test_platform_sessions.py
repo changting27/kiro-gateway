@@ -5,15 +5,19 @@ Unit tests for kiro.platform.sessions: web sessions, the login throttle and
 the request helpers.
 """
 
+import contextlib
+import dataclasses
 import hashlib
 import sqlite3
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pytest
 import pytest_asyncio
+from loguru import logger
 from starlette.requests import Request
 
 from kiro.platform.members import MemberService
+from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
     LOGIN_FAILURE_LIMIT,
     LOGIN_WINDOW_SECONDS,
@@ -308,6 +312,118 @@ class TestSessionService:
         assert len(await _rows(store)) == 1
         assert await sessions.resolve(fresh) is not None
         assert await sessions.purge_expired() == 0
+
+
+async def _fingerprint_row(store: PlatformStore) -> Optional[str]:
+    """The stored admin secret fingerprint, or None."""
+
+    def read(conn: sqlite3.Connection) -> Optional[str]:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'admin_secret_fingerprint'"
+        ).fetchone()
+        return row[0] if row is not None else None
+
+    return await store.run(read)
+
+
+@contextlib.contextmanager
+def _capture_logs() -> Iterator[List[str]]:
+    """Capture loguru messages."""
+    messages: List[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="DEBUG")
+    try:
+        yield messages
+    finally:
+        logger.remove(sink_id)
+
+
+@pytest.mark.asyncio
+class TestAdminSecretChange:
+    """Admin sessions are tied to PLATFORM_ADMIN_SECRET across restarts."""
+
+    async def _start(self, settings: PlatformSettings, clock: _Clock) -> PlatformRuntime:
+        """Open a runtime on the settings' data dir."""
+        return await PlatformRuntime.create(settings, clock)
+
+    async def test_same_secret_keeps_admin_session_across_reopen(self, tmp_path, clock) -> None:
+        """
+        What it does: Signs the admin in, restarts with the same admin secret.
+        Purpose: An unchanged secret keeps the admin session (sessions survive restarts).
+        """
+        settings = PlatformSettings.for_tests(tmp_path / "platform")
+        runtime = await self._start(settings, clock)
+        raw, created = await runtime.sessions.create(member_id=None, is_admin=True)
+        await runtime.close()
+
+        with _capture_logs() as logs:
+            again = await self._start(settings, clock)
+        try:
+            assert await again.sessions.resolve(raw) == created
+            assert not any("signed out" in m for m in logs)
+        finally:
+            await again.close()
+
+    async def test_changed_secret_signs_out_admins_and_keeps_members(self, tmp_path, clock) -> None:
+        """
+        What it does: Signs in the admin twice and a member once, restarts with a new secret.
+        Purpose: Every admin session is deleted, the member session is kept, one INFO line
+        gives the count, and no log line or settings row holds either secret.
+        """
+        old = PlatformSettings.for_tests(tmp_path / "platform")
+        runtime = await self._start(old, clock)
+        admin1, _ = await runtime.sessions.create(member_id=None, is_admin=True)
+        admin2, _ = await runtime.sessions.create(member_id=None, is_admin=True)
+        alice = await _member(runtime.members)
+        member_raw, member_session = await runtime.sessions.create(member_id=alice.id, is_admin=False)
+        old_fingerprint = await _fingerprint_row(runtime.store)
+        await runtime.close()
+        new = dataclasses.replace(old, admin_secret="rotated-admin-secret-EXAMPLE-9876")
+
+        with _capture_logs() as logs:
+            again = await self._start(new, clock)
+        try:
+            assert await again.sessions.resolve(admin1) is None
+            assert await again.sessions.resolve(admin2) is None
+            assert await again.sessions.resolve(member_raw) == member_session
+            signed_out = [m for m in logs if "signed out" in m]
+            assert signed_out == ["Admin secret changed; signed out 2 admin session(s)"]
+            new_fingerprint = await _fingerprint_row(again.store)
+            assert new_fingerprint not in (None, old_fingerprint)
+            assert again.members.secret_fingerprint(new.admin_secret) == new_fingerprint
+            for value in (old.admin_secret, new.admin_secret, old_fingerprint, new_fingerprint):
+                assert not any(value in m for m in logs)
+            assert old.admin_secret not in (old_fingerprint, new_fingerprint)
+            assert new.admin_secret not in (old_fingerprint, new_fingerprint)
+        finally:
+            await again.close()
+
+        with _capture_logs() as logs:
+            third = await self._start(new, clock)
+        try:
+            assert not any("signed out" in m for m in logs)
+            assert len([r for r in await _rows(third.store) if r[2] == 0]) == 1
+        finally:
+            await third.close()
+
+    async def test_missing_fingerprint_signs_out_existing_admin_sessions(
+        self, store, members, sessions
+    ) -> None:
+        """
+        What it does: A database from before the check (admin session, no fingerprint row).
+        Purpose: Fail closed: the admin signs in again once; member sessions are kept.
+        """
+        admin_raw, _ = await sessions.create(member_id=None, is_admin=True)
+        alice = await _member(members)
+        member_raw, _ = await sessions.create(member_id=alice.id, is_admin=False)
+        assert await _fingerprint_row(store) is None
+
+        ended = await sessions.sign_out_admins_on_secret_change(members.secret_fingerprint("s" * 32))
+
+        assert ended == 1
+        assert await sessions.resolve(admin_raw) is None
+        assert await sessions.resolve(member_raw) is not None
+        assert await _fingerprint_row(store) == members.secret_fingerprint("s" * 32)
+        assert await sessions.sign_out_admins_on_secret_change(members.secret_fingerprint("s" * 32)) == 0
 
 
 class TestLoginThrottle:

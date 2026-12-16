@@ -127,6 +127,9 @@ class PlatformRuntime:
         """
         Open the store, build the services and create the bootstrap admin.
 
+        Admin web sessions are signed out when PLATFORM_ADMIN_SECRET changed
+        since the last start.
+
         Args:
             settings: Platform settings.
             clock: Time source.
@@ -145,6 +148,10 @@ class PlatformRuntime:
                 settings.proxy_api_key, settings.default_concurrency
             )
             ledger = await Ledger.create(store, clock)
+            sessions = SessionService(store, members, clock)
+            await sessions.sign_out_admins_on_secret_change(
+                members.secret_fingerprint(settings.admin_secret)
+            )
         except BaseException:
             await store.close()
             raise
@@ -155,7 +162,7 @@ class PlatformRuntime:
             invites=invites,
             ledger=ledger,
             limiter=ConcurrencyLimiter(),
-            sessions=SessionService(store, members, clock),
+            sessions=sessions,
             throttle=LoginThrottle(clock),
             debug_mode=DebugModeControl(config.DEBUG_MODE, team_mode),
             clock=clock,

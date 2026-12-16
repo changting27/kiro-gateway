@@ -485,6 +485,7 @@ Debug logging writes request bodies to disk, so in team mode it is off on every 
 - Tokens of accounts the gateway logged in are stored unencrypted, with `0600` permissions, under `<data_dir>/accounts/`. Protect the directory like any credentials file.
 - Invite and join tokens are redacted from logs, and tracebacks never print variable values. Logs name a member by name and the last 4 characters of the key.
 - Web sessions last 12 hours idle and 7 days at most. Writes check an Origin header and a CSRF token. Failed sign-ins are limited to 5 per IP per minute.
+- Changing `PLATFORM_ADMIN_SECRET` signs out every admin session on the next start. Member sessions are kept.
 - With the platform on, CORS no longer allows credentials, so a browser page on another origin cannot send the session cookie. API clients send keys in headers and are not affected.
 
 ---

@@ -53,6 +53,8 @@ from kiro.platform.store import PlatformStore
 if TYPE_CHECKING:
     from kiro.platform.runtime import PlatformRuntime
 
+# settings row holding MemberService.secret_fingerprint(admin secret)
+ADMIN_SECRET_FINGERPRINT_KEY = "admin_secret_fingerprint"
 SESSION_IDLE_SECONDS = 43200
 SESSION_ABSOLUTE_SECONDS = 604800
 SESSION_TOUCH_SECONDS = 60
@@ -323,6 +325,47 @@ class SessionService:
             member = self._members.get(member_id)
             who = f"member '{member.name}'" if member is not None else f"member #{member_id}"
             logger.info(f"Ended {count} web session(s) of {who}")
+        return count
+
+    async def sign_out_admins_on_secret_change(self, fingerprint: str) -> int:
+        """
+        End every admin session when the admin secret changed since the last start.
+
+        The fingerprint of the current admin secret is kept in ``settings``
+        under ADMIN_SECRET_FINGERPRINT_KEY. When the stored value is missing
+        (a database from before this check) or differs, every admin session
+        is deleted and the new value is stored, in one transaction. Member
+        sessions are kept. Neither the secret nor its fingerprint is logged.
+
+        Args:
+            fingerprint: Fingerprint of the current admin secret
+                (MemberService.secret_fingerprint).
+
+        Returns:
+            Number of admin sessions ended.
+        """
+
+        def write(conn: sqlite3.Connection) -> Tuple[bool, int]:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (ADMIN_SECRET_FINGERPRINT_KEY,)
+            ).fetchone()
+            if row is not None and hmac.compare_digest(str(row[0]), fingerprint):
+                return False, 0
+            count = conn.execute("DELETE FROM web_sessions WHERE is_admin = 1").rowcount
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (ADMIN_SECRET_FINGERPRINT_KEY, fingerprint),
+            )
+            return row is not None, count
+
+        changed, count = await self._store.run(write)
+        if changed:
+            logger.info(f"Admin secret changed; signed out {count} admin session(s)")
+        elif count:
+            logger.info(
+                f"No admin secret fingerprint was stored; signed out {count} admin session(s)"
+            )
         return count
 
     async def purge_expired(self) -> int:
