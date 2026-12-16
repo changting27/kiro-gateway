@@ -490,7 +490,11 @@ class MemberService:
         def write(conn: sqlite3.Connection) -> Member:
             member = self._insert_member(conn, now, clean, role, allowance, limit)
             record_audit(
-                conn, now, actor, "member.create", f"member:{member.id}",
+                conn,
+                now,
+                actor,
+                "member.create",
+                f"member:{member.id}",
                 {"name": clean, "allowance_credits": allowance, "concurrency": limit},
             )
             return member
@@ -584,7 +588,10 @@ class MemberService:
             stamp = now if disabled else None
             conn.execute("UPDATE members SET disabled_at = ? WHERE id = ?", (stamp, member_id))
             record_audit(
-                conn, now, actor, "member.disable" if disabled else "member.enable",
+                conn,
+                now,
+                actor,
+                "member.disable" if disabled else "member.enable",
                 f"member:{member_id}",
             )
             return replace(member, disabled_at=stamp)
@@ -596,8 +603,13 @@ class MemberService:
 
     @staticmethod
     def _store_key(
-        conn: sqlite3.Connection, member_id: int, key_hash: str, last4: str, now: float,
-        actor: str, require_enabled: bool = True,
+        conn: sqlite3.Connection,
+        member_id: int,
+        key_hash: str,
+        last4: str,
+        now: float,
+        actor: str,
+        require_enabled: bool = True,
     ) -> KeyInfo:
         """
         Revoke a member's active keys and insert a new one.
@@ -725,7 +737,12 @@ class MemberService:
             if member_id is None:
                 return None
             info = self._store_key(
-                conn, member_id, key_hash, key[-4:], now, f"member:{member_id}"
+                conn,
+                member_id,
+                key_hash,
+                key[-4:],
+                now,
+                f"member:{member_id}",
             )
             row = conn.execute(
                 f"SELECT {_MEMBER_COLS} FROM members WHERE id = ?", (member_id,)
@@ -821,11 +838,20 @@ class MemberService:
             name = _first_free_name(conn, BOOTSTRAP_ADMIN_NAME)
             member = self._insert_member(conn, now, name, "admin", None, limit)
             record_audit(
-                conn, now, "system", "member.create", f"member:{member.id}",
+                conn,
+                now,
+                "system",
+                "member.create",
+                f"member:{member.id}",
                 {"name": name, "allowance_credits": None, "concurrency": limit},
             )
             info = self._store_key(
-                conn, member.id, key_hash, proxy_api_key[-4:], now, "system"
+                conn,
+                member.id,
+                key_hash,
+                proxy_api_key[-4:],
+                now,
+                "system",
             )
             return member, info
 
