@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
+import gc
 import json
 import os
 import sqlite3
@@ -1810,8 +1811,6 @@ class TestDeviceFlows:
             await flows.start(purpose="admin_add", actor="late")
         assert len(env.fake.calls) == calls
         del tasks
-        import gc
-
         gc.collect()
         assert "Task was destroyed" not in caplog.text
 
