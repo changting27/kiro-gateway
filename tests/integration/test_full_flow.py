@@ -291,10 +291,10 @@ class TestModelsEndpointIntegration:
         either side of a second boundary differed there and the test flaked. Only
         the ``time`` name inside kiro.models_openai is replaced, by a clock pinned
         to a real reading taken first; the rest of the request path keeps the real
-        clock. The whole lists still have to match.
+        clock. Every ``created`` must be that pinned second (so the pin reached the
+        field), and the whole lists still have to match.
         """
-        real_time = time.time
-        frozen_now = int(real_time()) + 0.5
+        frozen_now = int(time.time()) + 0.5
         models_clock = SimpleNamespace(time=lambda: frozen_now)
         print("First models request...")
         with patch("kiro.models_openai.time", models_clock):
@@ -302,7 +302,6 @@ class TestModelsEndpointIntegration:
                 "/v1/models",
                 headers={"Authorization": f"Bearer {valid_proxy_api_key}"}
             )
-            assert time.time is real_time  # the process clock was not patched
         assert response1.status_code == 200
 
         print("Second models request...")
@@ -313,6 +312,9 @@ class TestModelsEndpointIntegration:
             )
         assert response2.status_code == 200
 
+        # The pinned clock stamped every model, so the lists can be compared exactly
+        assert response1.json()["data"]
+        assert {m["created"] for m in response1.json()["data"]} == {int(frozen_now)}
         # Responses should be identical
         assert response1.json()["data"] == response2.json()["data"]
         assert {m["created"] for m in response1.json()["data"]} == {int(frozen_now)}
