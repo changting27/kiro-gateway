@@ -187,4 +187,6 @@ def write_kiro_cli_db(
                 except FileNotFoundError:
                     pass
                 except OSError as e:
-                    logger.warning(f"Could not delete the temporary file {leftover.name}: {e.strerror}")
+                    logger.warning(
+                        f"Could not delete the temporary file {leftover.name}: {type(e).__name__}"
+                    )

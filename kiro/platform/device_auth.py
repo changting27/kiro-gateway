@@ -29,7 +29,8 @@ database writer in ``kiro.platform.kiro_cli_db``. Their public names are
 re-exported here, so imports from this module keep working.
 
 No log line, exception message or repr in this module contains a user code,
-device code, token, client id, client secret or invite token.
+device code, token, client id, client secret or invite token. Log lines name
+an exception by its type only, never by its text.
 """
 
 import asyncio
@@ -569,8 +570,10 @@ class DeviceFlowManager:
                 profile_arn=self._settings.profile_arn,
             )
         except (OSError, sqlite3.Error) as e:
-            reason = getattr(e, "strerror", None) or type(e).__name__
-            logger.error(f"Could not write the account database {path.parent.name}/{path.name}: {reason}")
+            logger.error(
+                f"Could not write the account database {path.parent.name}/{path.name}: "
+                f"{type(e).__name__}"
+            )
             return False
         return True
 
@@ -613,7 +616,10 @@ class DeviceFlowManager:
             self._finish(flow, STATE_FAILED, ERROR_ALREADY_IN_POOL)
             return
         except (sqlite3.Error, PlatformStoreError) as e:
-            logger.error(f"Device flow {flow.id} ({flow.purpose}): the platform database failed ({e})")
+            logger.error(
+                f"Device flow {flow.id} ({flow.purpose}): the platform database failed "
+                f"({type(e).__name__})"
+            )
             self._remove_flow_directory(directory)
             self._finish(flow, STATE_FAILED, ERROR_INTERNAL)
             return
@@ -669,7 +675,10 @@ class DeviceFlowManager:
             self._discard_reauth_write(flow, record.id, db_path)
             return
         except (sqlite3.Error, PlatformStoreError) as e:
-            logger.error(f"Device flow {flow.id} ({flow.purpose}): the platform database failed ({e})")
+            logger.error(
+                f"Device flow {flow.id} ({flow.purpose}): the platform database failed "
+                f"({type(e).__name__})"
+            )
             self._finish(flow, STATE_FAILED, ERROR_INTERNAL)
             return
         self._finish(flow, STATE_SUCCEEDED, account_id=record.id)
@@ -710,7 +719,7 @@ class DeviceFlowManager:
                     entry.unlink()
             directory.rmdir()
         except OSError as e:
-            logger.warning(f"Could not delete the account directory {directory.name}: {e.strerror}")
+            logger.warning(f"Could not delete the account directory {directory.name}: {type(e).__name__}")
 
     def _task_done(self, flow: DeviceFlow, task: "asyncio.Task[None]") -> None:
         """

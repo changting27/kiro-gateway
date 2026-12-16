@@ -55,6 +55,7 @@ from kiro.platform.device_auth import (
 from kiro.platform.errors import PlatformInputError
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.settings import PlatformSettings
+from kiro.platform.store import PlatformStoreError
 from kiro.usage_limits import UsageLimitsError
 
 START = 1796342400.0  # 2026-12-04 00:00 UTC
@@ -1160,6 +1161,73 @@ class TestDeviceFlows:
         warnings = [m for level, m in logs if level == "WARNING" and flow.id in m]
         assert len(warnings) == 2
         assert len(env.registry.list_records()) == 1
+
+    @pytest.mark.parametrize(
+        ("failure", "error", "type_names"),
+        [
+            ("write", "write_failed", ["OSError"]),
+            ("temp_unlink", "write_failed", ["OSError", "PermissionError"]),
+            ("add_sqlite", "internal_error", ["OperationalError"]),
+            ("add_store", "internal_error", ["PlatformStoreError"]),
+            ("rmdir", "already_in_pool", ["OSError"]),
+            ("reauth_sqlite", "internal_error", ["DatabaseError"]),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_failure_logs_name_the_exception_type_only(
+        self, flow_env, failure, error, type_names
+    ) -> None:
+        """
+        What it does: a step of the finishing flow fails with an exception whose text is a marker.
+        Purpose: the log lines name the exception type (or nothing), never its text, which for
+        SQLite and store errors can carry paths, SQL or values.
+        """
+        env = flow_env
+        marker = "MARKER-exception-text"
+        flows = env.flows()
+        purpose, account_id = "admin_add", None
+        if failure == "reauth_sqlite":
+            env.fake.token_script = ["success"]
+            joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+            purpose, account_id = "reauth", joined.result_account_id
+        patches = {
+            "write": [patch("kiro.platform.kiro_cli_db.os.replace", side_effect=OSError(28, marker))],
+            "temp_unlink": [
+                patch("kiro.platform.kiro_cli_db.os.replace", side_effect=OSError(28, marker)),
+                patch("pathlib.Path.unlink", side_effect=PermissionError(13, marker)),
+            ],
+            "add_sqlite": [patch.object(
+                env.registry, "add_gateway_account", side_effect=sqlite3.OperationalError(marker)
+            )],
+            "add_store": [patch.object(
+                env.registry, "add_gateway_account", side_effect=PlatformStoreError(marker)
+            )],
+            "rmdir": [
+                patch.object(
+                    env.registry, "add_gateway_account",
+                    side_effect=PlatformInputError("This account is already in the pool"),
+                ),
+                patch("pathlib.Path.rmdir", side_effect=OSError(39, marker)),
+            ],
+            "reauth_sqlite": [patch.object(
+                env.registry, "replace_gateway_tokens", side_effect=sqlite3.DatabaseError(marker)
+            )],
+        }[failure]
+        env.fake.token_script = ["success"]
+
+        with _capture_logs() as logs, contextlib.ExitStack() as stack:
+            for active in patches:
+                stack.enter_context(active)
+            flow = await _settle(
+                flows, await flows.start(purpose=purpose, actor="admin", account_id=account_id)
+            )
+
+        assert (flow.state, flow.error) == ("failed", error)
+        problems = [m for level, m in logs if level in ("WARNING", "ERROR")]
+        for type_name in type_names:
+            assert any(type_name in m for m in problems), (type_name, problems)
+        for _, message in logs:
+            assert marker not in message, message
 
     @pytest.mark.asyncio
     async def test_duplicate_login_fails_already_in_pool_and_cleans_up(self, flow_env) -> None:
