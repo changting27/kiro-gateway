@@ -299,11 +299,14 @@ class TestHostName:
             "gateway.example.com:", "gateway.example.com:https", "a:b:c:zz", "[::1",
             "[::1]x", "[::1]:", "[::1]:port", "[not-ipv6]", "gateway.example.com.",
             "-gateway.example.com", "user@gateway.example.com", "gate way.example.com",
+            "localhost:\u00b2", "localhost:\u0663", "[::1]:\u00b2", "localhost:\uff18\uff10",
         ],
     )
     def test_malformed_values_are_none(self, value: str) -> None:
         """
-        What it does: Reduces values that are not a host name with an optional port.
+        What it does: Reduces values that are not a host name with an optional port,
+                      including ports of non-ASCII digits (superscript two, Arabic-Indic
+                      three, fullwidth digits), which str.isdigit() accepts.
         Purpose: None, so a malformed Host never matches and a malformed setting is reported.
         """
         assert host_name(value) is None

@@ -41,6 +41,8 @@ _PROFILE_ARN_RE = re.compile(
 )
 # A DNS name or IPv4 address as it appears in a Host header (lowercase)
 _HOST_NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?$")
+# A port: ASCII digits only (str.isdigit() also accepts "²" and other digits)
+_PORT_RE = re.compile(r"[0-9]+")
 
 
 @dataclass(frozen=True)
@@ -164,14 +166,14 @@ def host_name(value: str) -> Optional[str]:
     if text.startswith("["):
         end = text.find("]")
         rest = text[end + 1:] if end != -1 else ""
-        if end == -1 or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+        if end == -1 or (rest and not (rest.startswith(":") and _PORT_RE.fullmatch(rest[1:]))):
             return None
         literal = text[1:end]
     elif text.count(":") > 1:
         literal = text
     else:
         name, separator, port = text.partition(":")
-        if separator and not port.isdigit():
+        if separator and not _PORT_RE.fullmatch(port):
             return None
         return name if _HOST_NAME_RE.match(name) else None
     try:
