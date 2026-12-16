@@ -1492,6 +1492,18 @@ class TestPages:
         assert re.search(r"\.default_concurrency\b", text)
         assert re.search(r"\bDEFAULT_CONCURRENCY\b", text) is None
 
+    def test_admin_recent_usage_pages_with_the_ts_and_id_cursor(self) -> None:
+        """
+        What it does: Reads admin.js.
+        Purpose: "Load more" on recent usage sends the last item's ts as before and
+        its id as before_id, so rows sharing a ts at a page boundary are not skipped.
+        """
+        text = (_STATIC_DIR / "admin.js").read_text(encoding="utf-8")
+
+        loads = re.findall(r"/api/admin/usage/recent\?[^`]*&before=[^`]*", text)
+        assert loads, "admin.js has no paged recent-usage request"
+        assert all(re.search(r"&before_id=\$\{", load) for load in loads), loads
+
     def test_strings_cover_approved_copy(self) -> None:
         """
         What it does: Parses strings.js and looks for the approved sentences.

@@ -607,8 +607,8 @@ async function usageSection() {
       group(S.admin.usage.byMember, ...memberRows),
       group(S.admin.usage.byAccount, ...accountRows),
       pagedGroup(S.admin.usage.recent, recent.items, recentRow,
-        async (before) => (await api(`/api/admin/usage/recent?limit=${PAGE_SIZE}&before=${before}`)).items,
-        (item) => item.ts, S.admin.usage.noRecent),
+        async (last) => (await api(`/api/admin/usage/recent?limit=${PAGE_SIZE}&before=${last.ts}&before_id=${last.id}`)).items,
+        (item) => item, S.admin.usage.noRecent),
     ],
   };
 }

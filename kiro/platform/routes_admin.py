@@ -1079,24 +1079,35 @@ async def get_recent_usage(
     member_id: Optional[int] = Query(default=None, ge=1, le=MAX_QUERY_ID),
     account_id: Optional[int] = Query(default=None, ge=1, le=MAX_QUERY_ID),
     before: Optional[float] = Query(default=None, allow_inf_nan=False),
+    before_id: Optional[int] = Query(default=None, ge=1, le=MAX_QUERY_ID),
     limit: int = Query(default=RECENT_DEFAULT_LIMIT, ge=1, le=RECENT_MAX_LIMIT),
     runtime: PlatformRuntime = Depends(require_platform),
 ) -> Dict[str, Any]:
     """
-    Recent requests, newest first; page with the last item's ts as `before`.
+    Recent requests, newest first by (ts, id); page with the last item's ts
+    as `before` and its id as `before_id`.
 
     Args:
         member_id: Only this member's requests.
         account_id: Only requests served by this account.
-        before: Only requests recorded before this Unix time.
+        before: Only requests recorded before this Unix time (alone, rows
+            recorded at exactly this time are skipped).
+        before_id: With before, also requests recorded at that time whose id
+            is smaller.
         limit: Page size, 1 to RECENT_MAX_LIMIT.
         runtime: The platform runtime.
 
     Returns:
-        {"items": UsageRow fields}.
+        {"items": UsageRow fields, id included}.
+
+    Raises:
+        PlatformApiError: 400 invalid_input for before_id without before.
     """
+    if before_id is not None and before is None:
+        raise PlatformApiError(400, "invalid_input", "before_id: Send it together with before")
     rows = await recent_usage(
-        runtime.store, member_id=member_id, account_id=account_id, limit=limit, before_ts=before
+        runtime.store, member_id=member_id, account_id=account_id, limit=limit,
+        before_ts=before, before_id=before_id,
     )
     return {"items": [asdict(row) for row in rows]}
 

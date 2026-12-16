@@ -43,6 +43,7 @@ class UsageRow:
     One recorded request, as the usage pages show it (never any content).
 
     Attributes:
+        id: Usage row id; with ts, the paging cursor of recent_usage.
         ts: Unix time the request was recorded.
         member_id: Member who made it.
         member_name: That member's name ("#<id>" if the member row is gone).
@@ -55,6 +56,7 @@ class UsageRow:
         credits: Credits Kiro metered for it.
     """
 
+    id: int
     ts: float
     member_id: int
     member_name: str
@@ -99,20 +101,33 @@ async def recent_usage(
     account_id: Optional[int] = None,
     limit: int = 50,
     before_ts: Optional[float] = None,
+    before_id: Optional[int] = None,
 ) -> List[UsageRow]:
     """
-    Read the most recent usage rows.
+    Read the most recent usage rows, ordered by ts DESC, id DESC.
+
+    To page, pass the last row's ts and id as before_ts and before_id: the
+    next page starts right after that row, so rows sharing its ts are neither
+    skipped nor repeated. before_ts alone returns only rows recorded strictly
+    earlier (rows sharing the last ts are skipped).
 
     Args:
         store: Open platform store.
         member_id: Only this member's requests.
         account_id: Only requests served by this account.
         limit: Maximum number of rows (a value below 1 gives none).
-        before_ts: Only rows recorded strictly before this time (paging).
+        before_ts: Only rows recorded before this time (paging).
+        before_id: With before_ts, also rows recorded at before_ts whose id
+            is smaller.
 
     Returns:
         Rows ordered newest first.
+
+    Raises:
+        ValueError: If before_id is given without before_ts.
     """
+    if before_id is not None and before_ts is None:
+        raise ValueError("before_id needs before_ts: pass the last row's ts and id")
     clauses: List[str] = []
     params: List[Any] = []
     if member_id is not None:
@@ -121,12 +136,15 @@ async def recent_usage(
     if account_id is not None:
         clauses.append("u.account_id = ?")
         params.append(account_id)
-    if before_ts is not None:
+    if before_ts is not None and before_id is not None:
+        clauses.append("(u.ts < ? OR (u.ts = ? AND u.id < ?))")
+        params.extend([before_ts, before_ts, before_id])
+    elif before_ts is not None:
         clauses.append("u.ts < ?")
         params.append(before_ts)
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = (
-        "SELECT u.ts, u.member_id, m.name, u.account_id, u.api, u.model, u.stream, "
+        "SELECT u.id, u.ts, u.member_id, m.name, u.account_id, u.api, u.model, u.stream, "
         "u.status, u.outcome, u.credits FROM usage u "
         f"LEFT JOIN members m ON m.id = u.member_id{where} "
         "ORDER BY u.ts DESC, u.id DESC LIMIT ?"
@@ -136,16 +154,17 @@ async def recent_usage(
     def read(conn: sqlite3.Connection) -> List[UsageRow]:
         return [
             UsageRow(
-                ts=row[0],
-                member_id=row[1],
-                member_name=row[2] if row[2] is not None else f"#{row[1]}",
-                account_id=row[3],
-                api=row[4],
-                model=row[5],
-                stream=None if row[6] is None else bool(row[6]),
-                status=row[7],
-                outcome=row[8],
-                credits=float(row[9]),
+                id=row[0],
+                ts=row[1],
+                member_id=row[2],
+                member_name=row[3] if row[3] is not None else f"#{row[2]}",
+                account_id=row[4],
+                api=row[5],
+                model=row[6],
+                stream=None if row[7] is None else bool(row[7]),
+                status=row[8],
+                outcome=row[9],
+                credits=float(row[10]),
             )
             for row in conn.execute(sql, params)
         ]

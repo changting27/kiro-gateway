@@ -186,7 +186,7 @@ class TestRecentUsage:
         assert [r.credits for r in account_one] == [5.0, 2.0, 1.0]
         assert [r.credits for r in both] == [5.0, 1.0]
         assert first[0] == UsageRow(
-            ts=DEC_04 + 5, member_id=alice, member_name="Alice", account_id=1, api="chat",
+            id=5, ts=DEC_04 + 5, member_id=alice, member_name="Alice", account_id=1, api="chat",
             model="claude-sonnet-4.5", stream=True, status=200, outcome="success", credits=5.0,
         )
         assert first[1].member_name == "Bob" and first[1].account_id is None
@@ -223,6 +223,62 @@ class TestRecentUsage:
 
         assert await recent_usage(store, limit=0) == []
         assert await recent_usage(store, limit=-1) == []
+
+    @pytest.mark.asyncio
+    async def test_same_ts_rows_at_a_page_boundary_are_neither_skipped_nor_duplicated(
+        self, store
+    ) -> None:
+        """
+        What it does: Three rows share one ts and a page of 2 ends between them; the
+                      pages are read with the (before_ts, before_id) cursor.
+        Purpose: Paging by ts DESC, id DESC returns every row exactly once, where
+                 before_ts alone skips the third same-ts row.
+        """
+        (alice,) = await _members(store, "Alice")
+        await _usage(store, DEC_04 + 1, alice, 1.0)
+        for credits in (2.0, 3.0, 4.0):
+            await _usage(store, DEC_04 + 2, alice, credits)
+
+        first = await recent_usage(store, limit=2)
+        second = await recent_usage(
+            store, limit=2, before_ts=first[-1].ts, before_id=first[-1].id
+        )
+        third = await recent_usage(
+            store, limit=2, before_ts=second[-1].ts, before_id=second[-1].id
+        )
+        ts_only = await recent_usage(store, limit=2, before_ts=first[-1].ts)
+
+        assert [(r.ts, r.id) for r in first] == [(DEC_04 + 2, 4), (DEC_04 + 2, 3)]
+        assert [(r.ts, r.id) for r in second] == [(DEC_04 + 2, 2), (DEC_04 + 1, 1)]
+        assert third == []
+        assert [r.id for r in ts_only] == [1]
+
+    @pytest.mark.asyncio
+    async def test_cursor_combines_with_filters(self, store) -> None:
+        """
+        What it does: Pages one member's rows with the cursor while another member's
+                      rows share the same ts.
+        Purpose: The member filter still applies after the cursor, so the page holds
+                 only that member's older rows.
+        """
+        alice, bob = await _members(store, "Alice", "Bob")
+        await _usage(store, DEC_04 + 2, alice, 1.0)
+        await _usage(store, DEC_04 + 2, bob, 2.0)
+        await _usage(store, DEC_04 + 2, alice, 3.0)
+
+        page = await recent_usage(store, member_id=alice, before_ts=DEC_04 + 2, before_id=3)
+
+        assert [(r.id, r.member_id) for r in page] == [(1, alice)]
+
+    @pytest.mark.asyncio
+    async def test_before_id_without_before_ts_is_refused(self, store) -> None:
+        """
+        What it does: Passes before_id alone.
+        Purpose: An id alone is no position in ts order, so the call raises ValueError
+                 instead of returning a page that skips or repeats rows.
+        """
+        with pytest.raises(ValueError, match="before_id"):
+            await recent_usage(store, before_id=3)
 
 
 class TestTotals:

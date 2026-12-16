@@ -1497,13 +1497,53 @@ class TestUsage:
         items = everything.json()["items"]
         assert [item["credits"] for item in items] == [3.0, 2.0, 1.0]
         assert set(items[0]) == {
-            "ts", "member_id", "member_name", "account_id", "api", "model", "stream",
+            "id", "ts", "member_id", "member_name", "account_id", "api", "model", "stream",
             "status", "outcome", "credits",
         }
+        assert [item["id"] for item in items] == [3, 2, 1]
         assert items[0]["member_name"] == "Alice" and items[0]["stream"] is True
         assert [item["credits"] for item in page.json()["items"]] == [2.0]
         assert [item["credits"] for item in own.json()["items"]] == [3.0, 1.0]
         assert [item["credits"] for item in by_account.json()["items"]] == [3.0, 1.0]
+
+    def test_recent_usage_cursor_keeps_same_ts_rows_at_a_page_boundary(
+        self, admin_session
+    ) -> None:
+        """
+        What it does: Three rows share one ts; pages of 2 are read the way the admin
+        page does, passing the last item's ts as before and its id as before_id.
+        Purpose: Every row comes back exactly once, newest first by (ts, id); the same
+        page read with before alone (older clients) still returns only older rows.
+        """
+        env = admin_session
+        alice = env.member("Alice")
+        now = env.now
+        env.usage_row(alice.id, 1.0, ts=now - 20)
+        for credits in (2.0, 3.0, 4.0):
+            env.usage_row(alice.id, credits, ts=now - 10)
+
+        first = env.get("/usage/recent", params={"limit": 2}).json()["items"]
+        cursor = {"before": first[-1]["ts"], "before_id": first[-1]["id"]}
+        second = env.get("/usage/recent", params={"limit": 2, **cursor}).json()["items"]
+        ts_only = env.get("/usage/recent", params={"limit": 2, "before": first[-1]["ts"]})
+
+        seen = [item["id"] for item in first + second]
+        assert seen == [4, 3, 2, 1]
+        assert [item["credits"] for item in second] == [2.0, 1.0]
+        assert [item["id"] for item in ts_only.json()["items"]] == [1]
+
+    @pytest.mark.parametrize(
+        "params",
+        [{"before_id": 3}, {"before_id": 0, "before": 1.0}, {"before_id": 2**63, "before": 1.0},
+         {"before_id": "x", "before": 1.0}],
+        ids=["id-without-ts", "id-0", "id-too-big", "id-text"],
+    )
+    def test_recent_usage_cursor_validation(self, admin_session, params) -> None:
+        """
+        What it does: before_id without before, and out-of-range or malformed ids.
+        Purpose: 400 invalid_input; an id alone is no position in (ts, id) order.
+        """
+        _assert_error(admin_session.get("/usage/recent", params=params), 400, "invalid_input")
 
     @pytest.mark.parametrize(
         "params",
