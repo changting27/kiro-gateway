@@ -2122,33 +2122,53 @@ class TestPagesEdgeCases:
 
     def test_every_string_is_used(self) -> None:
         """
-        What it does: Lists every leaf of strings.js and looks for it in the scripts.
+        What it does: Lists every leaf of strings.js and looks for its use.
         Purpose: No string is left unused. A leaf counts as used when a script names
-                 its path, or reads its parent object by key (codes, statuses,
-                 messages and reasons), directly or after destructuring it.
+                 its path, or reads its parent object by key (statuses, actions,
+                 flow errors), directly or after destructuring it. The error texts
+                 are read by key too, so they must match what the server sends: an
+                 error code, a validation reason or field, or a service sentence.
         """
         scripts = "\n".join(
             path.read_text(encoding="utf-8")
             for path in _STATIC_DIR.glob("*.js") if path.name != "strings.js"
         )
         used = {dotted.strip(".") for dotted in _STRING_PATH_RE.findall(scripts)}
-        # Read by a computed key: S.errors[code], S.admin.status[item.status], ...
+        # Read by a computed key: S.admin.status[item.status], ...
         keyed = set(re.findall(r"\bS\.([A-Za-z_][\w.]*)\s*\[", scripts))
         # ... or destructured first: const { messages } = S.errors; messages[text]
         for names, parent in re.findall(r"\{([\w\s,]+)\}\s*=\s*S\.([\w.]+)", scripts):
             keyed |= {f"{parent}.{name.strip()}" for name in names.split(",")}
+        assert {"errors", "errors.messages", "errors.reasons", "errors.fields"} <= keyed
+        server = _server_error_texts()
+        patterns = [re.compile(regex) for regex in server["messages"].values()]
+
+        def error_text_used(parts: Tuple[str, ...]) -> bool:
+            if len(parts) == 2:
+                return parts[1] in server["codes"]
+            if parts[1] == "reasons":
+                return parts[2] in server["reasons"]
+            if parts[1] == "fields":
+                return parts[2] in server["fields"]
+            forms = (parts[2], f"{parts[2]} (x)", f"{parts[2]}: x")
+            return any(pattern.fullmatch(form) for pattern in patterns for form in forms)
 
         def leaves(node: Any, parts: Tuple[str, ...]) -> List[Tuple[str, ...]]:
             if isinstance(node, dict):
                 return [leaf for key, value in node.items() for leaf in leaves(value, parts + (key,))]
             return [parts]
 
-        unused = [
-            ".".join(parts) for parts in leaves(_strings(), ())
-            if ".".join(parts) not in used and ".".join(parts[:-1]) not in keyed
-        ]
+        unused = []
+        for parts in leaves(_strings(), ()):
+            if ".".join(parts) in used:
+                continue
+            if parts[0] == "errors":
+                if not error_text_used(parts):
+                    unused.append(".".join(parts))
+            elif ".".join(parts[:-1]) not in keyed:
+                unused.append(".".join(parts))
         assert unused == []
-        assert {"admin.status", "audit.actions", "flow.errors", "errors.reasons"} <= keyed
+        assert {"admin.status", "audit.actions", "flow.errors"} <= keyed
 
     def test_quiet_accounts_fallback_is_one_helper(self) -> None:
         """
