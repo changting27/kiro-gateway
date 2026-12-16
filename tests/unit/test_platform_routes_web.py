@@ -747,6 +747,110 @@ class TestInvalidInput:
         assert 0 < len(field) <= 64
         assert name not in response.text and name not in _log_text(records)
 
+    @pytest.mark.parametrize(
+        "path, body, message",
+        [
+            ("/api/login/admin", {"secret": 987654321}, "secret: Wrong type"),
+            ("/api/login/admin", {}, "secret: Required"),
+            ("/api/login/admin", {"secret": "x", "extra": 1}, "extra: Not allowed"),
+            ("/api/login/admin", {"secret": "s" * 257}, "secret: At most 256 characters"),
+            ("/api/login/member", [1], "body: Wrong type"),
+        ],
+        ids=["wrong-type", "missing", "extra-field", "too-long", "array"],
+    )
+    def test_validation_message_is_fixed_per_error_type(
+        self, test_client, platform_runtime, path, body, message
+    ) -> None:
+        """
+        What it does: Posts login bodies that fail with each common pydantic error type.
+        Purpose: The message is the gateway's fixed text for that type, never pydantic's msg.
+        """
+        response = test_client.post(path, json=body)
+
+        _assert_error(response, 400, "invalid_input")
+        assert response.json()["message"] == message
+
+    @pytest.mark.parametrize(
+        "body, message",
+        [
+            ({"kind": "checked", "value": _SUBMITTED}, "checked.value: Invalid value"),
+            ({"kind": _SUBMITTED}, "body: Invalid value"),
+            ({"kind": "checked", "value": "x", "count": 0}, "checked.count: Must be at least 1"),
+            ({"kind": "checked", "value": "x", "count": 1.5}, "checked.count: Wrong type"),
+            (
+                {"kind": "checked", "value": "x", "ratio": float("inf")},
+                "checked.ratio: Must be a finite number",
+            ),
+        ],
+        ids=["custom-value-error", "union-tag-invalid", "lower-bound", "strict-int", "infinite"],
+    )
+    def test_validation_message_never_echoes_input(
+        self, platform_runtime, body, message
+    ) -> None:
+        """
+        What it does: Posts to a probe route whose body has a custom validator that
+                      quotes its input and a tagged union, then bounded number fields.
+        Purpose: Pydantic's msg (which embeds the submitted value for these types) never
+                 reaches the response or the log; the fixed text names the field instead.
+        """
+        app = _validation_probe_app()
+        with _capture_logs() as records, TestClient(app) as client:
+            response = client.post(
+                "/api/probe/validated",
+                content=json.dumps(body, allow_nan=True),
+                headers={"Content-Type": "application/json"},
+            )
+
+        _assert_error(response, 400, "invalid_input")
+        assert response.json()["message"] == message
+        assert _SUBMITTED not in response.text
+        assert _SUBMITTED not in _log_text(records)
+
+
+def _validation_probe_app() -> Any:
+    """
+    A small app with one /api/ route whose body fails validation in ways that
+    make pydantic's msg quote the input.
+
+    Returns:
+        The FastAPI app, with the gateway's validation handler installed.
+    """
+    from typing import Annotated, Literal, Optional, Union
+
+    from fastapi import FastAPI
+    from fastapi.exceptions import RequestValidationError
+    from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+    from kiro.exceptions import validation_exception_handler
+
+    class Checked(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        kind: Literal["checked"]
+        value: str
+        count: Optional[int] = Field(default=None, ge=1, strict=True)
+        ratio: Optional[float] = Field(default=None, allow_inf_nan=False)
+
+        @field_validator("value")
+        @classmethod
+        def _only_x(cls, value: str) -> str:
+            if value != "x":
+                raise ValueError(f"cannot use {value!r}")
+            return value
+
+    class Other(BaseModel):
+        kind: Literal["other"]
+
+    app = FastAPI()
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+
+    @app.post("/api/probe/validated")
+    async def validated(
+        body: Annotated[Union[Checked, Other], Field(discriminator="kind")],
+    ) -> dict:
+        return {"ok": True}
+
+    return app
+
 
 def _probe_app() -> Any:
     """

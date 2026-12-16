@@ -24,7 +24,8 @@ Contains functions for handling validation errors and other exceptions
 in a JSON-serialization compatible format.
 """
 
-from typing import Any, List, Dict, Sequence
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
@@ -40,6 +41,41 @@ PLATFORM_API_PREFIX = "/api/"
 # Longest field path echoed in a platform validation message; extra field
 # names come from the caller.
 _MAX_FIELD_PATH_LENGTH = 64
+
+# Fixed reasons for platform validation errors, by pydantic error type.
+# Pydantic's own msg is never shown: for value_error, union_tag_invalid and
+# similar types it quotes the submitted value.
+_FIXED_REASONS: Dict[str, str] = {
+    "missing": "Required",
+    "extra_forbidden": "Not allowed",
+    "finite_number": "Must be a finite number",
+    "int_from_float": "Wrong type",
+    "string_too_short": "Too short",
+    "string_too_long": "Too long",
+    "too_short": "Too few items",
+    "too_long": "Too many items",
+    "greater_than": "Too small",
+    "greater_than_equal": "Too small",
+    "less_than": "Too large",
+    "less_than_equal": "Too large",
+}
+
+# Reasons that state a schema limit, by error type: (template, ctx key). The
+# limit comes from the route's model, never from the input, and is used only
+# when it is a plain number.
+_LIMIT_REASONS: Dict[str, Tuple[str, str]] = {
+    "string_too_short": ("At least {} characters", "min_length"),
+    "string_too_long": ("At most {} characters", "max_length"),
+    "too_short": ("At least {} items", "min_length"),
+    "too_long": ("At most {} items", "max_length"),
+    "greater_than": ("Must be greater than {}", "gt"),
+    "greater_than_equal": ("Must be at least {}", "ge"),
+    "less_than": ("Must be less than {}", "lt"),
+    "less_than_equal": ("Must be at most {}", "le"),
+}
+
+_WRONG_TYPE_REASON = "Wrong type"
+_GENERIC_REASON = "Invalid value"
 
 
 def sanitize_validation_errors(errors: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -91,6 +127,51 @@ def _field_path(loc: Sequence[Any]) -> str:
     return (".".join(parts) or "body")[:_MAX_FIELD_PATH_LENGTH]
 
 
+def _limit_text(value: Any) -> Optional[str]:
+    """
+    Render a schema limit from a validation error's ctx.
+
+    Args:
+        value: The ctx value, e.g. the max_length of a field.
+
+    Returns:
+        The number as text, or None when the value is not a finite plain number.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        if value.is_integer():
+            return str(int(value))
+    return str(value)
+
+
+def _fixed_reason(error: Dict[str, Any]) -> str:
+    """
+    Pick the gateway's fixed reason for one pydantic validation error.
+
+    Args:
+        error: One entry of RequestValidationError.errors().
+
+    Returns:
+        A reason chosen by the error type alone (plus a numeric schema limit
+        for length and bound errors); never pydantic's msg or any input.
+    """
+    error_type = str(error.get("type", ""))
+    limit = _LIMIT_REASONS.get(error_type)
+    if limit is not None:
+        ctx = error.get("ctx")
+        text = _limit_text(ctx.get(limit[1])) if isinstance(ctx, dict) else None
+        if text is not None:
+            return limit[0].format(text)
+    if error_type in _FIXED_REASONS:
+        return _FIXED_REASONS[error_type]
+    if error_type.endswith(("_type", "_parsing")):
+        return _WRONG_TYPE_REASON
+    return _GENERIC_REASON
+
+
 def _platform_validation_response(request: Request, exc: RequestValidationError) -> JSONResponse:
     """
     Answer a validation error on a platform API without echoing input.
@@ -105,7 +186,8 @@ def _platform_validation_response(request: Request, exc: RequestValidationError)
 
     Returns:
         400 {"error": "invalid_input", "message": "<field>: <reason>"} for the
-        first error, or 404 not_found when the platform is off.
+        first error, with a fixed reason per error type (_fixed_reason), or
+        404 not_found when the platform is off.
     """
     if get_active_runtime() is None:
         return JSONResponse({"error": "not_found", "message": "Not found."}, status_code=404)
@@ -120,7 +202,7 @@ def _platform_validation_response(request: Request, exc: RequestValidationError)
         message = "body: Invalid JSON"
     else:
         first = errors[0]
-        message = f"{_field_path(first.get('loc', ()))}: {first.get('msg', 'Invalid value')}"
+        message = f"{_field_path(first.get('loc', ()))}: {_fixed_reason(first)}"
     return JSONResponse({"error": "invalid_input", "message": message}, status_code=400)
 
 

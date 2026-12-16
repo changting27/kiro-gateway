@@ -289,3 +289,42 @@ class TestValidationExceptionHandlerEdgeCases:
             
             body = json.loads(response.body.decode())
             assert "Привет мир" in body["body"]
+
+
+class TestPlatformFixedReasonEdgeCases:
+    """Fixed reasons for platform validation errors (kiro.exceptions._fixed_reason)."""
+
+    @pytest.mark.parametrize(
+        "error, reason",
+        [
+            ({"type": "missing", "msg": "Field required secret-input"}, "Required"),
+            ({"type": "string_type", "msg": "Input should be a valid string"}, "Wrong type"),
+            ({"type": "bool_parsing", "msg": "unable to parse 'yes-input'"}, "Wrong type"),
+            ({"type": "value_error", "msg": "Value error, bad 'secret-input'"}, "Invalid value"),
+            ({"type": "union_tag_invalid", "msg": "tag 'secret-input'"}, "Invalid value"),
+            ({"type": "brand_new_error", "msg": "secret-input"}, "Invalid value"),
+            ({"msg": "secret-input"}, "Invalid value"),
+            ({"type": "string_too_long", "ctx": {"max_length": 64}}, "At most 64 characters"),
+            ({"type": "greater_than_equal", "ctx": {"ge": 0.0}}, "Must be at least 0"),
+            ({"type": "greater_than", "ctx": {"gt": 0.5}}, "Must be greater than 0.5"),
+            ({"type": "less_than_equal", "ctx": {"le": "secret-input"}}, "Too large"),
+            ({"type": "less_than", "ctx": {"lt": float("nan")}}, "Too large"),
+            ({"type": "too_long", "ctx": {"max_length": True}}, "Too many items"),
+            ({"type": "string_too_short", "ctx": "secret-input"}, "Too short"),
+            ({"type": "too_short"}, "Too few items"),
+        ],
+        ids=[
+            "missing", "type", "parsing", "value-error", "union-tag", "unknown", "no-type",
+            "max-length", "float-limit", "fraction-limit", "string-limit", "nan-limit",
+            "bool-limit", "ctx-not-dict", "no-ctx",
+        ],
+    )
+    def test_reason_depends_only_on_type_and_numeric_limit(self, error, reason):
+        """
+        What it does: Maps pydantic errors, including odd ctx values, to reasons.
+        Purpose: The reason never carries pydantic's msg or input; a limit appears only
+                 when it is a finite plain number.
+        """
+        from kiro.exceptions import _fixed_reason
+
+        assert _fixed_reason({**error, "input": "secret-input"}) == reason
