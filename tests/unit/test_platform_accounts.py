@@ -2180,6 +2180,30 @@ class TestStartupSweep:
         assert "0 could not be deleted" in info[0]
 
     @pytest.mark.asyncio
+    async def test_sweep_keeps_the_top_directory_of_a_nested_live_file(self, env) -> None:
+        """
+        What it does: A live gateway account whose file sits one level deeper
+        (<accounts>/<hex>/sub/data.sqlite3), next to an unreferenced hex directory.
+        Purpose: The directory under <accounts>/ that holds a live file is never
+        deleted, whatever the file's depth; the unreferenced one is.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        nested = env.gateway_db(f"{_hex_name('a')}/sub", "rt-nested")
+        with _stub_network(manager):
+            record = await registry.add_gateway_account(
+                nested, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+        (env.accounts_dir / _hex_name("b")).mkdir()
+
+        result = await registry.sweep_accounts_dir()
+
+        assert (result.directories, result.failed) == (1, 0)
+        assert nested.exists() and registry.get(record.id) is not None
+        assert not (env.accounts_dir / _hex_name("b")).exists()
+
+    @pytest.mark.asyncio
     async def test_sweep_never_follows_symlinks(self, env) -> None:
         """
         What it does: A hex-named symlink to a directory outside <data_dir>/accounts/, an

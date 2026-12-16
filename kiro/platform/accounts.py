@@ -486,7 +486,49 @@ def _sweep_temp_files(directory: str, now: float) -> Tuple[int, int]:
     return deleted, failed
 
 
-def _sweep_accounts_dir(accounts_dir: Path, live_names: Set[str], now: float) -> SweepResult:
+def _live_dir_names(accounts_dir: Path, live_paths: List[str]) -> Set[str]:
+    """
+    Names of the entries of the accounts directory that hold a live account file.
+
+    Deliberately generous: for each file, its parent directory's name (the
+    device-login layout <accounts>/<hex>/data.sqlite3) and, comparing both
+    the absolute and the resolved forms, the first path part below the
+    accounts directory, whatever the file's depth.
+
+    Args:
+        accounts_dir: <data_dir>/accounts/.
+        live_paths: db_path of every live account row.
+
+    Returns:
+        Directory names the sweep must keep.
+    """
+    roots = {accounts_dir.absolute()}
+    try:
+        roots.add(accounts_dir.resolve())
+    except (OSError, RuntimeError):
+        pass
+    names: Set[str] = set()
+    for raw in live_paths:
+        path = Path(raw)
+        names.add(path.parent.name)
+        candidates = [path.absolute()]
+        try:
+            candidates.append(path.resolve())
+        except (OSError, RuntimeError):
+            # RuntimeError: a symlink loop (Python < 3.13)
+            pass
+        for candidate in candidates:
+            for root in roots:
+                try:
+                    parts = candidate.relative_to(root).parts
+                except ValueError:
+                    continue
+                if parts:
+                    names.add(parts[0])
+    return names
+
+
+def _sweep_accounts_dir(accounts_dir: Path, live_paths: List[str], now: float) -> SweepResult:
     """
     Delete what earlier runs left in the accounts directory. Blocking: run it
     in a worker thread.
@@ -495,18 +537,20 @@ def _sweep_accounts_dir(accounts_dir: Path, live_names: Set[str], now: float) ->
     hex characters) that are real directories are considered: files,
     symlinks, junctions and other names are left alone, and nothing is
     followed out of the directory (shutil.rmtree removes links, never their
-    targets). A directory whose name is in ``live_names`` is kept, and only
-    its ``*.tmp-*`` files older than SWEEP_TEMP_MAX_AGE_SECONDS are deleted;
-    every other such directory is deleted with its contents.
+    targets). A directory that holds a live account file (_live_dir_names)
+    is kept, and only its ``*.tmp-*`` files older than
+    SWEEP_TEMP_MAX_AGE_SECONDS are deleted; every other such directory is
+    deleted with its contents.
 
     Args:
         accounts_dir: <data_dir>/accounts/.
-        live_names: Directory names that live account rows reference.
+        live_paths: db_path of every live account row.
         now: Current Unix time.
 
     Returns:
         What was deleted.
     """
+    live_names = _live_dir_names(accounts_dir, live_paths)
     try:
         info = os.lstat(accounts_dir)
     except FileNotFoundError:
@@ -1669,11 +1713,9 @@ class AccountRegistry:
         """
         # Every live row with a file protects its directory (gateway-owned or
         # not), so the sweep can never delete a pool account's database
-        live_names = {
-            Path(record.db_path).parent.name for record in self.list_records() if record.db_path
-        }
+        live_paths = [record.db_path for record in self.list_records() if record.db_path]
         result = await asyncio.to_thread(
-            _sweep_accounts_dir, self._accounts_dir, live_names, self._clock()
+            _sweep_accounts_dir, self._accounts_dir, live_paths, self._clock()
         )
         logger.info(
             f"Startup sweep of the accounts directory: deleted {result.directories} "
