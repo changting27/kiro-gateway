@@ -55,6 +55,7 @@ Made with ❤️ by [@Jwadow](https://github.com/jwadow)
 | 🔌 **OpenAI-compatible API** | Works with any OpenAI-compatible tool |
 | 🔌 **Anthropic-compatible API** | Native `/v1/messages` endpoint |
 | 🔀 **Multi-Account Support** | Intelligent failover between multiple accounts |
+| 👥 **Team Platform** | Personal keys, monthly allowances and an admin page for shared use |
 | 🌐 **VPN/Proxy Support** | HTTP/SOCKS5 proxy for restricted networks |
 | 🧠 **Extended Thinking** | Reasoning is exclusive to our project |
 | 👁️ **Vision Support** | Send images to model |
@@ -392,6 +393,99 @@ reloads kiro-cli SQLite credentials on its next refresh attempt, without a resta
 For a single account, failover doesn't work — you get the original error from Kiro API.
 
 For complete configuration examples (including per-account region settings), see [`credentials.json.example`](credentials.json.example).
+
+---
+
+## 👥 Team Platform (Advanced)
+
+The team platform lets one gateway serve several people. Each member gets a personal API key, a monthly credit allowance and a concurrency limit. An admin page manages members and Kiro accounts, and each member has a page with their own usage. It is off by default; with `PLATFORM_ENABLED=false` nothing described here changes.
+
+### How to Enable
+
+The platform requires the [Account System](#-account-system-advanced). Add to your `.env`:
+
+```env
+ACCOUNT_SYSTEM=true
+PLATFORM_ENABLED=true
+PLATFORM_ADMIN_SECRET="a-long-random-secret-of-16-characters-or-more"
+PROXY_API_KEY="your-own-gateway-password"
+# PLATFORM_DATA_DIR=""   # optional, see "Where Data Lives"
+```
+
+Start the gateway with `python main.py`. Running `uvicorn main:app` directly skips the TLS and serving checks below, so do not use it when the platform is on.
+
+Startup fails with a message when `ACCOUNT_SYSTEM` is off, when the admin secret is shorter than 16 characters or equals `PROXY_API_KEY`, or when `PROXY_API_KEY` is still the built-in default. With the platform on, `/docs`, `/redoc` and `/openapi.json` are off, and `/metrics` needs `Authorization: Bearer <PLATFORM_ADMIN_SECRET>` or an admin session.
+
+### First Sign-In
+
+1. Open `http://127.0.0.1:8000/admin` and sign in with `PLATFORM_ADMIN_SECRET`.
+2. Your existing `PROXY_API_KEY` is kept as the admin member's own API key, so current clients keep working.
+3. A member who signs in with a key gets the member pages only. The admin pages always need the admin secret.
+
+With the platform on, `credentials.json` is imported once, on the first start. After that the platform database is the source of truth: later edits to `credentials.json` are ignored, and the gateway logs an INFO line saying so. Manage accounts on the admin page. The gateway may start with no accounts so you can add the first one there; it logs a WARNING until you do.
+
+### Inviting Members
+
+On the admin page, create a member (name, monthly allowance, concurrency) and copy the invite link. The link works once and expires after 24 hours. The member opens it, sees their key (`sk-kg-...`) once, and is signed in to their usage page. The member can later reset their own key there; the admin can also revoke a member's keys, disable the member, or grant extra credits for the month.
+
+Members use their key as the API key, exactly like `PROXY_API_KEY` in the examples below. Keys are stored only as hashes, so nobody can read one back.
+
+### Adding Accounts
+
+On the admin page, add a Kiro account in one of three ways:
+
+- **Local kiro-cli database.** Give the path to a kiro-cli SQLite file on the gateway host. The admin owns this account.
+- **AWS device login.** The gateway starts an AWS device login and shows a code and a link. This needs `PLATFORM_SSO_START_URL`, `PLATFORM_SSO_REGION` and `PLATFORM_PROFILE_ARN` (all three or none):
+
+  ```env
+  PLATFORM_SSO_START_URL="https://example-org.awsapps.com/start"
+  PLATFORM_SSO_REGION="us-east-1"
+  PLATFORM_PROFILE_ARN="arn:aws:codewhisperer:us-east-1:111122223333:profile/EXAMPLE"
+  ```
+
+  Builder ID start URLs are not supported.
+- **Owner invite.** Pick a member and create an invite. The member opens the link and signs in to AWS themselves, which creates an account they own. The owner can pause or resume it and see how much others used. Account names stay hidden from owners; their page labels each account by its join date.
+
+Per account the admin can pause it, set a cap on credits other members may use per month, and allow or disallow overage. Overage is allowed by default. When it is disallowed, the account is used only while its latest usage query confirms that overage is off at Kiro. It is not used after a failed usage query or when the status is unknown. `ACCOUNT_USAGE_POLL_INTERVAL` (default `21600` seconds) bounds how quickly a change made at Kiro is noticed; lower it in `.env` for faster detection.
+
+An account whose refresh token was revoked (`invalid_grant`) is marked "re-authorization needed" and skipped. The page prompts 14 days before the stored re-authorization date. For an account the admin owns, log in again with kiro-cli and press "recheck"; accounts the gateway logged in can be re-authorized from the page.
+
+### Allowances, Limits and the Two 429s
+
+A month is the calendar month in UTC and resets on the 1st at 00:00 UTC. A request counts toward the month in which it started. Credits are what Kiro metered, including for a stream the client cancelled.
+
+A member's request can be rejected with HTTP 429 for two different reasons, plus the pool-exhausted 429 from the Account System:
+
+| 429 message | Cause | `Retry-After` |
+|-------------|-------|---------------|
+| `Monthly credit allowance used up (...)` | The member used the allowance plus any extra credits | Seconds until the next reset |
+| `Too many concurrent requests for this key (limit N)` | The member is at their concurrency limit (default `PLATFORM_DEFAULT_CONCURRENCY=3`) | `1` |
+| All accounts quota-limited or unavailable | The pool is out of accounts | Time of the earliest recovery |
+
+The gateway never changes request content; it only admits or rejects.
+
+### Serving Beyond Localhost
+
+Team mode is on when `PLATFORM_TEAM_MODE=true` or when `SERVER_HOST` is not a loopback address (the default `0.0.0.0` counts). In team mode the gateway refuses to start without one of these:
+
+- **TLS in the gateway.** Set `SSL_CERTFILE` and `SSL_KEYFILE` together, both naming existing files.
+- **A TLS reverse proxy.** Set `PLATFORM_ALLOW_PLAIN_HTTP=true`. The proxy must forward the `Host` header unchanged, otherwise browser writes fail the Origin check. Set `FORWARDED_ALLOW_IPS` to the proxy's address, for example `FORWARDED_ALLOW_IPS=203.0.113.10`. The gateway refuses `FORWARDED_ALLOW_IPS=*`, because uvicorn would then trust a client-supplied `X-Forwarded-For`. With docker-compose on a bridge network, use the bridge gateway address.
+
+To use the platform on one machine only, set `SERVER_HOST=127.0.0.1`.
+
+Debug logging writes request bodies to disk, so in team mode it is off on every start whatever `DEBUG_MODE` says (a WARNING notes that it was ignored). The admin can switch it on in Settings; that lasts until the next restart, and a red banner shows while it is on.
+
+### Where Data Lives
+
+`PLATFORM_DATA_DIR` holds `platform.db`, the daily snapshots and the accounts the gateway logged in. The default is `~/.local/state/kiro-gateway/platform`, or `%LOCALAPPDATA%\kiro-gateway\platform` when `LOCALAPPDATA` is set (Windows). A snapshot is written once a day and the newest 7 are kept (`PLATFORM_SNAPSHOT_KEEP`, `0` for none). Per-request usage rows are kept 90 days (`PLATFORM_USAGE_RETENTION_DAYS`). Back up the directory, or at least `snapshots/`, with your usual backups.
+
+### Security Notes
+
+- Member keys are stored only as hashes. A key is shown once, when it is issued or reset.
+- Tokens of accounts the gateway logged in are stored unencrypted, with `0600` permissions, under `<data_dir>/accounts/`. Protect the directory like any credentials file.
+- Invite and join tokens are redacted from logs, and tracebacks never print variable values. Logs name a member by name and the last 4 characters of the key.
+- Web sessions last 12 hours idle and 7 days at most. Writes check an Origin header and a CSRF token. Failed sign-ins are limited to 5 per IP per minute.
+- With the platform on, CORS no longer allows credentials, so a browser page on another origin cannot send the session cookie. API clients send keys in headers and are not affected.
 
 ---
 

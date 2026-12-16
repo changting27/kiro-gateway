@@ -1778,3 +1778,24 @@ class TestPlatformConfig:
         cfg = self._reload(monkeypatch, tmp_path, PLATFORM_DEFAULT_CONCURRENCY="0")
 
         assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 1
+
+
+def test_env_example_documents_platform_settings():
+    """
+    What it does: Compares the PLATFORM_*, SSL_CERTFILE and SSL_KEYFILE names
+        defined in kiro/config.py with the names mentioned in .env.example.
+    Purpose: A new platform setting cannot ship without its .env.example entry.
+    """
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    config_text = (root / "kiro" / "config.py").read_text(encoding="utf-8")
+    example_text = (root / ".env.example").read_text(encoding="utf-8")
+
+    defined = set(
+        re.findall(r"^((?:PLATFORM_[A-Z_]+|SSL_CERTFILE|SSL_KEYFILE))\s*:", config_text, re.M)
+    )
+    undocumented = sorted(name for name in defined if name not in example_text)
+
+    assert "PLATFORM_ENABLED" in defined and "SSL_CERTFILE" in defined
+    assert undocumented == []

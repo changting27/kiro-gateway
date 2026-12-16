@@ -107,6 +107,21 @@ tests/
 │   ├── test_parsers.py             # AwsEventStreamParser tests (JSON truncation diagnostics, truncation recovery integration, meteringEvent, UTF-8 chunk boundaries, reasoningContentEvent)
 │   ├── test_payload_guards.py      # Payload size guard (KIRO_MAX_PAYLOAD_BYTES, AUTO_TRIM_PAYLOAD)
 │   ├── test_reasoning_replay.py    # Reasoning replay helpers (real-signature check, extraction from thinking blocks, strip, oldest-first size cap)
+│   ├── test_platform_accounts.py               # Account registry: row sync with AccountManager, selection policy (pause, share cap, overage), owner usage
+│   ├── test_platform_allowance.py              # UTC month helpers, monthly credit ledger, concurrency limiter
+│   ├── test_platform_api_auth.py               # Key check shared by both API surfaces (malformed keys get 401, platform-off behaviour unchanged)
+│   ├── test_platform_device_auth.py            # AWS device-code client, kiro-cli database writer, device-flow manager (expiry, retries)
+│   ├── test_platform_invites.py                # One-time invite tokens (create, peek, atomic consume, concurrent redeem)
+│   ├── test_platform_members.py                # Members, hashed keys, key reset and revoke, audit log
+│   ├── test_platform_routes_admin.py           # Admin JSON API (members, accounts, usage, audit, settings)
+│   ├── test_platform_routes_member.py          # Member pages API, invite redemption, account owner join flow
+│   ├── test_platform_routes_web.py             # Sign-in and session endpoints, CSRF and Origin checks, login throttle, pages and static files
+│   ├── test_platform_sessions.py               # Web sessions, login throttle, request helpers
+│   ├── test_platform_settings.py               # PlatformSettings from config and startup validation messages
+│   ├── test_platform_store.py                  # SQLite store on a worker thread: schema, migrations, snapshots, purge
+│   ├── test_platform_team_mode.py              # Loopback detection, serving checks (TLS, proxy), debug-mode switch, daily maintenance
+│   ├── test_platform_ticket.py                 # Per-request ticket, PlatformMiddleware, admit and settle steps
+│   ├── test_platform_usage.py                  # Read-only usage queries behind the admin and member pages, usage-row purge
 │   ├── test_refusal_fallback.py    # Refusal fallback (chain parsing, payload model swap, peek-buffer loop, cleanup)
 │   ├── test_routes_anthropic.py    # Anthropic API endpoint tests (/v1/messages, truncation recovery, WebSearch, Account System failover)
 │   ├── test_routes_common.py       # Shared stream lifecycle: keepalives, disconnect outcome, non-streaming cancellation
@@ -143,9 +158,28 @@ tests/
 │   ├── test_native_reasoning_flow.py # Kiro's native reasoning reaches clients (Anthropic with Kiro's signature) and is not shown for a refused model when the fallback answers, on all surfaces/modes
 │   ├── test_kiro_cli_request_format_flow.py # generation requests match the captured kiro-cli format on all surfaces/modes
 │   ├── test_tool_result_content_flow.py # tool-result turns sent as "(tool results attached)", not "(empty placeholder)", on all surfaces/modes
-│   └── test_quota_failover_flow.py # Quota-error account failover and pool-exhausted 429 across all surfaces/modes
+│   ├── test_quota_failover_flow.py # Quota-error account failover and pool-exhausted 429 across all surfaces/modes
+│   ├── test_platform_flow.py       # Team platform: member debit, allowance and concurrency 429s, cancelled streams, on all surfaces/modes
+│   └── conftest.py                 # Shared integration fixtures (see below)
 └── README.md                        # This file
 ```
+
+## Shared Fixtures for the Team Platform and Integration Tests
+
+Test modules must never import from a `conftest` file (`from conftest import ...` or `from tests.conftest import ...`). Helpers reach tests as fixtures.
+
+`tests/conftest.py`:
+
+- `platform_runtime`: a sync fixture that builds an active `PlatformRuntime` on `tmp_path` (fictional settings from `PlatformSettings.for_tests`), turns `kiro.config.PLATFORM_ENABLED` on for the test, and deactivates and closes the runtime afterwards. Only `kiro.config.PLATFORM_ENABLED` is patched, so a `test_client` lifespan still follows `main.PLATFORM_ENABLED`.
+- `run_sync`: runs a coroutine to completion on a fresh event loop in a worker thread, so sync fixtures and tests can drive async setup without touching the test's own loop.
+- The test sandbox points `PLATFORM_DATA_DIR` at a temporary directory and protects the real platform data directories.
+
+`tests/integration/conftest.py` (applies to files in `tests/integration/` only):
+
+- `two_account_pool`: installs a real two-account `AccountManager` on the app for one test, with mocked auth.
+- `kiro_upstream`: the scripted Kiro 200 response class (event-stream chunks, optional stall).
+- `mock_kiro_transport`: installs the scripted transport for one or more upstreams.
+- `asgi_call`: an ASGI request driver; run it on the `TestClient`'s loop with `test_client.portal.call`.
 
 ## Testing Philosophy
 

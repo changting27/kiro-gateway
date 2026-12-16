@@ -343,6 +343,12 @@ Untuk contoh konfigurasi lengkap (termasuk pengaturan region per akun), lihat [`
 
 ---
 
+## 👥 Platform Tim (Lanjutan)
+
+Platform tim memungkinkan satu gateway melayani beberapa orang: setiap anggota mendapat kunci API sendiri, kuota bulanan, dan batas konkurensi, lengkap dengan halaman web admin dan halaman penggunaan. Fitur ini nonaktif secara default dan memerlukan `ACCOUNT_SYSTEM=true`. Aktifkan dengan `PLATFORM_ENABLED=true` dan `PLATFORM_ADMIN_SECRET`, lalu jalankan gateway dengan `python main.py`. Panduan lengkap (bahasa Inggris): [Team Platform](../../README.md#-team-platform-advanced).
+
+---
+
 ## 🐳 Docker Deployment
 
 > **Deployment berbasis Docker.** Lebih suka Python nativo? Lihat [Mulai Cepat](#-mulai-cepat) di atas.

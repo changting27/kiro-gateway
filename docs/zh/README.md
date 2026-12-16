@@ -54,6 +54,7 @@
 | 🔌 **兼容 OpenAI 的 API** | 与任何兼容 OpenAI 的工具配合使用 |
 | 🔌 **兼容 Anthropic 的 API** | 原生 `/v1/messages` 端点 |
 | 🔀 **多账户支持** | 多个账户之间的智能故障转移 |
+| 👥 **团队平台** | 个人密钥、每月额度和管理员页面，适合多人共用 |
 | 🌐 **VPN/代理支持** | 用于受限网络的 HTTP/SOCKS5 代理 |
 | 🧠 **扩展思维** | 推理功能是我们项目的独家特性 |
 | 👁️ **视觉支持** | 向模型发送图像 |
@@ -372,6 +373,99 @@ ACCOUNT_SESSION_TTL=21600     # 仅 balanced：会话最后一次请求后保持
 对于单个账户，故障转移不起作用 — 您会收到来自 Kiro API 的原始错误。
 
 完整的配置示例（包括每个账户的区域设置）请参见 [`credentials.json.example`](../../credentials.json.example)。
+
+---
+
+## 👥 团队平台（高级）
+
+团队平台让一个网关服务多个人。每位成员有自己的 API 密钥、每月额度和并发上限。管理员页面用来管理成员和 Kiro 账户，每位成员也有查看自己用量的页面。该功能默认关闭；`PLATFORM_ENABLED=false` 时，下面描述的内容都不会生效。
+
+### 如何启用
+
+团队平台依赖[账户系统](#-账户系统高级)。在 `.env` 中添加：
+
+```env
+ACCOUNT_SYSTEM=true
+PLATFORM_ENABLED=true
+PLATFORM_ADMIN_SECRET="至少16个字符的随机长字符串"
+PROXY_API_KEY="your-own-gateway-password"
+# PLATFORM_DATA_DIR=""   # 可选，见"数据存放位置"
+```
+
+请用 `python main.py` 启动网关。直接运行 `uvicorn main:app` 会跳过下面的 TLS 和服务检查，开启平台后不要这样启动。
+
+以下情况启动会失败并给出提示：`ACCOUNT_SYSTEM` 未开启、管理员密钥短于 16 个字符或与 `PROXY_API_KEY` 相同、`PROXY_API_KEY` 仍是内置默认值。开启平台后，`/docs`、`/redoc` 和 `/openapi.json` 会关闭，访问 `/metrics` 需要 `Authorization: Bearer <PLATFORM_ADMIN_SECRET>` 或管理员会话。
+
+### 首次登录
+
+1. 打开 `http://127.0.0.1:8000/admin`，用 `PLATFORM_ADMIN_SECRET` 登录。
+2. 您原有的 `PROXY_API_KEY` 会保留，成为管理员成员自己的 API 密钥，现有客户端无需改动。
+3. 用密钥登录的成员只能看到成员页面。管理员页面始终需要管理员密钥。
+
+开启平台后，`credentials.json` 只在第一次启动时导入一次。此后以平台数据库为准：之后对 `credentials.json` 的修改会被忽略，网关会输出一行 INFO 日志说明这一点。账户请在管理员页面管理。网关允许在没有任何账户时启动，方便您在页面上添加第一个账户；添加之前会持续输出 WARNING。
+
+### 邀请成员
+
+在管理员页面创建成员（名称、每月额度、并发数），然后复制邀请链接。链接只能使用一次，24 小时后过期。成员打开链接后，会看到自己的密钥（`sk-kg-...`），密钥只显示这一次，同时自动登录到自己的用量页面。成员之后可以在该页面重置自己的密钥；管理员也可以吊销成员的所有密钥、停用成员，或为当月追加额度。
+
+成员把自己的密钥当作 API key 使用，方式与下文示例中的 `PROXY_API_KEY` 完全相同。密钥只以哈希形式保存，任何人都无法读回。
+
+### 添加账户
+
+在管理员页面，可以用三种方式添加 Kiro 账户：
+
+- **本机 kiro-cli 数据库。** 填写网关所在主机上 kiro-cli SQLite 文件的路径。这类账户归管理员所有。
+- **AWS 设备登录。** 网关发起 AWS 设备登录，并显示验证码和链接。需要设置 `PLATFORM_SSO_START_URL`、`PLATFORM_SSO_REGION` 和 `PLATFORM_PROFILE_ARN`（三项要么全设，要么都不设）：
+
+  ```env
+  PLATFORM_SSO_START_URL="https://example-org.awsapps.com/start"
+  PLATFORM_SSO_REGION="us-east-1"
+  PLATFORM_PROFILE_ARN="arn:aws:codewhisperer:us-east-1:111122223333:profile/EXAMPLE"
+  ```
+
+  不支持 Builder ID 的起始地址。
+- **所有者邀请。** 选择一位成员并创建邀请。成员打开链接后自己登录 AWS，由此创建一个归该成员所有的账户。所有者可以暂停或恢复该账户，并查看其他人用了多少。账户名称对所有者不可见，他们的页面按加入日期标识每个账户。
+
+管理员可以对每个账户设置：暂停、限制其他成员每月可使用的额度上限，以及允许或禁止 overage。overage 默认允许。禁止后，只有最近一次用量查询确认 Kiro 端 overage 已关闭时，才会使用该账户；用量查询失败或状态未知时不会使用。`ACCOUNT_USAGE_POLL_INTERVAL`（默认 `21600` 秒）决定网关多快能发现您在 Kiro 端所做的更改；需要更快发现时，请在 `.env` 中调小它。
+
+刷新令牌已被吊销（`invalid_grant`）的账户会标记为"需要重新授权"并被跳过。页面会在存储的重新授权日期前 14 天提醒。对于管理员所有的账户，请用 kiro-cli 重新登录，然后点击"重新检查"；由网关登录的账户可以直接在页面上重新授权。
+
+### 额度、限制与两种 429
+
+一个月指 UTC 日历月，在每月 1 日 00:00 UTC 重置。请求计入它开始时所在的月份。额度按 Kiro 计量的 credits 计算，客户端中途取消的流式请求也包含在内。
+
+成员的请求可能因两个不同原因被 429 拒绝，此外还有账户系统的"账户池耗尽"429：
+
+| 429 消息 | 原因 | `Retry-After` |
+|----------|------|---------------|
+| `Monthly credit allowance used up (...)` | 成员已用完额度和追加额度 | 距下次重置的秒数 |
+| `Too many concurrent requests for this key (limit N)` | 成员达到并发上限（默认 `PLATFORM_DEFAULT_CONCURRENCY=3`） | `1` |
+| 所有账户都受配额限制或不可用 | 账户池没有可用账户 | 最早恢复的时间 |
+
+网关不会修改请求内容，只负责放行或拒绝。
+
+### 对外提供服务
+
+设置 `PLATFORM_TEAM_MODE=true`，或 `SERVER_HOST` 不是回环地址（默认的 `0.0.0.0` 也算）时，团队模式生效。团队模式下，必须满足以下之一，网关才会启动：
+
+- **由网关自己提供 TLS。** 同时设置 `SSL_CERTFILE` 和 `SSL_KEYFILE`，且都指向已存在的文件。
+- **前面有 TLS 反向代理。** 设置 `PLATFORM_ALLOW_PLAIN_HTTP=true`。代理必须原样转发 `Host` 头，否则浏览器的写操作会通不过 Origin 检查。把 `FORWARDED_ALLOW_IPS` 设为代理的地址，例如 `FORWARDED_ALLOW_IPS=203.0.113.10`。网关会拒绝 `FORWARDED_ALLOW_IPS=*`，因为这样 uvicorn 会信任客户端自己提供的 `X-Forwarded-For`。使用 docker-compose 的桥接网络时，填写桥接网关的地址。
+
+只在本机使用平台时，设置 `SERVER_HOST=127.0.0.1` 即可。
+
+调试日志会把请求体写到磁盘，所以团队模式下每次启动都是关闭的，不管 `DEBUG_MODE` 写了什么（会有一条 WARNING 说明已忽略）。管理员可以在"设置"里打开它，到下次重启为止，打开期间页面顶部会显示红色横幅。
+
+### 数据存放位置
+
+`PLATFORM_DATA_DIR` 下存放 `platform.db`、每日快照，以及由网关登录的账户。默认位置是 `~/.local/state/kiro-gateway/platform`；设置了 `LOCALAPPDATA` 时（Windows）为 `%LOCALAPPDATA%\kiro-gateway\platform`。数据库每天写一次快照，保留最近 7 份（`PLATFORM_SNAPSHOT_KEEP`，设为 `0` 则不保留）。逐请求的用量记录保留 90 天（`PLATFORM_USAGE_RETENTION_DAYS`）。请把该目录（至少 `snapshots/`）纳入日常备份。
+
+### 安全说明
+
+- 成员密钥只以哈希形式保存，只在签发或重置时显示一次。
+- 由网关登录的账户的令牌以未加密形式保存在 `<data_dir>/accounts/` 下，文件权限为 `0600`。请像对待其他凭据文件一样保护该目录。
+- 邀请和加入令牌会从日志中脱敏，异常堆栈不会打印变量值。日志中成员以名称和密钥末 4 位标识。
+- 网页会话空闲 12 小时或最长 7 天后失效。写操作会检查 Origin 头和 CSRF 令牌。登录失败每个 IP 每分钟最多 5 次。
+- 开启平台后，CORS 不再允许携带凭据，其他来源的网页无法发送会话 cookie。API 客户端通过请求头发送密钥，不受影响。
 
 ---
 

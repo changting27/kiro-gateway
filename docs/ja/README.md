@@ -343,6 +343,12 @@ ACCOUNT_SYSTEM=true
 
 ---
 
+## 👥 チームプラットフォーム（上級者向け）
+
+チームプラットフォームを使うと、1 つのゲートウェイを複数人で共有できます。メンバーごとに専用の API キー、月間クレジット枠、同時実行数の上限が割り当てられ、管理者用ページと利用状況ページも用意されます。デフォルトでは無効で、`ACCOUNT_SYSTEM=true` が必要です。`PLATFORM_ENABLED=true` と `PLATFORM_ADMIN_SECRET` を設定して有効にし、`python main.py` で起動してください。詳しい手順（英語）: [Team Platform](../../README.md#-team-platform-advanced)。
+
+---
+
 ## 🐳 Docker Deployment
 
 > **Docker ベースのデプロイ。** ネイティブ Python を希望しますか？ 上記の [クイックスタート](#-クイックスタート) を参照してください。

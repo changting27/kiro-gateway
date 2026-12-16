@@ -32,7 +32,7 @@ Kiro Gateway is a transparent proxy with minimal, purposeful modifications. It i
 # Run the server
 python main.py
 python main.py --host 127.0.0.1 --port 9000
-uvicorn main:app --host 0.0.0.0 --port 8000
+uvicorn main:app --host 0.0.0.0 --port 8000   # platform off only; with PLATFORM_ENABLED=true use `python main.py`, which runs the TLS and serving checks
 
 # Run tests
 pytest -v
@@ -83,6 +83,8 @@ New behavior must be implemented consistently across all applicable surfaces:
 - OpenAI Responses
 - Anthropic Messages
 - Streaming and non-streaming modes
+
+Request-path platform features (key checks, admission, allowances, concurrency limits, usage settling in `kiro/platform/`) follow the same six-combination test matrix: OpenAI Chat, OpenAI Responses and Anthropic Messages, each streaming and non-streaming. Start the gateway with `python main.py` when the platform is on; `uvicorn main:app` skips the TLS and serving checks.
 
 Tests must cover every applicable combination. If a feature is intentionally limited to one API or mode, document the protocol reason explicitly. Do not allow capability fragmentation between equivalent API surfaces.
 
@@ -175,6 +177,7 @@ Configuration is loaded from `.env`; `.env.example` is the public template. A de
 - `VPN_PROXY_URL`
 - `KIRO_EXTRA_CA_CERTS`
 - `ACCOUNT_SYSTEM`
+- `PLATFORM_ENABLED` (team platform; requires `ACCOUNT_SYSTEM=true`, see the `PLATFORM_*` block in `.env.example`)
 - `DEBUG_MODE`
 
 Configuration priority is CLI arguments, then environment variables, then defaults.

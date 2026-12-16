@@ -343,6 +343,12 @@ Para exemplos de configuração completos (incluindo configurações de região 
 
 ---
 
+## 👥 Plataforma de Equipe (Avançado)
+
+A plataforma de equipe permite que um único gateway atenda várias pessoas: cada membro tem sua própria chave de API, uma cota mensal e um limite de concorrência, com páginas web de administração e de uso. Ela vem desativada por padrão e exige `ACCOUNT_SYSTEM=true`. Ative-a com `PLATFORM_ENABLED=true` e `PLATFORM_ADMIN_SECRET` e inicie o gateway com `python main.py`. Guia completo (em inglês): [Team Platform](../../README.md#-team-platform-advanced).
+
+---
+
 ## 🐳 Docker Deployment
 
 > **Implantação baseada em Docker.** Prefere Python nativo? Veja [Início Rápido](#-início-rápido) acima.

@@ -100,6 +100,8 @@ kiro-gateway/
 │   ├── routes_anthropic.py    # FastAPI routes for Anthropic
 │   └── streaming_anthropic.py # Kiro → Anthropic SSE formatter
 │
+│   # (optional) kiro/platform/ - team account platform, see section 3.15
+│
 ├── tests/                     # Tests
 │   ├── conftest.py            # Pytest fixtures
 │   ├── unit/                  # Unit tests
@@ -469,6 +471,40 @@ All URLs are dynamically formed based on the region:
 *   **List Models:** `GET https://q.{region}.amazonaws.com/ListAvailableModels`
 *   **Generate Response:** `POST https://runtime.{region}.kiro.dev/` with `x-amz-target: AmazonCodeWhispererStreamingService.GenerateAssistantResponse` (path configurable via `KIRO_GENERATE_ASSISTANT_RESPONSE_PATH`; the legacy `/generateAssistantResponse` alias is rejected by some path-allow-listing proxies)
 *   **MCP tools (web_search):** `POST https://runtime.{region}.kiro.dev/mcp`
+
+### 3.15. Team Platform (`kiro/platform/`)
+
+An optional package, active only when `PLATFORM_ENABLED=true` (and `ACCOUNT_SYSTEM=true`). It adds members with personal keys, monthly credit allowances, concurrency limits, and an admin and member web UI. With the platform off, the request path behaves exactly as before. Operator guide: [README, Team Platform](../../README.md#-team-platform-advanced).
+
+| Module | Responsibility |
+|--------|----------------|
+| `settings.py`, `team_mode.py` | Settings built from `kiro.config`, startup validation, serving checks (TLS or declared reverse proxy), debug-mode control |
+| `store.py`, `periods.py`, `audit.py` | SQLite database on one worker thread, schema migrations, daily snapshots, purges; UTC month helpers; audit log |
+| `members.py`, `invites.py`, `sessions.py` | Members and hashed keys, one-time invites, web sessions, CSRF and Origin checks, login throttle |
+| `allowance.py`, `usage.py` | Monthly credit ledger and concurrency limiter; read-only usage queries |
+| `accounts.py`, `device_auth.py` | Account rows kept in step with the `AccountManager`, the selection policy, AWS device login |
+| `runtime.py`, `active.py`, `ticket.py`, `api_auth.py` | The wiring object, the process-wide active-runtime holder, the per-request ticket, the key check |
+| `routes_web.py`, `routes_admin.py`, `routes_member.py`, `web/` | Pages, admin and member JSON APIs, static files (Chinese UI strings in `strings.js`) |
+
+All state lives in `PLATFORM_DATA_DIR`. Once the first start has imported `credentials.json`, the platform database is the source of truth for accounts.
+
+#### Request-Path Seams
+
+The platform touches the existing request path in three places. Each is shared by OpenAI Chat, OpenAI Responses and Anthropic Messages, in streaming and non-streaming mode.
+
+1. **Key dependency.** The OpenAI and Anthropic key dependencies delegate to `api_auth`. With the platform off, it keeps the original `PROXY_API_KEY` comparison and error bodies. With it on, it resolves the presented key to a member (malformed keys get 401 in the surface's own error format) and records the caller for the request.
+2. **Admission.** `execute_kiro_request` in `routes_common.py` calls `PlatformRuntime.admit` before any upstream call. It takes a concurrency slot and checks the member's remaining allowance, rejecting with 429 and `Retry-After` when either fails, then binds a `RequestTicket` for the request. The credit meter that already feeds the account pool also adds the metered credits to the ticket.
+3. **Settle middleware.** `PlatformMiddleware` binds a mutable ticket holder in a `ContextVar` before the app runs and settles in a `finally`: it releases the concurrency slot, debits the metered credits (also after a client disconnect), and writes the usage row. The holder is a shared object because a value set with `ContextVar.set` inside the endpoint would not be visible to the middleware.
+
+The gateway-not-gatekeeper rule holds: these seams admit or reject a request, never edit its content.
+
+#### Selection Policy
+
+`AccountRegistry.is_eligible` is the account manager's selection hook. It runs synchronously, in memory, with the manager's lock held. An account is skipped when it has no registry record, is paused, needs re-authorization, is over its share cap for a requester who is not its owner, or has overage disallowed without a usage snapshot confirming that Kiro-side overage is off. Ordering among eligible accounts, failover and the circuit breaker remain the `AccountManager`'s.
+
+#### Serving and Startup
+
+`main.py` validates the platform settings and serving mode (`check_serving`) before uvicorn starts, which is why the platform must be started with `python main.py`; `uvicorn main:app` skips those checks. With the platform on, `/docs`, `/redoc` and `/openapi.json` are disabled, `/metrics` needs the admin secret or an admin session, CORS runs without credentials, and uvicorn honours `X-Forwarded-*` headers only when `PLATFORM_ALLOW_PLAIN_HTTP` declares a TLS proxy.
 
 ## 4. Detailed Data Flow
 

@@ -33,7 +33,8 @@ Usage:
     # With environment variables (medium priority)
     SERVER_PORT=9000 python main.py
     
-    # Using uvicorn directly (uvicorn handles its own CLI args)
+    # Using uvicorn directly (uvicorn handles its own CLI args). Do not use this
+    # with PLATFORM_ENABLED=true: it skips the TLS and serving checks.
     uvicorn main:app --host 0.0.0.0 --port 8000
 
 Priority: CLI args > Environment variables > Default values
@@ -853,7 +854,9 @@ Examples:
   python main.py -H 0.0.0.0 -p 8080       # Short form
   
   SERVER_PORT=9000 python main.py         # Via environment
-  uvicorn main:app --port 9000            # Via uvicorn directly
+  uvicorn main:app --port 9000            # Via uvicorn directly (platform off only:
+                                          # with PLATFORM_ENABLED=true it skips the
+                                          # TLS and serving checks; use python main.py)
         """
     )
     

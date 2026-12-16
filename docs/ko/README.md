@@ -343,6 +343,12 @@ ACCOUNT_SYSTEM=true
 
 ---
 
+## 👥 팀 플랫폼(고급)
+
+팀 플랫폼을 사용하면 게이트웨이 하나를 여러 사람이 함께 쓸 수 있습니다. 멤버마다 개인 API 키, 월간 크레딧 한도, 동시 요청 제한이 주어지며 관리자 페이지와 사용량 페이지도 제공됩니다. 기본값은 꺼짐이며 `ACCOUNT_SYSTEM=true`가 필요합니다. `PLATFORM_ENABLED=true`와 `PLATFORM_ADMIN_SECRET`을 설정해 켜고 `python main.py`로 실행하세요. 자세한 안내(영어): [Team Platform](../../README.md#-team-platform-advanced).
+
+---
+
 ## 🐳 Docker Deployment
 
 > **Docker 기반 배포.** 네이티브 Python을 선호하시나요? 위의 [빠른 시작](#-빠른-시작)을 참조하세요.
