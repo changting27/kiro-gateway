@@ -144,6 +144,9 @@ FINISHING_CLOSE_WAIT_SECONDS = 15.0
 # A reauth takes the account's current auth manager's lock at most this many
 # times when the pool keeps swapping the auth manager while it waits
 _REAUTH_LOCK_ATTEMPTS = 3
+# A reauth cancelled after its write (not by close()) gives up reinitializing
+# the account after this long; the next request rebuilds it instead
+_REAUTH_REINITIALIZE_TIMEOUT_SECONDS = 10.0
 
 NOT_CONFIGURED_MESSAGE = (
     "Device login is not configured: set PLATFORM_SSO_START_URL, "
@@ -903,9 +906,11 @@ class DeviceFlowManager:
             elif written:
                 logger.info(
                     f"Device flow {flow.id} ({flow.purpose}): stopped after account {record.id}'s "
-                    f"new token file was written; reinitializing the account"
+                    f"new token file was written"
                 )
-                await self._reinitialize_after_reauth(flow, record.id, record.pool_id)
+                await self._reinitialize_after_reauth(
+                    flow, record.id, record.pool_id, cancelled=True
+                )
             raise asyncio.CancelledError()
         if removed:
             self._discard_reauth_write(flow, record.id, db_path)
@@ -917,13 +922,18 @@ class DeviceFlowManager:
         # retired. Unless replace_gateway_tokens reinitializes the account or
         # the account is gone, it is reinitialized here on every exit (a
         # database error, a cancellation or an unexpected error), so the pool
-        # does not keep the retired auth manager.
+        # does not keep the retired auth manager. A cancellation bounds that
+        # (see _reinitialize_after_reauth).
         settled = False
+        stopped = False
         try:
             await self._registry.replace_gateway_tokens(
                 record.id, reauth_due_at=registration.expires_at, actor=flow.actor
             )
             settled = True
+        except asyncio.CancelledError:
+            stopped = True
+            raise
         except PlatformInputError:
             settled = True
             self._discard_reauth_write(flow, record.id, db_path)
@@ -937,7 +947,9 @@ class DeviceFlowManager:
             return
         finally:
             if not settled and self._registry.get(record.id) is not None:
-                await self._reinitialize_after_reauth(flow, record.id, record.pool_id)
+                await self._reinitialize_after_reauth(
+                    flow, record.id, record.pool_id, cancelled=stopped
+                )
         self._finish(flow, STATE_SUCCEEDED, account_id=record.id)
 
     def _current_auth_manager(self, pool_id: str) -> Optional[KiroAuthManager]:
@@ -1021,24 +1033,45 @@ class DeviceFlowManager:
         for auth_manager in retiring:
             auth_manager.retire()
 
-    async def _reinitialize_after_reauth(self, flow: DeviceFlow, account_id: int, pool_id: str) -> None:
+    async def _reinitialize_after_reauth(
+        self, flow: DeviceFlow, account_id: int, pool_id: str, *, cancelled: bool = False
+    ) -> None:
         """
         Initialize an account again from its new token file, best effort.
 
         For a reauth that replaced the file (retiring the old auth manager) but
         did not finish through replace_gateway_tokens, which would otherwise
-        reinitialize the account. Without this the pool would keep the retired
-        auth manager and every request on the account would fail. A failure is
-        logged with the exception type only, never raised.
+        reinitialize the account. The pool's next request also rebuilds a
+        retired auth manager (AccountManager._ensure_initialized), so this only
+        saves that request the wait. A failure is logged with the exception
+        type only, never raised.
+
+        Reinitializing can make network calls (a token refresh, the model
+        list), so a cancelled reauth bounds it: during close() it is skipped,
+        keeping shutdown within FINISHING_CLOSE_WAIT_SECONDS, and otherwise it
+        is given up after _REAUTH_REINITIALIZE_TIMEOUT_SECONDS.
 
         Args:
             flow: The reauth flow.
             account_id: The account's row id.
             pool_id: The account's id in the pool.
+            cancelled: True when the reauth's task was cancelled.
         """
+        if cancelled and self._closed:
+            logger.info(
+                f"Device flow {flow.id} ({flow.purpose}): stopped by shutdown; account "
+                f"{account_id} is rebuilt from its new token file on its next request"
+            )
+            return
         failed = f"Device flow {flow.id} ({flow.purpose}): account {account_id} could not be reinitialized"
+        timeout = _REAUTH_REINITIALIZE_TIMEOUT_SECONDS if cancelled else None
         try:
-            initialized = await self._registry.manager.reinitialize_account(pool_id)
+            initialized = await asyncio.wait_for(
+                self._registry.manager.reinitialize_account(pool_id), timeout
+            )
+        except asyncio.TimeoutError as e:
+            logger.warning(f"{failed} in time ({type(e).__name__}); its next request rebuilds it")
+            return
         except (OSError, sqlite3.Error) as e:
             logger.warning(f"{failed} from its new token file ({type(e).__name__})")
             return
@@ -1134,7 +1167,10 @@ class DeviceFlowManager:
 
         A flow already adding its account is waited for up to
         FINISHING_CLOSE_WAIT_SECONDS, then cancelled. Its cleanup still runs,
-        so no token directory or used invite is left without an account.
+        so no token directory or used invite is left without an account. A
+        reauth cancelled here after writing its new token file does not
+        reinitialize the account (that can take network calls); its old auth
+        manager is retired, so the next request rebuilds it.
         """
         self._closed = True
         tasks = list(self._tasks.values())

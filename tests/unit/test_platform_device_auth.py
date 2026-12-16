@@ -1831,6 +1831,7 @@ class TestDeviceFlows:
         assert isinstance(current, KiroAuthManager) and current is not early
         assert current.retired is False and current._refresh_token == f"{REFRESH_TOKEN}-2"
         assert env.network.inits == [record.pool_id]
+
     @pytest.mark.asyncio
     async def test_reauth_whose_row_update_fails_reinitializes_the_account(self, flow_env) -> None:
         """
@@ -1943,6 +1944,7 @@ class TestDeviceFlows:
         assert isinstance(current, KiroAuthManager) and current.retired is False
         assert current._refresh_token == f"{REFRESH_TOKEN}-2"
         assert env.network.inits == [record.pool_id]
+
     @pytest.mark.asyncio
     async def test_reauth_refused_after_write_deletes_the_new_file(self, flow_env) -> None:
         """
@@ -2294,6 +2296,92 @@ class TestDeviceFlows:
             assert env.account_dirs() == written and Path(record.db_path).exists()
             assert not invite_unused
 
+    @pytest.mark.parametrize("where", ["during_write", "after_write"])
+    @pytest.mark.parametrize("closing", [True, False], ids=["close", "cancel"])
+    @pytest.mark.asyncio
+    async def test_cancelling_a_reauth_after_its_write_stays_bounded(
+        self, flow_env, where, closing
+    ) -> None:
+        """
+        What it does: a reauth's poll task is cancelled once its new token file is written:
+        while the write runs (it then finishes) or while replace_gateway_tokens hangs. The
+        cancellation comes from close() (finishing wait lowered to 0.05 s) or from outside.
+        reinitialize_account hangs, as on a stalled upstream.
+        Purpose: close() returns within its finishing wait plus a small margin and skips the
+        reinitialization; an outside cancellation gives it up after the (lowered) timeout and
+        logs a WARNING with the exception type. Either way the old auth manager is retired,
+        so the next request rebuilds the account from the new file.
+        """
+        env = flow_env
+        env.fake.token_script = ["success"]
+        flows = env.flows()
+        joined = await _settle(flows, await flows.start(purpose="admin_add", actor="admin"))
+        record = env.registry.get(joined.result_account_id)
+        db_path = Path(record.db_path)
+        account = env.manager.get_account(record.pool_id)
+        old = KiroAuthManager(sqlite_db=str(db_path))
+        account.auth_manager = old
+        loop = asyncio.get_running_loop()
+        writing, release_write = threading.Event(), threading.Event()
+        updating = asyncio.Event()
+        real_replace = os.replace
+
+        def paused_replace(src: Any, dst: Any) -> None:
+            if Path(dst) == db_path and where == "during_write":
+                writing.set()
+                release_write.wait(5)
+            real_replace(src, dst)
+
+        async def hanging_update(account_id: int, **kwargs: Any) -> None:
+            updating.set()
+            await asyncio.Event().wait()
+
+        async def hanging_reinitialize(pool_id: str) -> bool:
+            await asyncio.Event().wait()
+            return True
+
+        env.fake.token_script = ["success"]
+        try:
+            with _capture_logs() as logs, \
+                    patch("kiro.platform.kiro_cli_db.os.replace", side_effect=paused_replace), \
+                    patch.object(env.registry, "replace_gateway_tokens", side_effect=hanging_update), \
+                    patch.object(env.manager, "reinitialize_account", side_effect=hanging_reinitialize) as reinit, \
+                    patch("kiro.platform.device_auth.FINISHING_CLOSE_WAIT_SECONDS", 0.05), \
+                    patch("kiro.platform.device_auth._REAUTH_REINITIALIZE_TIMEOUT_SECONDS", 0.05):
+                flow = await flows.start(purpose="reauth", actor="admin", account_id=record.id)
+                task = flows._tasks[flow.id]
+                if where == "during_write":
+                    assert await asyncio.to_thread(writing.wait, 5)
+                else:
+                    await asyncio.wait_for(updating.wait(), 5.0)
+                started = loop.time()
+                if closing:
+                    if where == "during_write":
+                        loop.call_later(0.1, release_write.set)
+                    await asyncio.wait_for(flows.close(), 2.0)
+                else:
+                    task.cancel()
+                    release_write.set()
+                    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2.0)
+                elapsed = loop.time() - started
+        finally:
+            release_write.set()
+
+        assert task.cancelled() and flow.state == "cancelled"
+        assert elapsed < 1.0
+        assert old.retired is True and account.auth_manager is old
+        warnings = [message for level, message in logs if level == "WARNING"]
+        if closing:
+            assert reinit.await_count == 0
+            assert not any("TimeoutError" in message for message in warnings)
+        else:
+            reinit.assert_awaited_once_with(record.pool_id)
+            assert any("could not be reinitialized" in m and "TimeoutError" in m for m in warnings)
+        env.network.real_auth = True
+        assert await env.manager._ensure_initialized(record.pool_id) is True
+        rebuilt = account.auth_manager
+        assert isinstance(rebuilt, KiroAuthManager) and rebuilt is not old
+        assert rebuilt._refresh_token == f"{REFRESH_TOKEN}-2"
     async def _owner_join(self, env: _FlowEnv, flows: DeviceFlowManager) -> Tuple[DeviceFlow, str]:
         """Start an owner join with a fresh member and invite; returns the flow and invite token."""
         owner = await env.member("Owner")
