@@ -1494,6 +1494,67 @@ class TestLifespanPlatform:
         assert calls == ([{"min_accounts": 0}] if platform else [{}])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("platform", [True, False], ids=["platform-on", "platform-off"])
+    async def test_startup_refreshes_usage_of_overage_disallowed_accounts(
+        self, tmp_path, monkeypatch, startup_pause, platform
+    ):
+        """
+        What it does: Ruling R39: three accounts, "a" with overage disallowed, "b" allowed,
+        "c" disallowed but failing initialization.
+        Purpose: With the platform on, after every account is initialized and before
+        serving, usage is refreshed once for "a" only (usage_query_failed is not persisted,
+        so a stale "off" snapshot must not decide eligibility after a restart). With the
+        platform off, no usage query runs at startup.
+        """
+        from dataclasses import replace
+
+        from kiro.platform.runtime import PlatformRuntime
+
+        self._patch(monkeypatch, tmp_path, platform=platform, account_system=True)
+        calls = []
+        real_attach = PlatformRuntime.attach_pool
+
+        async def attach(runtime, manager):
+            await real_attach(runtime, manager)
+            for record in runtime.registry.list_records():
+                if record.pool_id in ("a", "c"):
+                    runtime.registry._remember(replace(record, overage_allowed=False))
+
+        class Recording(_PlatformMockAccountManager):
+            def __init__(self, credentials_file, state_file):
+                super().__init__(credentials_file, state_file)
+                self._accounts = {name: MagicMock() for name in ("a", "b", "c")}
+
+            def get_credentials_entry(self, account_id):
+                return {"type": "refresh_token", "refresh_token": f"test-refresh-{account_id}-EXAMPLE"}
+
+            async def _initialize_account(self, account_id):
+                calls.append(f"initialize:{account_id}")
+                if account_id == "c":
+                    self._accounts[account_id].auth_manager = None
+                    return False
+                return True
+
+            async def refresh_usage(self, account_id):
+                calls.append(f"refresh:{account_id}")
+                return None
+
+        monkeypatch.setattr(PlatformRuntime, "attach_pool", attach)
+        with patch("main.AccountManager", Recording):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    calls.append("serving")
+
+        initialized = ["initialize:a", "initialize:b", "initialize:c"]
+        if platform:
+            assert calls == initialized + ["refresh:a", "serving"]
+        else:
+            assert calls == initialized + ["serving"]
+
+    @pytest.mark.asyncio
     async def test_maintenance_started_and_stopped(self, tmp_path, monkeypatch):
         """
         What it does: Records the maintenance and shutdown calls of a platform lifespan.

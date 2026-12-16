@@ -1425,6 +1425,58 @@ class TestOverageGuaranteeFailsClosed:
         assert account.usage_query_failed is False
         assert registry.is_eligible(account) is True
 
+    @pytest.mark.asyncio
+    async def test_startup_refresh_queries_only_initialized_disallowed_accounts(self, env) -> None:
+        """
+        What it does: Ruling R39: three accounts (overage disallowed, disallowed but not
+        initialized, allowed) each carry an old "off" snapshot loaded from state.json.
+        Purpose: refresh_disallowed_overage_usage() queries only the initialized disallowed
+        account, sequentially; a failed query sets usage_query_failed and keeps it out
+        (usage_query_failed is not persisted, so the stale snapshot alone would let it in).
+        """
+        dbs = [_kiro_db(env.tmp_path / f"rt-{n}.sqlite3", f"rt-{n}") for n in ("a", "b", "c")]
+        env.write_credentials([{"type": "sqlite", "path": str(db)} for db in dbs])
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        disallowed, uninitialized, allowed = registry.list_records()
+        with _stub_network(manager) as network:
+            network.snapshot = _snapshot(overage_enabled=False)
+            for record in (disallowed, uninitialized):
+                await registry.set_overage_allowed(record.id, False, actor="admin")
+        manager.get_account(uninitialized.pool_id).auth_manager = None
+        for record in (disallowed, uninitialized, allowed):
+            account = manager.get_account(record.pool_id)
+            account.usage_snapshot = _snapshot(overage_enabled=False)
+            account.usage_query_failed = False  # a fresh start: the flag is not persisted
+        queried: List[str] = []
+        real_refresh = manager.refresh_usage
+
+        async def recording_refresh(pool_id: str) -> Optional[UsageSnapshot]:
+            queried.append(pool_id)
+            return await real_refresh(pool_id)
+
+        with _stub_network(manager) as network, \
+                patch.object(manager, "refresh_usage", side_effect=recording_refresh):
+            network.snapshot = None  # every query fails
+            refreshed = await registry.refresh_disallowed_overage_usage()
+
+        assert refreshed == 1
+        assert queried == [disallowed.pool_id]
+        assert manager.get_account(disallowed.pool_id).usage_query_failed is True
+        assert registry.is_eligible(manager.get_account(disallowed.pool_id)) is False
+        assert registry.is_eligible(manager.get_account(allowed.pool_id)) is True
+
+    @pytest.mark.asyncio
+    async def test_startup_refresh_with_no_disallowed_account_queries_nothing(self, env) -> None:
+        """What it does: every account allows overage: no usage query runs."""
+        manager, registry, record = await _one_account(env)
+
+        with _stub_network(manager) as network:
+            refreshed = await registry.refresh_disallowed_overage_usage()
+
+        assert refreshed == 0
+        assert network.fetches == 0
+
     def test_explicit_overage_on_wins_over_failed_query_in_status(self) -> None:
         """What it does: the last snapshot says overage on and the next query failed: overage_blocked."""
         record = AccountRecord(

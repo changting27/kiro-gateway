@@ -1159,6 +1159,33 @@ class AccountRegistry:
             await self.manager.refresh_usage(record.pool_id)
         return record
 
+    async def refresh_disallowed_overage_usage(self) -> int:
+        """
+        Query usage once for every initialized account with overage disallowed (Ruling R39).
+
+        Called at startup after the accounts are initialized. ``usage_query_failed``
+        is not saved in state.json, so after a restart an old "off" snapshot
+        would otherwise keep such an account selectable until the first poll.
+        A failed query sets the flag and keeps the account out. Queries run one
+        at a time; refresh_usage holds the manager lock only around its own
+        reads and writes, never during the query.
+
+        Returns:
+            Number of accounts queried.
+        """
+        queried = 0
+        for record in self.list_records():
+            if record.overage_allowed:
+                continue
+            account = self.manager.get_account(record.pool_id)
+            if account is None or account.auth_manager is None:
+                continue
+            await self.manager.refresh_usage(record.pool_id)
+            queried += 1
+        if queried:
+            logger.info(f"Refreshed usage of {queried} account(s) with overage disallowed")
+        return queried
+
     async def mark_reauth_needed(self, pool_id: str) -> None:
         """
         Flag an account whose login was rejected (invalid_grant); it is skipped

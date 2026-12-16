@@ -634,6 +634,12 @@ async def lifespan(app: FastAPI):
             )
 
         logger.info(f"Initialized {initialized_count}/{len(all_accounts)} account(s) at startup")
+
+        # Ruling R39: usage_query_failed is not persisted, so query usage again
+        # for accounts with overage disallowed before serving; a failure keeps
+        # such an account out instead of trusting the snapshot from state.json.
+        if platform_runtime is not None and platform_runtime.registry is not None:
+            await platform_runtime.registry.refresh_disallowed_overage_usage()
     
         # Save initial state
         await app.state.account_manager._save_state()
