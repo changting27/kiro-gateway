@@ -22,8 +22,9 @@ Monthly credit ledger and per-member concurrency limits.
 Both are plain in-memory structures read and updated synchronously on the
 event loop, so a check and the update that follows it cannot interleave with
 another request. The ledger is loaded from the store at start and kept in step
-with it: the settle step writes a debit in its transaction and then applies it
-here.
+with it: the settle step first applies the debit here and releases the request's
+concurrency slot, both on the event loop, and then writes the same debit in its
+store transaction. A failed write is logged and the in-memory debit stays.
 """
 
 import sqlite3
@@ -247,7 +248,10 @@ class Ledger:
 
     def apply_debit(self, member_id: int, period: str, credits: float) -> None:
         """
-        Add used credits in memory (after the settle step wrote them).
+        Add used credits in memory.
+
+        The settle step calls this before its store write, so a request that
+        arrives while the write runs already sees the new balance.
 
         Invalid amounts (see positive_credits) are ignored.
 

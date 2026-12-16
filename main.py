@@ -1136,7 +1136,9 @@ if __name__ == "__main__":
     # Resolve final configuration with priority hierarchy
     final_host, final_port = resolve_server_config(args)
 
-    # With the platform on, refuse to serve beyond this machine without TLS
+    # With the platform on, refuse to serve beyond this machine without TLS.
+    # With the platform on or off, warn when only one of SSL_CERTFILE and
+    # SSL_KEYFILE is set (the server then runs on plain HTTP).
     validate_serving(
         final_host, platform_enabled=PLATFORM_ENABLED, certfile=SSL_CERTFILE, keyfile=SSL_KEYFILE
     )
