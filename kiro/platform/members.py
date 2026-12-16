@@ -300,18 +300,6 @@ class MemberService:
         """
         return hmac.new(self._pepper, key.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    def secret_fingerprint(self, secret: str) -> str:
-        """
-        Fingerprint a secret so a change can be detected without storing it.
-
-        Args:
-            secret: Plaintext secret (for example the admin secret).
-
-        Returns:
-            HMAC-SHA256 hex digest of the secret using the install pepper.
-        """
-        return self._hash(secret)
-
     def _index_key(self, info: KeyInfo, key_hash: str) -> None:
         """
         Make a key the member's one active key in memory.

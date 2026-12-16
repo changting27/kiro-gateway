@@ -128,7 +128,7 @@ class PlatformRuntime:
         Open the store, build the services and create the bootstrap admin.
 
         Admin web sessions are signed out when PLATFORM_ADMIN_SECRET changed
-        since the last start.
+        since the last start (checked against its scrypt fingerprint).
 
         Args:
             settings: Platform settings.
@@ -138,6 +138,9 @@ class PlatformRuntime:
 
         Returns:
             A ready runtime.
+
+        Raises:
+            RuntimeError: If this Python has no hashlib.scrypt; the store is closed.
         """
         store = PlatformStore(settings.data_dir / "platform.db")
         await store.open()
@@ -149,9 +152,7 @@ class PlatformRuntime:
             await members.ensure_bootstrap_admin(settings.proxy_api_key, MAX_CONCURRENCY)
             ledger = await Ledger.create(store, clock)
             sessions = SessionService(store, members, clock)
-            await sessions.sign_out_admins_on_secret_change(
-                members.secret_fingerprint(settings.admin_secret)
-            )
+            await sessions.sign_out_admins_on_secret_change(settings.admin_secret)
         except BaseException:
             await store.close()
             raise

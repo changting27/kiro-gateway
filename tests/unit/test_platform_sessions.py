@@ -5,10 +5,14 @@ Unit tests for kiro.platform.sessions: web sessions, the login throttle and
 the request helpers.
 """
 
+import asyncio
 import contextlib
 import dataclasses
 import hashlib
+import hmac
+import re
 import sqlite3
+import threading
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import pytest
@@ -16,9 +20,11 @@ import pytest_asyncio
 from loguru import logger
 from starlette.requests import Request
 
+from kiro.platform import sessions as sessions_module
 from kiro.platform.members import MemberService
 from kiro.platform.runtime import PlatformRuntime
 from kiro.platform.sessions import (
+    ADMIN_SECRET_FINGERPRINT_KEY,
     LOGIN_FAILURE_LIMIT,
     LOGIN_WINDOW_SECONDS,
     SESSION_ABSOLUTE_SECONDS,
@@ -29,6 +35,7 @@ from kiro.platform.sessions import (
     THROTTLE_MEMBER,
     LoginThrottle,
     SessionService,
+    admin_secret_fingerprint_matches,
     client_ip,
     is_secure_request,
     verify_admin_secret,
@@ -326,6 +333,53 @@ async def _fingerprint_row(store: PlatformStore) -> Optional[str]:
     return await store.run(read)
 
 
+# The stored admin-secret fingerprint: scrypt$n$r$p$<16-byte salt hex>$<32-byte hash hex>
+_SCRYPT_FORM = re.compile(r"^scrypt\$16384\$8\$1\$([0-9a-f]{32})\$([0-9a-f]{64})$")
+
+
+def _scrypt_guess(secret: bytes, salt: bytes) -> bytes:
+    """The scrypt hash an attacker must compute for one guess."""
+    return hashlib.scrypt(secret, salt=salt, n=2**14, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
+
+
+async def _setting(store: PlatformStore, key: str) -> Optional[str]:
+    """One settings value, or None."""
+
+    def read(conn: sqlite3.Connection) -> Optional[str]:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row[0] if row is not None else None
+
+    return await store.run(read)
+
+
+async def _set_fingerprint_row(store: PlatformStore, value: str) -> None:
+    """Store a raw admin secret fingerprint value."""
+    await store.run(
+        lambda conn: conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?)",
+            (ADMIN_SECRET_FINGERPRINT_KEY, value),
+        )
+    )
+
+
+def _spy_scrypt(monkeypatch: Any) -> List[Dict[str, Any]]:
+    """
+    Record every hashlib.scrypt call (its cost n and the calling thread's name).
+
+    Returns:
+        The list the calls are appended to.
+    """
+    calls: List[Dict[str, Any]] = []
+    real_scrypt = hashlib.scrypt
+
+    def spy(password: bytes, **kwargs: Any) -> bytes:
+        calls.append({"n": kwargs.get("n"), "thread": threading.current_thread().name})
+        return real_scrypt(password, **kwargs)
+
+    monkeypatch.setattr(hashlib, "scrypt", spy)
+    return calls
+
+
 @contextlib.contextmanager
 def _capture_logs() -> Iterator[List[str]]:
     """Capture loguru messages."""
@@ -389,7 +443,8 @@ class TestAdminSecretChange:
             assert signed_out == ["Admin secret changed; signed out 2 admin session(s)"]
             new_fingerprint = await _fingerprint_row(again.store)
             assert new_fingerprint not in (None, old_fingerprint)
-            assert again.members.secret_fingerprint(new.admin_secret) == new_fingerprint
+            assert admin_secret_fingerprint_matches(new.admin_secret, new_fingerprint)
+            assert not admin_secret_fingerprint_matches(old.admin_secret, new_fingerprint)
             for value in (old.admin_secret, new.admin_secret, old_fingerprint, new_fingerprint):
                 assert not any(value in m for m in logs)
             assert old.admin_secret not in (old_fingerprint, new_fingerprint)
@@ -417,13 +472,181 @@ class TestAdminSecretChange:
         member_raw, _ = await sessions.create(member_id=alice.id, is_admin=False)
         assert await _fingerprint_row(store) is None
 
-        ended = await sessions.sign_out_admins_on_secret_change(members.secret_fingerprint("s" * 32))
+        ended = await sessions.sign_out_admins_on_secret_change("s" * 32)
 
         assert ended == 1
         assert await sessions.resolve(admin_raw) is None
         assert await sessions.resolve(member_raw) is not None
-        assert await _fingerprint_row(store) == members.secret_fingerprint("s" * 32)
-        assert await sessions.sign_out_admins_on_secret_change(members.secret_fingerprint("s" * 32)) == 0
+        assert admin_secret_fingerprint_matches("s" * 32, await _fingerprint_row(store))
+        assert await sessions.sign_out_admins_on_secret_change("s" * 32) == 0
+
+
+    async def test_stored_fingerprint_is_salted_scrypt_not_a_fast_hash(
+        self, tmp_path, clock
+    ) -> None:
+        """
+        What it does: Starts a runtime, parses the stored fingerprint and tries to
+            reproduce it with fast hashes of the secret and with scrypt.
+        Purpose: The value has the scrypt$16384$8$1$<salt>$<hash> form; no fast
+            hash (HMAC with the install pepper, as stored before, or SHA-256 with
+            or without the salt) of the secret appears in it, so checking a guess
+            costs one scrypt call; a second install salts the same secret apart.
+        """
+        settings = PlatformSettings.for_tests(tmp_path / "one")
+        runtime = await self._start(settings, clock)
+        try:
+            stored = await _fingerprint_row(runtime.store)
+            pepper = bytes.fromhex(await _setting(runtime.store, "key_pepper"))
+        finally:
+            await runtime.close()
+        other = await self._start(PlatformSettings.for_tests(tmp_path / "two"), clock)
+        try:
+            other_stored = await _fingerprint_row(other.store)
+        finally:
+            await other.close()
+
+        match = _SCRYPT_FORM.match(stored)
+        assert match is not None, stored
+        salt, digest = bytes.fromhex(match.group(1)), bytes.fromhex(match.group(2))
+        secret = settings.admin_secret.encode("utf-8")
+        fast_forms = [
+            hmac.new(pepper, secret, hashlib.sha256).hexdigest(),
+            hashlib.sha256(secret).hexdigest(),
+            hashlib.sha256(salt + secret).hexdigest(),
+            hashlib.sha256(secret + salt).hexdigest(),
+            hmac.new(salt, secret, hashlib.sha256).hexdigest(),
+        ]
+        assert not any(form in stored for form in fast_forms)
+        assert _scrypt_guess(secret, salt) == digest
+        assert _scrypt_guess(b"wrong-guess-EXAMPLE", salt) != digest
+        assert other_stored != stored
+        assert admin_secret_fingerprint_matches(settings.admin_secret, other_stored)
+
+    async def test_old_hmac_fingerprint_counts_as_changed_once(
+        self, store, members, sessions
+    ) -> None:
+        """
+        What it does: A database from before the scrypt change stores the HMAC form
+            of the unchanged secret, with an admin and a member session.
+        Purpose: The old form counts as changed: admin sessions are signed out once,
+            member sessions kept, the scrypt form replaces it, and the next start
+            keeps a new admin session. No log line holds the secret or either value.
+        """
+        secret = "s" * 32
+        legacy = hmac.new(members._pepper, secret.encode("utf-8"), hashlib.sha256).hexdigest()
+        await _set_fingerprint_row(store, legacy)
+        admin_raw, _ = await sessions.create(member_id=None, is_admin=True)
+        alice = await _member(members)
+        member_raw, _ = await sessions.create(member_id=alice.id, is_admin=False)
+
+        with _capture_logs() as logs:
+            ended = await sessions.sign_out_admins_on_secret_change(secret)
+        stored = await _fingerprint_row(store)
+        fresh_raw, _ = await sessions.create(member_id=None, is_admin=True)
+        again = await sessions.sign_out_admins_on_secret_change(secret)
+
+        assert ended == 1
+        assert await sessions.resolve(admin_raw) is None
+        assert await sessions.resolve(member_raw) is not None
+        assert _SCRYPT_FORM.match(stored) and admin_secret_fingerprint_matches(secret, stored)
+        assert again == 0 and await sessions.resolve(fresh_raw) is not None
+        assert [m for m in logs if "signed out" in m] == [
+            "Admin secret fingerprint upgraded to scrypt; signed out 1 admin session(s)"
+        ]
+        for value in (secret, legacy, stored):
+            assert not any(value in m for m in logs)
+
+    @pytest.mark.parametrize(
+        "stored",
+        [
+            "",
+            "not-a-fingerprint",
+            "scrypt$16384$8$1$zz$zz",
+            "scrypt$16384$8$1$" + "00" * 16 + "$" + "00" * 31,
+            "scrypt$1024$8$1$" + "00" * 16 + "$" + "00" * 32,
+            "pbkdf2$16384$8$1$" + "00" * 16 + "$" + "00" * 32,
+        ],
+        ids=["empty", "garbage", "bad-hex", "short-hash", "other-cost", "other-scheme"],
+    )
+    async def test_unreadable_fingerprint_counts_as_changed_without_weak_scrypt(
+        self, store, sessions, monkeypatch, stored
+    ) -> None:
+        """
+        What it does: Stores fingerprints that are not this format (wrong length,
+            hex, cost or scheme), then checks the unchanged secret.
+        Purpose: Each counts as changed and is replaced; scrypt only ever runs with
+            the fixed cost (a stored value cannot lower n).
+        """
+        await _set_fingerprint_row(store, stored)
+        admin_raw, _ = await sessions.create(member_id=None, is_admin=True)
+        calls = _spy_scrypt(monkeypatch)
+
+        ended = await sessions.sign_out_admins_on_secret_change("s" * 32)
+
+        assert ended == 1 and await sessions.resolve(admin_raw) is None
+        assert admin_secret_fingerprint_matches("s" * 32, await _fingerprint_row(store))
+        assert calls and all(call["n"] == 2**14 for call in calls)
+
+    async def test_check_runs_once_per_start_off_the_event_loop(
+        self, tmp_path, clock, monkeypatch
+    ) -> None:
+        """
+        What it does: Starts with a new, the same, then a changed secret, counting
+            asyncio.to_thread calls and noting the thread of each scrypt call.
+        Purpose: Each start runs one fingerprint check in a worker thread, never on
+            the event loop or the store's thread; scrypt runs once per start
+            (derive, or verify) and twice when the secret changed (verify, derive).
+        """
+        settings = PlatformSettings.for_tests(tmp_path / "platform")
+        changed = dataclasses.replace(settings, admin_secret="rotated-admin-secret-EXAMPLE-9876")
+        to_thread_calls: List[str] = []
+        real_to_thread = asyncio.to_thread
+
+        async def counting_to_thread(fn: Callable[..., Any], *args: Any) -> Any:
+            to_thread_calls.append(fn.__name__)
+            return await real_to_thread(fn, *args)
+
+        monkeypatch.setattr(sessions_module.asyncio, "to_thread", counting_to_thread)
+        calls = _spy_scrypt(monkeypatch)
+        scrypt_counts: List[int] = []
+        for current in (settings, settings, changed):
+            before = len(calls)
+            runtime = await self._start(current, clock)
+            await runtime.close()
+            scrypt_counts.append(len(calls) - before)
+
+        loop_thread = threading.current_thread().name
+        assert to_thread_calls == ["_check_admin_secret"] * 3
+        assert scrypt_counts == [1, 1, 2]
+        assert all(call["thread"] != loop_thread for call in calls)
+        assert not any(call["thread"].startswith("platform-db") for call in calls)
+
+    async def test_missing_scrypt_fails_startup_without_falling_back(
+        self, tmp_path, clock, monkeypatch
+    ) -> None:
+        """
+        What it does: Starts once normally with an admin session, then starts again
+            on a Python without hashlib.scrypt.
+        Purpose: Startup fails with an error naming scrypt; nothing is written (no
+            HMAC fallback), so the stored value and the admin session are unchanged.
+        """
+        settings = PlatformSettings.for_tests(tmp_path / "platform")
+        runtime = await self._start(settings, clock)
+        admin_raw, admin_session = await runtime.sessions.create(member_id=None, is_admin=True)
+        stored = await _fingerprint_row(runtime.store)
+        await runtime.close()
+
+        with monkeypatch.context() as patch:
+            patch.delattr(hashlib, "scrypt")
+            with pytest.raises(RuntimeError, match="hashlib.scrypt"):
+                await self._start(settings, clock)
+
+        again = await self._start(settings, clock)
+        try:
+            assert await _fingerprint_row(again.store) == stored
+            assert await again.sessions.resolve(admin_raw) == admin_session
+        finally:
+            await again.close()
 
 
 class TestLoginThrottle:

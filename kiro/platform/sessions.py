@@ -29,9 +29,11 @@ The runtime comes from kiro.platform.active, so this module never imports
 kiro.platform.runtime at run time (runtime imports this module).
 """
 
+import asyncio
 import hashlib
 import hmac
 import math
+import re
 import secrets
 import sqlite3
 import time
@@ -53,8 +55,28 @@ from kiro.platform.store import PlatformStore
 if TYPE_CHECKING:
     from kiro.platform.runtime import PlatformRuntime
 
-# settings row holding MemberService.secret_fingerprint(admin secret)
+# settings row holding the scrypt fingerprint of the admin secret
 ADMIN_SECRET_FINGERPRINT_KEY = "admin_secret_fingerprint"
+# scrypt cost of the fingerprint, stored as scrypt$<n>$<r>$<p>$<salt hex>$<hash hex>.
+# A stolen platform.db or snapshot then costs one scrypt call per guessed secret.
+FINGERPRINT_SCRYPT_N = 2**14
+FINGERPRINT_SCRYPT_R = 8
+FINGERPRINT_SCRYPT_P = 1
+FINGERPRINT_SCRYPT_MAXMEM = 64 * 1024 * 1024
+FINGERPRINT_SALT_BYTES = 16
+FINGERPRINT_HASH_BYTES = 32
+# Matched with fullmatch; groups are the salt and the hash
+_FINGERPRINT_RE = re.compile(
+    "scrypt"
+    rf"\${FINGERPRINT_SCRYPT_N}\${FINGERPRINT_SCRYPT_R}\${FINGERPRINT_SCRYPT_P}"
+    rf"\$([0-9a-f]{{{2 * FINGERPRINT_SALT_BYTES}}})"
+    rf"\$([0-9a-f]{{{2 * FINGERPRINT_HASH_BYTES}}})"
+)
+# Outcomes of checking the admin secret against the stored fingerprint
+_FINGERPRINT_UNCHANGED = "unchanged"
+_FINGERPRINT_MISSING = "missing"
+_FINGERPRINT_OUTDATED = "outdated"
+_FINGERPRINT_CHANGED = "changed"
 SESSION_IDLE_SECONDS = 43200
 SESSION_ABSOLUTE_SECONDS = 604800
 SESSION_TOUCH_SECONDS = 60
@@ -327,41 +349,56 @@ class SessionService:
             logger.info(f"Ended {count} web session(s) of {who}")
         return count
 
-    async def sign_out_admins_on_secret_change(self, fingerprint: str) -> int:
+    async def sign_out_admins_on_secret_change(self, secret: str) -> int:
         """
         End every admin session when the admin secret changed since the last start.
 
-        The fingerprint of the current admin secret is kept in ``settings``
-        under ADMIN_SECRET_FINGERPRINT_KEY. When the stored value is missing
-        (a database from before this check) or differs, every admin session
-        is deleted and the new value is stored, in one transaction. Member
-        sessions are kept. Neither the secret nor its fingerprint is logged.
+        The scrypt fingerprint of the admin secret is kept in ``settings`` under
+        ADMIN_SECRET_FINGERPRINT_KEY. When the stored value is missing (a
+        database from before this check), in another format (such as the HMAC
+        form of earlier versions) or derived from another secret, every admin
+        session is deleted and a new fingerprint is stored, in one
+        transaction. Member sessions are kept. The check runs once, in a
+        worker thread. Neither the secret nor a fingerprint is logged.
 
         Args:
-            fingerprint: Fingerprint of the current admin secret
-                (MemberService.secret_fingerprint).
+            secret: The current admin secret.
 
         Returns:
             Number of admin sessions ended.
+
+        Raises:
+            RuntimeError: If this Python has no hashlib.scrypt; nothing is written.
         """
 
-        def write(conn: sqlite3.Connection) -> Tuple[bool, int]:
+        def read(conn: sqlite3.Connection) -> Optional[str]:
             row = conn.execute(
                 "SELECT value FROM settings WHERE key = ?", (ADMIN_SECRET_FINGERPRINT_KEY,)
             ).fetchone()
-            if row is not None and hmac.compare_digest(str(row[0]), fingerprint):
-                return False, 0
+            return None if row is None else str(row[0])
+
+        stored = await self._store.run(read)
+        outcome, fingerprint = await asyncio.to_thread(_check_admin_secret, secret, stored)
+        if fingerprint is None:
+            return 0
+
+        def write(conn: sqlite3.Connection) -> int:
             count = conn.execute("DELETE FROM web_sessions WHERE is_admin = 1").rowcount
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?, ?) "
                 "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 (ADMIN_SECRET_FINGERPRINT_KEY, fingerprint),
             )
-            return row is not None, count
+            return count
 
-        changed, count = await self._store.run(write)
-        if changed:
+        count = await self._store.run(write)
+        if outcome == _FINGERPRINT_CHANGED:
             logger.info(f"Admin secret changed; signed out {count} admin session(s)")
+        elif outcome == _FINGERPRINT_OUTDATED:
+            logger.info(
+                f"Admin secret fingerprint upgraded to scrypt; signed out {count} "
+                f"admin session(s)"
+            )
         elif count:
             logger.info(
                 f"No admin secret fingerprint was stored; signed out {count} admin session(s)"
@@ -511,6 +548,113 @@ class LoginThrottle:
             ValueError: If kind is not one of the throttle kinds.
         """
         self._failures.pop(self._key(ip, kind), None)
+
+
+def _scrypt(secret: str, salt: bytes) -> bytes:
+    """
+    Derive the scrypt hash of the admin secret with the fixed fingerprint cost.
+
+    Args:
+        secret: The admin secret.
+        salt: FINGERPRINT_SALT_BYTES random bytes.
+
+    Returns:
+        FINGERPRINT_HASH_BYTES bytes.
+
+    Raises:
+        RuntimeError: If this Python has no hashlib.scrypt; there is no
+            weaker fallback.
+    """
+    scrypt = getattr(hashlib, "scrypt", None)
+    if scrypt is None:
+        raise RuntimeError(
+            "This Python has no hashlib.scrypt, which the platform needs for the admin "
+            "secret fingerprint. Run the gateway on a Python built with OpenSSL 1.1 or newer."
+        )
+    return scrypt(
+        secret.encode("utf-8"),
+        salt=salt,
+        n=FINGERPRINT_SCRYPT_N,
+        r=FINGERPRINT_SCRYPT_R,
+        p=FINGERPRINT_SCRYPT_P,
+        maxmem=FINGERPRINT_SCRYPT_MAXMEM,
+        dklen=FINGERPRINT_HASH_BYTES,
+    )
+
+
+def derive_admin_secret_fingerprint(secret: str) -> str:
+    """
+    Fingerprint the admin secret with a new random salt. Slow (one scrypt call).
+
+    Args:
+        secret: The admin secret.
+
+    Returns:
+        scrypt$<n>$<r>$<p>$<salt hex>$<hash hex>.
+
+    Raises:
+        RuntimeError: If this Python has no hashlib.scrypt.
+    """
+    salt = secrets.token_bytes(FINGERPRINT_SALT_BYTES)
+    digest = _scrypt(secret, salt)
+    return (
+        f"scrypt${FINGERPRINT_SCRYPT_N}${FINGERPRINT_SCRYPT_R}${FINGERPRINT_SCRYPT_P}"
+        f"${salt.hex()}${digest.hex()}"
+    )
+
+
+def admin_secret_fingerprint_matches(secret: str, stored: Optional[str]) -> bool:
+    """
+    Check the admin secret against a stored fingerprint. Slow (one scrypt call).
+
+    Only the current format with the fixed cost is accepted, so a stored value
+    cannot choose a cheaper scrypt; anything else, including the HMAC form
+    stored by earlier versions, does not match without running scrypt.
+
+    Args:
+        secret: The admin secret.
+        stored: The stored fingerprint, or None.
+
+    Returns:
+        True when the fingerprint is in the current format and was derived
+        from this secret.
+
+    Raises:
+        RuntimeError: If this Python has no hashlib.scrypt.
+    """
+    match = _FINGERPRINT_RE.fullmatch(stored) if isinstance(stored, str) else None
+    if match is None:
+        return False
+    digest = _scrypt(secret, bytes.fromhex(match.group(1)))
+    return hmac.compare_digest(digest, bytes.fromhex(match.group(2)))
+
+
+def _check_admin_secret(secret: str, stored: Optional[str]) -> Tuple[str, Optional[str]]:
+    """
+    Compare the admin secret with the stored fingerprint and derive a new one
+    when it must be replaced. Runs in a worker thread (scrypt is slow).
+
+    Args:
+        secret: The admin secret.
+        stored: The stored fingerprint, or None.
+
+    Returns:
+        (outcome, new fingerprint): (_FINGERPRINT_UNCHANGED, None) when the
+        stored value matches; otherwise _FINGERPRINT_MISSING,
+        _FINGERPRINT_OUTDATED or _FINGERPRINT_CHANGED with a fingerprint to store.
+
+    Raises:
+        RuntimeError: If this Python has no hashlib.scrypt.
+    """
+    if stored is None:
+        outcome = _FINGERPRINT_MISSING
+    elif _FINGERPRINT_RE.fullmatch(stored) is None:
+        outcome = _FINGERPRINT_OUTDATED
+    elif admin_secret_fingerprint_matches(secret, stored):
+        return _FINGERPRINT_UNCHANGED, None
+    else:
+        outcome = _FINGERPRINT_CHANGED
+    return outcome, derive_admin_secret_fingerprint(secret)
 
 
 def verify_admin_secret(presented: Optional[str], settings: PlatformSettings) -> bool:
