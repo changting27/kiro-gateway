@@ -163,7 +163,7 @@ class SettingsBody(StrictBody):
 # --- Errors and lookups ---
 
 
-def _reject_nulls(body: BaseModel, fields: Tuple[str, ...]) -> None:
+def reject_nulls(body: BaseModel, fields: Tuple[str, ...]) -> None:
     """
     Refuse an explicit null for fields that cannot be cleared.
 
@@ -179,7 +179,7 @@ def _reject_nulls(body: BaseModel, fields: Tuple[str, ...]) -> None:
             raise PlatformApiError(400, "invalid_input", f"{name}: Must not be null")
 
 
-def _member_or_404(runtime: PlatformRuntime, member_id: int) -> Member:
+def member_or_404(runtime: PlatformRuntime, member_id: int) -> Member:
     """
     Args:
         runtime: The platform runtime.
@@ -197,7 +197,7 @@ def _member_or_404(runtime: PlatformRuntime, member_id: int) -> Member:
     return member
 
 
-def _enabled_member_or_error(runtime: PlatformRuntime, member_id: int) -> Member:
+def enabled_member_or_error(runtime: PlatformRuntime, member_id: int) -> Member:
     """
     Args:
         runtime: The platform runtime.
@@ -209,7 +209,7 @@ def _enabled_member_or_error(runtime: PlatformRuntime, member_id: int) -> Member
     Raises:
         PlatformApiError: 404 not_found, or 400 invalid_input for a disabled member.
     """
-    member = _member_or_404(runtime, member_id)
+    member = member_or_404(runtime, member_id)
     if member.disabled_at is not None:
         raise PlatformApiError(
             400, "invalid_input", "This member is disabled. Enable the member first."
@@ -447,7 +447,7 @@ def _one_account_row(
     return _account_row(runtime, registry, current, runtime.clock())
 
 
-def _invite_view(path: str, invite: CreatedInvite) -> Dict[str, Any]:
+def invite_view(path: str, invite: CreatedInvite) -> Dict[str, Any]:
     """
     Args:
         path: MEMBER_INVITE_PATH or OWNER_INVITE_PATH.
@@ -599,7 +599,7 @@ async def create_member(
         invite = await runtime.invites.create("member", member.id, actor=ADMIN_ACTOR)
     return {
         "member": await _one_member_row(runtime, member),
-        **_invite_view(MEMBER_INVITE_PATH, invite),
+        **invite_view(MEMBER_INVITE_PATH, invite),
     }
 
 
@@ -621,8 +621,8 @@ async def update_member(
     Raises:
         PlatformApiError: 404 not_found, or 400 invalid_input.
     """
-    _member_or_404(runtime, member_id)
-    _reject_nulls(body, ("name", "concurrency"))
+    member_or_404(runtime, member_id)
+    reject_nulls(body, ("name", "concurrency"))
     sent = body.model_fields_set
     with input_errors():
         member = await runtime.members.update_member(
@@ -653,7 +653,7 @@ async def add_extra_credits(
     Raises:
         PlatformApiError: 404 not_found, or 400 invalid_input.
     """
-    _member_or_404(runtime, member_id)
+    member_or_404(runtime, member_id)
     with input_errors():
         balance = await runtime.ledger.add_extra(member_id, body.credits, actor=ADMIN_ACTOR)
     return {"extra": balance.extra, "remaining": balance.remaining}
@@ -676,7 +676,7 @@ async def disable_member(
     Raises:
         PlatformApiError: 404 not_found.
     """
-    _member_or_404(runtime, member_id)
+    member_or_404(runtime, member_id)
     with input_errors():
         member = await runtime.members.set_disabled(member_id, True, actor=ADMIN_ACTOR)
     await runtime.sessions.revoke_member(member_id)
@@ -700,7 +700,7 @@ async def enable_member(
     Raises:
         PlatformApiError: 404 not_found.
     """
-    _member_or_404(runtime, member_id)
+    member_or_404(runtime, member_id)
     with input_errors():
         member = await runtime.members.set_disabled(member_id, False, actor=ADMIN_ACTOR)
     return await _one_member_row(runtime, member)
@@ -724,7 +724,7 @@ async def revoke_member_keys(
     Raises:
         PlatformApiError: 404 not_found.
     """
-    member = _member_or_404(runtime, member_id)
+    member = member_or_404(runtime, member_id)
     revoked = await runtime.members.revoke_keys(member_id, actor=ADMIN_ACTOR)
     await runtime.sessions.revoke_member(member_id)
     logger.info(f"Admin revoked {revoked} key(s) of member '{member.name}'")
@@ -749,10 +749,10 @@ async def reinvite_member(
     Raises:
         PlatformApiError: 404 not_found, or 400 invalid_input for a disabled member.
     """
-    _enabled_member_or_error(runtime, member_id)
+    enabled_member_or_error(runtime, member_id)
     with input_errors():
         invite = await runtime.invites.create("member", member_id, actor=ADMIN_ACTOR)
-    return _invite_view(MEMBER_INVITE_PATH, invite)
+    return invite_view(MEMBER_INVITE_PATH, invite)
 
 
 # --- Accounts and device logins ---
@@ -891,10 +891,10 @@ async def create_owner_invite(
             invalid_input for a disabled member.
     """
     registry_of(runtime)
-    _enabled_member_or_error(runtime, body.member_id)
+    enabled_member_or_error(runtime, body.member_id)
     with input_errors():
         invite = await runtime.invites.create("account", body.member_id, actor=ADMIN_ACTOR)
-    return _invite_view(OWNER_INVITE_PATH, invite)
+    return invite_view(OWNER_INVITE_PATH, invite)
 
 
 @router.patch("/accounts/{account_id}", dependencies=[Depends(require_admin_write)])
@@ -919,7 +919,7 @@ async def update_account(
     """
     registry = registry_of(runtime)
     record = _record_or_404(registry, account_id)
-    _reject_nulls(body, ("overage_allowed", "paused"))
+    reject_nulls(body, ("overage_allowed", "paused"))
     sent = body.model_fields_set
     with input_errors():
         if "name" in sent:
