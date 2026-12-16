@@ -368,6 +368,7 @@ export const S = {
       "inviteFor": "把这个链接发给 {name}。",
       "invalidName": "请输入名称。",
       "invalidAllowance": "每月额度要是 0 或更大的数字。",
+      "allowanceRequired": "请填写每月额度，或勾选“不限”。",
       "invalidConcurrency": "并发上限要是 1 到 64 的整数。",
       "invalidExtra": "追加额度要是大于 0 的数字。",
       "saved": "已保存。",

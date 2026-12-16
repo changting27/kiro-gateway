@@ -362,10 +362,17 @@ async function accountsSection() {
 
 // --- Members ---
 
-/** Allowance input with a "不限" checkbox; value() gives {value} or {error}. */
+/**
+ * Allowance input with a "不限" checkbox; value() gives {value} or {error}.
+ * current is the member's allowance (null for 不限), or undefined for a new
+ * member: then the field starts empty and must be filled in or 不限 ticked.
+ */
 function allowanceInputs(current) {
   const unlimited = current === null;
-  const input = el("input", { type: "number", min: 0, step: "any", inputmode: "decimal", value: unlimited ? "" : String(current), disabled: unlimited || null });
+  const input = el("input", {
+    type: "number", min: 0, step: "any", inputmode: "decimal", "aria-required": "true",
+    value: current === null || current === undefined ? "" : String(current), disabled: unlimited || null,
+  });
   const box = el("input", { type: "checkbox", checked: unlimited || null });
   box.addEventListener("change", () => {
     input.disabled = box.checked;
@@ -375,7 +382,12 @@ function allowanceInputs(current) {
     field(S.admin.members.allowanceLabel, input),
     el("label", { class: "check-row" }, box, el("span", {}, S.admin.members.unlimited)),
   ];
-  const value = () => (box.checked ? { value: null } : parseCredits(input.value));
+  const value = () => {
+    if (box.checked) return { value: null };
+    if (input.value.trim() === "") return { error: S.admin.members.allowanceRequired };
+    const parsed = parseCredits(input.value);
+    return parsed.error ? { error: S.admin.members.invalidAllowance } : parsed;
+  };
   return { nodes, value };
 }
 
@@ -385,7 +397,7 @@ function allowanceInputs(current) {
  */
 function memberFields(member, defaultConcurrency) {
   const name = el("input", { type: "text", value: member ? member.name : "", maxlength: 64, autocomplete: "off" });
-  const allowance = allowanceInputs(member ? member.allowance : null);
+  const allowance = allowanceInputs(member ? member.allowance : undefined);
   const concurrency = el("input", {
     type: "number", min: 1, max: MAX_CONCURRENCY, step: 1, inputmode: "numeric",
     value: String(member ? member.concurrency : defaultConcurrency),
@@ -394,7 +406,7 @@ function memberFields(member, defaultConcurrency) {
     const nameValue = name.value.trim();
     if (!nameValue) return { error: S.admin.members.invalidName };
     const allowanceValue = allowance.value();
-    if (allowanceValue.error) return { error: S.admin.members.invalidAllowance };
+    if (allowanceValue.error) return { error: allowanceValue.error };
     const limit = parseConcurrency(concurrency.value);
     if (limit.error) return { error: S.admin.members.invalidConcurrency };
     return { body: { name: nameValue, allowance: allowanceValue.value, concurrency: limit.value } };

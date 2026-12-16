@@ -2375,3 +2375,80 @@ console.log(JSON.stringify([before, count(), key]));
 """))
 
         assert result == [1, 1, ["sk-kg-EXAMPLE-new-key"]]
+
+    def test_new_member_allowance_starts_empty_and_is_required(self, tmp_path) -> None:
+        """
+        What it does: Opens 新建成员, submits with no allowance, then with 不限
+        ticked, then with 100 credits; also opens 修改 for an unlimited member.
+        Purpose: A new member's allowance starts empty and enabled and must be
+                 filled in or set to 不限 on purpose; editing keeps the current value.
+        """
+        result = _run_web_js(tmp_path, (
+            'import { apiCalls, navigate, settle, shellPage } from "./dom.js";\n'
+            + _PROBE_PRELUDE + """
+const main = shellPage();
+const member = { id: 3, name: "Bob", role: "member", allowance: null, used: 0, extra: 0,
+  concurrency: 5, key_last4: null, disabled: false };
+globalThis.fakeApi = (method, path, body) => {
+  if (method === "POST" && path === "/api/admin/members") {
+    return [200, { member: { ...member, name: body.name }, invite_url: "/invite/EXAMPLE" }];
+  }
+  const answers = {
+    "GET /api/session": { role: "admin", csrf_token: "c" },
+    "GET /api/admin/overview": { period: "2026-12", resets_at: 1798761600, accounts_available: 0,
+      accounts_total: 0, credits_this_month: 0, active_members: 0, debug_logging: false },
+    "GET /api/admin/settings": { team_mode: false, default_concurrency: 5 },
+    "GET /api/admin/accounts": { items: [] },
+    "GET /api/admin/members": { items: [member] },
+  };
+  const answer = answers[`${method} ${path}`];
+  return answer ? [200, answer] : [404, { error: "not_found", message: "Not found." }];
+};
+await import("./admin.js");
+await settle();
+await navigate("members");
+const inputs = (root) => root.querySelectorAll("input");
+const byType = (root, type) => inputs(root).filter((input) => input.getAttribute("type") === type);
+const posts = () => apiCalls.filter(([method, path]) => method === "POST" && path === "/api/admin/members")
+  .map(([, , body]) => body.allowance);
+const states = [];
+const open = () => {
+  button(main, "新建成员").click();
+  const dialog = document.body.querySelector("dialog");
+  byType(dialog, "text")[0].value = "Carol";
+  return dialog;
+};
+const submit = async (dialog) => { dialog.querySelector("form").fire("submit"); await settle(); };
+let dialog = open();
+const [amount] = byType(dialog, "number");
+const [unlimited] = byType(dialog, "checkbox");
+states.push([amount.value, amount.disabled, unlimited.checked, amount.getAttribute("aria-required")]);
+await submit(dialog);
+const error = dialog.querySelector(".form-error");
+states.push([error ? error.textContent : null, posts()]);
+unlimited.checked = true;
+unlimited.fire("change");
+await submit(dialog);
+states.push(posts());
+dialog.close();
+dialog = open();
+byType(dialog, "number")[0].value = "100";
+await submit(dialog);
+states.push(posts());
+dialog.close();
+main.querySelector("details").open = true;
+button(main, "修改").click();
+const [editAmount] = byType(main, "number");
+const [editUnlimited] = byType(main, "checkbox");
+states.push([editAmount.value, editAmount.disabled, editUnlimited.checked]);
+console.log(JSON.stringify(states));
+"""))
+
+        required = _strings()["admin"]["members"]["allowanceRequired"]
+        assert result == [
+            ["", False, False, "true"],
+            [required, []],
+            [None],
+            [None, 100],
+            ["", True, True],
+        ]
