@@ -9,7 +9,18 @@ import contextlib
 import math
 import sqlite3
 import time
-from typing import Any, Callable, Dict, List
+from pathlib import Path
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -30,18 +41,27 @@ from kiro.platform.ticket import (
     ticket_tracking_available,
 )
 
+if TYPE_CHECKING:
+    from kiro.platform.members import Member
+    from kiro.platform.runtime import PlatformRuntime
+
 pytestmark = pytest.mark.asyncio
+
+# ASGI callables, as the middleware tests use them
+Scope = Dict[str, Any]
+Receive = Callable[[], Awaitable[Dict[str, Any]]]
+Send = Callable[[Dict[str, Any]], Awaitable[None]]
 
 
 @contextlib.contextmanager
-def _capture_logs():
+def _capture_logs() -> Iterator[List[Tuple[str, str]]]:
     """
     Capture loguru records as (level, message) tuples.
 
     Yields:
         List receiving (level name, message) for every record at DEBUG or above.
     """
-    records = []
+    records: List[Tuple[str, str]] = []
     sink_id = logger.add(
         lambda m: records.append((m.record["level"].name, m.record["message"])), level="DEBUG"
     )
@@ -51,9 +71,20 @@ def _capture_logs():
         logger.remove(sink_id)
 
 
-async def _member_with_key(runtime, allowance=10.0, concurrency=3, name="Alice"):
+async def _member_with_key(
+    runtime: "PlatformRuntime",
+    allowance: Optional[float] = 10.0,
+    concurrency: int = 3,
+    name: str = "Alice",
+) -> Tuple["Member", int]:
     """
     Create a member with a key.
+
+    Args:
+        runtime: The runtime whose member service creates the member.
+        allowance: Monthly allowance, or None for unlimited.
+        concurrency: Concurrency limit.
+        name: Member name.
 
     Returns:
         (member, key_id).
@@ -65,8 +96,18 @@ async def _member_with_key(runtime, allowance=10.0, concurrency=3, name="Alice")
     return member, runtime.members.resolve(key).key_id
 
 
-def _ticket(member, key_id: int, **fields: Any) -> RequestTicket:
-    """Build a ticket for the current month."""
+def _ticket(member: "Member", key_id: int, **fields: Any) -> RequestTicket:
+    """
+    Build a ticket for the current month.
+
+    Args:
+        member: The ticket's member.
+        key_id: The key it authenticated with.
+        **fields: RequestTicket fields replacing the defaults.
+
+    Returns:
+        The ticket (a streaming chat request unless overridden).
+    """
     now = time.time()
     defaults: Dict[str, Any] = dict(
         member_id=member.id,
@@ -82,10 +123,20 @@ def _ticket(member, key_id: int, **fields: Any) -> RequestTicket:
     return RequestTicket(**defaults)
 
 
-async def _add_account_row(runtime, pool_id: str) -> int:
-    """Insert an accounts row and return its id."""
+async def _add_account_row(runtime: "PlatformRuntime", pool_id: str) -> int:
+    """
+    Insert an accounts row.
+
+    Args:
+        runtime: The runtime whose store to write.
+        pool_id: Pool account id of the row.
+
+    Returns:
+        The new row's id.
+    """
 
     def write(conn: sqlite3.Connection) -> int:
+        """Insert the row in the store's transaction."""
         return conn.execute(
             "INSERT INTO accounts (pool_id, source, entry_json, created_at) "
             "VALUES (?, 'admin_path', '{}', ?)",
@@ -155,7 +206,7 @@ class TestRecordTicketCredits:
             bind_ticket(ticket)
 
 
-class TestSettle:
+class TestSettleSuccess:
     """Writing a finished request's usage."""
 
     async def test_settle_writes_usage_ledger_and_key_use(
@@ -189,12 +240,12 @@ class TestSettle:
             "completed", 1.5, "rid-settle01",
         )
         assert usage[0][10] >= before
-        assert platform_rows("SELECT member_id, period, used_credits, extra_credits FROM ledger") == [
-            (member.id, ticket.period, 1.5, 0.0)
-        ]
-        assert platform_rows("SELECT account_id, period, member_id, credits FROM account_usage") == [
-            (account_row, ticket.period, member.id, 1.0)
-        ]
+        assert platform_rows(
+            "SELECT member_id, period, used_credits, extra_credits FROM ledger"
+        ) == [(member.id, ticket.period, 1.5, 0.0)]
+        assert platform_rows(
+            "SELECT account_id, period, member_id, credits FROM account_usage"
+        ) == [(account_row, ticket.period, member.id, 1.0)]
         last_used = platform_rows(f"SELECT last_used_at FROM member_keys WHERE id = {key_id}")
         assert last_used[0][0] >= before
         assert runtime.members.key_info(member.id).last_used_at == last_used[0][0]
@@ -234,24 +285,9 @@ class TestSettle:
         ]
         assert runtime.ledger.balance(member).used == 0.0
 
-    async def test_settle_twice_is_noop(self, platform_runtime, platform_rows) -> None:
-        """
-        What it does: Settles the same ticket twice.
-        Purpose: A second call writes nothing and releases no second slot.
-        """
-        runtime = platform_runtime
-        member, key_id = await _member_with_key(runtime)
-        assert runtime.limiter.try_acquire(member.id, 3)
-        assert runtime.limiter.try_acquire(member.id, 3)
-        ticket = _ticket(member, key_id, slot_held=True)
-        ticket.credits_by_account["acc-a"] = 1.0
 
-        await runtime.settle(ticket, 200, "completed")
-        await runtime.settle(ticket, 200, "completed")
-
-        assert len(platform_rows("SELECT id FROM usage")) == 1
-        assert runtime.ledger.balance(member).used == 1.0
-        assert runtime.limiter.in_flight(member.id) == 1
+class TestSettleErrors:
+    """A failed usage write never leaks the slot or forgives the credits."""
 
     async def test_settle_store_failure_still_releases_slot(
         self, platform_runtime, monkeypatch
@@ -278,6 +314,29 @@ class TestSettle:
         errors = [msg for level, msg in logs if level == "ERROR"]
         assert len(errors) == 1
         assert "Alice" in errors[0]
+
+
+class TestSettleEdgeCases:
+    """Settling twice, and requests arriving while a settle write is slow."""
+
+    async def test_settle_twice_is_noop(self, platform_runtime, platform_rows) -> None:
+        """
+        What it does: Settles the same ticket twice.
+        Purpose: A second call writes nothing and releases no second slot.
+        """
+        runtime = platform_runtime
+        member, key_id = await _member_with_key(runtime)
+        assert runtime.limiter.try_acquire(member.id, 3)
+        assert runtime.limiter.try_acquire(member.id, 3)
+        ticket = _ticket(member, key_id, slot_held=True)
+        ticket.credits_by_account["acc-a"] = 1.0
+
+        await runtime.settle(ticket, 200, "completed")
+        await runtime.settle(ticket, 200, "completed")
+
+        assert len(platform_rows("SELECT id FROM usage")) == 1
+        assert runtime.ledger.balance(member).used == 1.0
+        assert runtime.limiter.in_flight(member.id) == 1
 
     async def test_request_during_slow_settle_write_is_admitted(
         self, platform_runtime, platform_rows, monkeypatch
@@ -365,8 +424,8 @@ class TestSettle:
         assert runtime.limiter.in_flight(member.id) == 0
 
 
-class TestAdmit:
-    """Admission checks before a request reaches Kiro."""
+class TestAdmitSuccess:
+    """Admission of member requests before they reach Kiro."""
 
     async def test_admit_skips_without_member_caller(self, platform_runtime) -> None:
         """
@@ -383,24 +442,13 @@ class TestAdmit:
             ) is None
             assert current_ticket() is None
 
-    async def test_admit_without_holder_fails_closed(self, platform_runtime) -> None:
-        """
-        What it does: Admits a member request with no PlatformMiddleware holder.
-        Purpose: Ruling R8: without settle tracking a slot would leak, so reject with 503.
-        """
-        member, key_id = await _member_with_key(platform_runtime)
-        set_api_caller(ApiCaller(member=member, key_id=key_id))
-        with _capture_logs() as logs:
-            rejection = platform_runtime.admit(
-                model="m", stream=False, endpoint="/v1/chat/completions"
-            )
-        assert rejection == Rejection(503, "Platform request tracking is unavailable.", 1)
-        assert platform_runtime.limiter.in_flight(member.id) == 0
-        assert any(level == "ERROR" for level, _ in logs)
-
     @pytest.mark.parametrize(
         "endpoint, api",
-        [("/v1/chat/completions", "chat"), ("/v1/responses", "responses"), ("/v1/messages", "messages")],
+        [
+            ("/v1/chat/completions", "chat"),
+            ("/v1/responses", "responses"),
+            ("/v1/messages", "messages"),
+        ],
     )
     async def test_admit_binds_ticket(self, platform_runtime, endpoint, api) -> None:
         """
@@ -420,6 +468,39 @@ class TestAdmit:
         assert ticket.started_at >= before
         assert ticket.slot_held is True
         assert platform_runtime.limiter.in_flight(member.id) == 1
+
+    async def test_admit_uses_the_current_member_record(self, platform_runtime) -> None:
+        """
+        What it does: Raises a member's allowance after the key was resolved.
+        Purpose: Admission reads the live member, so an admin's change applies at once.
+        """
+        member, key_id = await _member_with_key(platform_runtime, allowance=1.0)
+        platform_runtime.ledger.apply_debit(member.id, period_of(time.time()), 1.0)
+        set_api_caller(ApiCaller(member=member, key_id=key_id))
+        await platform_runtime.members.update_member(
+            member.id, actor="admin", allowance_credits=50.0
+        )
+        with ticket_holder():
+            assert platform_runtime.admit(model="m", stream=False, endpoint="/v1/messages") is None
+
+
+class TestAdmitErrors:
+    """Rejected admissions: no tracking, concurrency limit, allowance used up."""
+
+    async def test_admit_without_holder_fails_closed(self, platform_runtime) -> None:
+        """
+        What it does: Admits a member request with no PlatformMiddleware holder.
+        Purpose: Ruling R8: without settle tracking a slot would leak, so reject with 503.
+        """
+        member, key_id = await _member_with_key(platform_runtime)
+        set_api_caller(ApiCaller(member=member, key_id=key_id))
+        with _capture_logs() as logs:
+            rejection = platform_runtime.admit(
+                model="m", stream=False, endpoint="/v1/chat/completions"
+            )
+        assert rejection == Rejection(503, "Platform request tracking is unavailable.", 1)
+        assert platform_runtime.limiter.in_flight(member.id) == 0
+        assert any(level == "ERROR" for level, _ in logs)
 
     async def test_admit_concurrency_rejection(self, platform_runtime) -> None:
         """
@@ -489,20 +570,6 @@ class TestAdmit:
         assert "(1234567.25/1000000.33 credits)" in rejection.message
         assert "e+" not in rejection.message
 
-    async def test_admit_uses_the_current_member_record(self, platform_runtime) -> None:
-        """
-        What it does: Raises a member's allowance after the key was resolved.
-        Purpose: Admission reads the live member, so an admin's change applies at once.
-        """
-        member, key_id = await _member_with_key(platform_runtime, allowance=1.0)
-        platform_runtime.ledger.apply_debit(member.id, period_of(time.time()), 1.0)
-        set_api_caller(ApiCaller(member=member, key_id=key_id))
-        await platform_runtime.members.update_member(
-            member.id, actor="admin", allowance_credits=50.0
-        )
-        with ticket_holder():
-            assert platform_runtime.admit(model="m", stream=False, endpoint="/v1/messages") is None
-
 
 class _StepClock:
     """
@@ -542,7 +609,7 @@ class TestAdmitClockEdgeCases:
     """admit() reads the clock once, so a month boundary cannot split its checks."""
 
     @staticmethod
-    async def _runtime(tmp_path, clock: _StepClock):
+    async def _runtime(tmp_path: Path, clock: _StepClock) -> "PlatformRuntime":
         """
         Build a runtime on tmp_path whose services share ``clock``.
 
@@ -626,23 +693,39 @@ async def _receive() -> Dict[str, Any]:
 
 
 class _Sent:
-    """Collects ASGI messages."""
+    """
+    Collects ASGI messages.
+
+    Attributes:
+        messages: Every message sent, in order.
+    """
 
     def __init__(self) -> None:
+        """Start with no messages."""
         self.messages: List[Dict[str, Any]] = []
 
     async def __call__(self, message: Dict[str, Any]) -> None:
+        """
+        Args:
+            message: An ASGI message the app sent.
+        """
         self.messages.append(message)
 
 
-async def _respond(send, status: int) -> None:
-    """Send a complete response."""
+async def _respond(send: Send, status: int) -> None:
+    """
+    Send a complete response with an empty JSON body.
+
+    Args:
+        send: The ASGI send callable.
+        status: Response status.
+    """
     await send({"type": "http.response.start", "status": status, "headers": []})
     await send({"type": "http.response.body", "body": b"{}"})
 
 
-class TestPlatformMiddleware:
-    """The middleware binds a holder and always settles."""
+class TestPlatformMiddlewareSuccess:
+    """The middleware binds a holder and settles finished requests."""
 
     async def test_passes_through_without_runtime(self) -> None:
         """
@@ -651,7 +734,8 @@ class TestPlatformMiddleware:
         """
         seen: List[bool] = []
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             seen.append(ticket_tracking_available())
             await _respond(send, 200)
 
@@ -667,7 +751,8 @@ class TestPlatformMiddleware:
         """
         seen: List[bool] = []
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             seen.append(ticket_tracking_available())
 
         await PlatformMiddleware(app)({"type": "lifespan"}, _receive, _Sent())
@@ -681,7 +766,8 @@ class TestPlatformMiddleware:
         Purpose: Nothing is settled or written.
         """
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             assert ticket_tracking_available() is True
             await _respond(send, 200)
 
@@ -699,7 +785,8 @@ class TestPlatformMiddleware:
         runtime = platform_runtime
         member, key_id = await _member_with_key(runtime)
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             set_api_caller(ApiCaller(member=member, key_id=key_id))
             assert runtime.admit(model="m", stream=True, endpoint="/v1/chat/completions") is None
             record_ticket_credits("acc-a", 1.5)
@@ -725,7 +812,8 @@ class TestPlatformMiddleware:
         runtime = platform_runtime
         member, key_id = await _member_with_key(runtime)
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             set_api_caller(ApiCaller(member=member, key_id=key_id))
             assert runtime.admit(model="m", stream=False, endpoint="/v1/messages") is None
             await _respond(send, 503)
@@ -735,6 +823,10 @@ class TestPlatformMiddleware:
             ("messages", 503, "error", "-")
         ]
 
+
+class TestPlatformMiddlewareErrors:
+    """Settle still runs when the app raises."""
+
     async def test_settles_when_app_raises(self, platform_runtime, platform_rows) -> None:
         """
         What it does: The app binds a ticket and raises.
@@ -743,7 +835,8 @@ class TestPlatformMiddleware:
         runtime = platform_runtime
         member, key_id = await _member_with_key(runtime)
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             set_api_caller(ApiCaller(member=member, key_id=key_id))
             assert runtime.admit(model="m", stream=False, endpoint="/v1/responses") is None
             record_ticket_credits("acc-a", 0.5)
@@ -757,6 +850,10 @@ class TestPlatformMiddleware:
         ]
         assert runtime.limiter.in_flight(member.id) == 0
 
+
+class TestPlatformMiddlewareEdgeCases:
+    """Cancellation and misbehaving apps cannot skip or skew settle."""
+
     async def test_settles_when_cancelled(self, platform_runtime, platform_rows) -> None:
         """
         What it does: Cancels the request task while the app is waiting.
@@ -766,7 +863,8 @@ class TestPlatformMiddleware:
         member, key_id = await _member_with_key(runtime)
         waiting = asyncio.Event()
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             set_api_caller(ApiCaller(member=member, key_id=key_id))
             assert runtime.admit(model="m", stream=True, endpoint="/v1/messages") is None
             record_ticket_credits("acc-a", 2.0)
@@ -800,7 +898,8 @@ class TestPlatformMiddleware:
         member, key_id = await _member_with_key(runtime)
         waiting = asyncio.Event()
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             set_api_caller(ApiCaller(member=member, key_id=key_id))
             assert runtime.admit(model="m", stream=True, endpoint="/v1/messages") is None
             record_ticket_credits("acc-a", 1.0)
@@ -828,7 +927,8 @@ class TestPlatformMiddleware:
         runtime = platform_runtime
         member, key_id = await _member_with_key(runtime)
 
-        async def app(scope, receive, send) -> None:
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            """The app under the middleware for this test."""
             set_api_caller(ApiCaller(member=member, key_id=key_id))
             assert runtime.admit(model="m", stream=False, endpoint="/v1/messages") is None
             await send({"type": "http.response.start", "status": 200, "headers": []})

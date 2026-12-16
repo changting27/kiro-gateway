@@ -6,7 +6,8 @@ Unit tests for kiro.platform.periods and kiro.platform.allowance.
 
 import math
 import sqlite3
-from typing import List
+from pathlib import Path
+from typing import AsyncIterator, List, Optional
 
 import pytest
 import pytest_asyncio
@@ -49,8 +50,16 @@ class _Clock:
 
 
 @pytest_asyncio.fixture
-async def store(tmp_path):
-    """An open store on tmp_path, closed after the test."""
+async def store(tmp_path: Path) -> AsyncIterator[PlatformStore]:
+    """
+    An open store on tmp_path, closed after the test.
+
+    Args:
+        tmp_path: The test's directory.
+
+    Yields:
+        The open store.
+    """
     opened = PlatformStore(tmp_path / "data" / "platform.db")
     await opened.open()
     yield opened
@@ -63,8 +72,20 @@ def clock() -> _Clock:
     return _Clock(NOV_15)
 
 
-async def _member(store: PlatformStore, allowance, name: str = "Alice") -> Member:
-    """Create a member in the store."""
+async def _member(
+    store: PlatformStore, allowance: Optional[float], name: str = "Alice"
+) -> Member:
+    """
+    Create a member in the store.
+
+    Args:
+        store: Open store.
+        allowance: Monthly allowance, or None for unlimited.
+        name: Member name.
+
+    Returns:
+        The new member (concurrency 3).
+    """
     service = await MemberService.create(store)
     return await service.create_member(
         name, allowance_credits=allowance, concurrency=3, actor="admin"
@@ -349,6 +370,7 @@ class TestLedgerErrors:
         member = await _member(store, 10.0)
 
         def write(conn: sqlite3.Connection) -> None:
+            """Debit two invalid amounts and one valid amount in one transaction."""
             record_debit(conn, member.id, "2026-11", math.nan)
             record_debit(conn, member.id, "2026-11", -1.0)
             record_debit(conn, member.id, "2026-11", 2.0)
