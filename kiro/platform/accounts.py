@@ -26,6 +26,7 @@ manager's lock without touching the database. Writes go through the store
 first and update memory after the commit.
 """
 
+import asyncio
 import datetime
 import json
 import math
@@ -35,6 +36,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
+import httpx
 from loguru import logger
 
 from kiro.account_manager import (
@@ -45,6 +47,7 @@ from kiro.account_manager import (
     DuplicateAccountError,
     _has_auth_kv_table,
     _identity_key_for_path,
+    _usage_poll_account_pause,
 )
 from kiro.auth import SQLITE_REGISTRATION_KEYS
 from kiro.platform.audit import record_audit
@@ -55,6 +58,10 @@ from kiro.platform.ticket import current_ticket
 
 # The owner's page prompts for re-authorization this long before reauth_due_at
 REAUTH_PROMPT_SECONDS = 14 * 86400
+
+# Errors from refresh_usage that the startup refresh treats as a failed query
+# (refresh_usage itself maps getUsageLimits failures to UsageLimitsError)
+_STARTUP_USAGE_ERRORS = (httpx.HTTPError, ValueError, RuntimeError)
 
 # Account statuses, in the priority order account_status() checks them
 STATUS_PAUSED = "paused"
@@ -1167,8 +1174,11 @@ class AccountRegistry:
         is not saved in state.json, so after a restart an old "off" snapshot
         would otherwise keep such an account selectable until the first poll.
         A failed query sets the flag and keeps the account out. Queries run one
-        at a time; refresh_usage holds the manager lock only around its own
-        reads and writes, never during the query.
+        at a time with the usage poller's random pause between two of them;
+        refresh_usage holds the manager lock only around its own reads and
+        writes, never during the query. An httpx, ValueError or RuntimeError
+        escaping refresh_usage counts as a failed query (WARNING) instead of
+        stopping startup.
 
         Returns:
             Number of accounts queried.
@@ -1180,8 +1190,17 @@ class AccountRegistry:
             account = self.manager.get_account(record.pool_id)
             if account is None or account.auth_manager is None:
                 continue
-            await self.manager.refresh_usage(record.pool_id)
+            if queried:
+                await asyncio.sleep(_usage_poll_account_pause())
             queried += 1
+            try:
+                await self.manager.refresh_usage(record.pool_id)
+            except _STARTUP_USAGE_ERRORS as exc:
+                logger.warning(
+                    f"Usage query failed for account {record.pool_id} at startup "
+                    f"({type(exc).__name__}); it stays out while overage is disallowed"
+                )
+                await self.manager.mark_usage_query_failed(record.pool_id)
         if queried:
             logger.info(f"Refreshed usage of {queried} account(s) with overage disallowed")
         return queried

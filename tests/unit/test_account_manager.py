@@ -4427,6 +4427,26 @@ class TestRuntimeAccountChanges:
             assert await manager.refresh_usage("acc0") is None
 
     @pytest.mark.asyncio
+    async def test_mark_usage_query_failed_sets_the_flag_under_the_lock(self, tmp_path):
+        """
+        What it does: Marks one account's usage query as failed, then an unknown id.
+        Purpose: The flag is set as a failed poll sets it (snapshot kept, under the
+        lock); an unknown account is ignored without raising.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        account = manager._accounts["acc0"]
+        snapshot = _future_snapshot(10, 1000)
+        account.usage_snapshot = snapshot
+
+        await manager.mark_usage_query_failed("acc0")
+        await manager.mark_usage_query_failed("missing")
+
+        assert account.usage_query_failed is True
+        assert account.usage_snapshot is snapshot
+        assert manager._accounts["acc1"].usage_query_failed is False
+        assert manager._lock.locked() is False
+
+    @pytest.mark.asyncio
     async def test_reinitialize_account_runs_initialize_again(self, tmp_path):
         """
         What it does: Reinitializes an initialized account with failures.

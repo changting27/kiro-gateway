@@ -910,6 +910,21 @@ class AccountManager:
             self._apply_poll_result(account, snapshot, time.time())
         return snapshot
 
+    async def mark_usage_query_failed(self, account_id: str) -> None:
+        """
+        Record that a usage query for an account failed outside refresh_usage().
+
+        Sets usage_query_failed under the lock, as a failed poll does; the
+        snapshot is kept. Unknown accounts are ignored.
+
+        Args:
+            account_id: Account ID
+        """
+        async with self._lock:
+            account = self._accounts.get(account_id)
+            if account is not None:
+                account.usage_query_failed = True
+
     async def reinitialize_account(self, account_id: str) -> bool:
         """
         Drop an account's auth, model cache and resolver and initialize it again.
