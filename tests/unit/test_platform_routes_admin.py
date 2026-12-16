@@ -11,6 +11,7 @@ to a scripted fake OIDC ``post``, so no test makes a network call.
 """
 
 import asyncio
+import contextlib
 import functools
 import json
 import sqlite3
@@ -483,16 +484,20 @@ def _route_dependencies(router: Any) -> Dict[Tuple[str, str], Tuple[Any, ...]]:
     return table
 
 
-def _member_client(app: Any, runtime: Any, run_sync: Any) -> Tuple[TestClient, str]:
+@contextlib.contextmanager
+def _member_client(app: Any, runtime: Any, run_sync: Any) -> Iterator[Tuple[TestClient, str]]:
     """
-    A separate browser signed in with a member key.
+    A separate browser signed in with a member key, closed on exit.
+
+    The client is never entered, so the app's lifespan does not run a second
+    time; each of its requests runs on a portal of its own.
 
     Args:
         app: The ASGI app.
         runtime: The platform runtime.
         run_sync: The run_in_thread helper.
 
-    Returns:
+    Yields:
         (client, the member session's CSRF token).
     """
 
@@ -503,10 +508,10 @@ def _member_client(app: Any, runtime: Any, run_sync: Any) -> Tuple[TestClient, s
         return await runtime.members.issue_key(member.id, actor="admin")
 
     key = run_sync(make())
-    client = TestClient(app)
-    response = client.post("/api/login/member", json={"key": key})
-    assert response.status_code == 200, response.text
-    return client, response.json()["csrf_token"]
+    with contextlib.closing(TestClient(app)) as client:
+        response = client.post("/api/login/member", json={"key": key})
+        assert response.status_code == 200, response.text
+        yield client, response.json()["csrf_token"]
 
 
 class TestAdminAccessErrors:
@@ -521,13 +526,12 @@ class TestAdminAccessErrors:
         (writes with that session's own CSRF token).
         Purpose: 401 login_required, then 403 admin_only, before the body is read.
         """
-        anonymous = TestClient(clean_app)
-        member, csrf = _member_client(clean_app, platform_runtime, run_sync)
-
-        no_cookie = anonymous.request(method, f"/api/admin{path}", json={})
-        as_member = member.request(
-            method, f"/api/admin{path}", json={}, headers={CSRF_HEADER: csrf}
-        )
+        with contextlib.closing(TestClient(clean_app)) as anonymous, \
+                _member_client(clean_app, platform_runtime, run_sync) as (member, csrf):
+            no_cookie = anonymous.request(method, f"/api/admin{path}", json={})
+            as_member = member.request(
+                method, f"/api/admin{path}", json={}, headers={CSRF_HEADER: csrf}
+            )
 
         _assert_error(no_cookie, 401, "login_required")
         _assert_error(as_member, 403, "admin_only")
@@ -726,19 +730,20 @@ class TestMembersSuccess:
         does not bring the session back.
         """
         env = admin_session
-        browser, _ = _member_client(clean_app, env.runtime, env.run_sync)
-        member = next(m for m in env.runtime.members.list_members() if m.name == "Mallory")
-        assert browser.get("/api/session").status_code == 200
+        with _member_client(clean_app, env.runtime, env.run_sync) as (browser, _):
+            member = next(m for m in env.runtime.members.list_members() if m.name == "Mallory")
+            assert browser.get("/api/session").status_code == 200
 
-        disabled = env.send("POST", f"/members/{member.id}/disable")
-        session_after = browser.get("/api/session")
-        enabled = env.send("POST", f"/members/{member.id}/enable")
+            disabled = env.send("POST", f"/members/{member.id}/disable")
+            session_after = browser.get("/api/session")
+            enabled = env.send("POST", f"/members/{member.id}/enable")
+            session_enabled = browser.get("/api/session")
 
         assert disabled.status_code == 200, disabled.text
         assert disabled.json()["disabled"] is True
         _assert_error(session_after, 401, "login_required")
         assert enabled.json()["disabled"] is False
-        _assert_error(browser.get("/api/session"), 401, "login_required")
+        _assert_error(session_enabled, 401, "login_required")
         assert env.audit_actions()[-2:] == ["member.disable", "member.enable"]
 
     def test_revoke_keys_and_reinvite(self, admin_session, clean_app) -> None:
@@ -750,14 +755,14 @@ class TestMembersSuccess:
         new /invite/ link that issues a new key.
         """
         env = admin_session
-        browser, _ = _member_client(clean_app, env.runtime, env.run_sync)
-        member = next(m for m in env.runtime.members.list_members() if m.name == "Mallory")
-        key = env.run_sync(env.runtime.members.issue_key(member.id, actor="admin"))
+        with _member_client(clean_app, env.runtime, env.run_sync) as (browser, _):
+            member = next(m for m in env.runtime.members.list_members() if m.name == "Mallory")
+            key = env.run_sync(env.runtime.members.issue_key(member.id, actor="admin"))
 
-        first = env.send("POST", f"/members/{member.id}/revoke-keys")
-        session_after = browser.get("/api/session")
-        second = env.send("POST", f"/members/{member.id}/revoke-keys")
-        invite = env.send("POST", f"/members/{member.id}/invite")
+            first = env.send("POST", f"/members/{member.id}/revoke-keys")
+            session_after = browser.get("/api/session")
+            second = env.send("POST", f"/members/{member.id}/revoke-keys")
+            invite = env.send("POST", f"/members/{member.id}/invite")
 
         assert first.json() == {"revoked": 1}
         assert second.json() == {"revoked": 0}
