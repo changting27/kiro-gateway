@@ -21,7 +21,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -1308,6 +1308,64 @@ class TestInvites:
         assert f"Refused a token lookup from {OTHER_IP}" in "\n".join(lookup_lines)
         assert "Refused a login" not in "\n".join(lookup_lines)
         assert f"Refused a login from {OTHER_IP}" in "\n".join(login_lines)
+
+    def _session_count(self, env: "_Env") -> int:
+        """Number of web session rows."""
+        return env.run_sync(env.runtime.store.run(
+            lambda conn: conn.execute("SELECT COUNT(*) FROM web_sessions").fetchone()[0]
+        ))
+
+    def test_session_store_failure_consumes_nothing(self, env) -> None:
+        """
+        What it does: Redeems Bob's invite while creating the web session fails.
+        Purpose: The session comes first, so its failure leaves the invite unused and
+                 issues no key (no shown-once key is lost); a retry then succeeds.
+        """
+        bob, _ = env.member("Bob")
+        env.run_sync(env.runtime.members.revoke_keys(bob.id, actor="admin"))
+        token = env.invite("member", bob.id)
+        browser = env.browser()
+        failure = sqlite3.OperationalError("disk I/O error (test)")
+
+        with patch.object(env.runtime.sessions, "create", side_effect=failure):
+            with pytest.raises(sqlite3.OperationalError):
+                browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+
+        assert env.runtime.members.key_info(bob.id) is None
+        assert browser.get(f"/api/invite/{token}").json()["valid"] is True
+        retry = browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+        assert retry.status_code == 200, retry.text
+        assert env.runtime.members.key_info(bob.id) is not None
+
+    @pytest.mark.parametrize("outcome", ["refused", "raised"])
+    def test_redeem_failure_after_the_session_revokes_it(self, env, outcome) -> None:
+        """
+        What it does: Redeems Bob's invite while the consume step returns None (the
+                      invite was used meanwhile) or raises a store error.
+        Purpose: The session made for the redeem is revoked, no cookie is set, and no
+                 key is issued; a refused redeem is 410 invite_invalid.
+        """
+        bob, _ = env.member("Bob")
+        env.run_sync(env.runtime.members.revoke_keys(bob.id, actor="admin"))
+        token = env.invite("member", bob.id)
+        browser = env.browser()
+        before = self._session_count(env)
+        effect: Any = None if outcome == "refused" else sqlite3.OperationalError("locked (test)")
+        consume = AsyncMock(return_value=None, side_effect=effect)
+
+        with patch("kiro.platform.routes_member.redeem_member_invite", consume):
+            if outcome == "refused":
+                response = browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+                _assert_error(response, 410, "invite_invalid")
+                assert "set-cookie" not in response.headers
+            else:
+                with pytest.raises(sqlite3.OperationalError):
+                    browser.send("POST", f"/api/invite/{token}/redeem", csrf=False)
+
+        consume.assert_awaited_once()
+        assert self._session_count(env) == before
+        assert env.runtime.members.key_info(bob.id) is None
+        _assert_error(browser.get("/api/session"), 401, "login_required")
 
     def test_account_invite_is_not_a_member_invite(self, env) -> None:
         """

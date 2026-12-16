@@ -337,6 +337,20 @@ class SessionService:
 
         await self._store.run(write)
 
+    async def revoke_session(self, session: WebSession) -> None:
+        """
+        End one session by its record, e.g. one whose cookie was never sent.
+
+        Args:
+            session: The session to end.
+        """
+        id_hash = session.id_hash
+
+        def write(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM web_sessions WHERE id_hash = ?", (id_hash,))
+
+        await self._store.run(write)
+
     async def revoke_member(self, member_id: int) -> int:
         """
         End every session of one member.

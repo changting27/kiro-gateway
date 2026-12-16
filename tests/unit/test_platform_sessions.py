@@ -288,6 +288,21 @@ class TestSessionService:
         assert await sessions.resolve(raw) is None
         assert await sessions.resolve(raw_ghost) is None
 
+    async def test_revoke_session_ends_only_that_session(self, sessions, members) -> None:
+        """
+        What it does: Ends one of a member's two sessions by its record, then ends it again.
+        Purpose: Only that session stops resolving; ending it twice is a no-op.
+        """
+        alice = await _member(members, "Alice")
+        a1, first = await sessions.create(member_id=alice.id, is_admin=False)
+        a2, _ = await sessions.create(member_id=alice.id, is_admin=False)
+
+        await sessions.revoke_session(first)
+        await sessions.revoke_session(first)
+
+        assert await sessions.resolve(a1) is None
+        assert await sessions.resolve(a2) is not None
+
     async def test_revoke_and_revoke_member(self, sessions, members) -> None:
         """
         What it does: Revokes one session, then all of a member's sessions.

@@ -718,6 +718,12 @@ async def redeem_invite(
     as that member (decision 4). The invite is consumed and the key issued in
     one transaction, so a token redeems at most once.
 
+    The session (for the member peek found) is created before that
+    transaction, so a session-store failure consumes nothing, and once the
+    key exists nothing can fail before it is returned. When the redeem then
+    fails (the invite was used or its member disabled meanwhile, or the
+    store raised), that session is revoked; its cookie is never sent.
+
     Args:
         token: Invite token from the link (never logged).
         request: The request.
@@ -734,19 +740,27 @@ async def redeem_invite(
     """
     ip, counted_at = _count_token_lookup(runtime, request)
     invite = await runtime.invites.peek(token, "member")
-    result = await redeem_member_invite(runtime.invites, runtime.members, token)
+    invited = runtime.members.get(invite.target_member_id) if invite is not None else None
+    problem = _invite_problem("member", invite, invited)
+    if invite is None or invited is None or problem is not None:
+        logger.warning(f"Refused to redeem {problem} from {ip}")
+        raise _invite_invalid()
+    session = await start_session(request, response, runtime, member_id=invited.id, is_admin=False)
+    result: Optional[Tuple[Member, str]] = None
+    try:
+        result = await redeem_member_invite(runtime.invites, runtime.members, token)
+    finally:
+        if result is None:
+            await runtime.sessions.revoke_session(session)
     if result is None:
-        invited = runtime.members.get(invite.target_member_id) if invite is not None else None
-        problem = _invite_problem("member", invite, invited)
         logger.warning(
-            f"Refused to redeem {problem or 'an unknown, used or expired member invite'} from {ip}"
+            f"Refused to redeem invite {invite.id} from {ip}: "
+            "it was used, or its member disabled, after the lookup"
         )
         raise _invite_invalid()
     runtime.throttle.forget_failure(ip, THROTTLE_MEMBER, counted_at)
     member, key = result
-    session = await start_session(request, response, runtime, member_id=member.id, is_admin=False)
-    invite_label = f"invite {invite.id}" if invite is not None else "an invite"
-    logger.info(f"Member '{member.name}' redeemed {invite_label} from {ip}")
+    logger.info(f"Member '{member.name}' redeemed invite {invite.id} from {ip}")
     return {"key": key, "member": member_view(member), "csrf_token": session.csrf_token}
 
 
