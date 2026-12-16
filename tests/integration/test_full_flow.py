@@ -7,6 +7,8 @@ Checks interaction of all system components.
 
 import pytest
 import json
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch, MagicMock
 from datetime import datetime, timezone, timedelta
 
@@ -286,20 +288,25 @@ class TestModelsEndpointIntegration:
 
         Each model's ``created`` field is stamped from ``time.time()`` when the
         response is built (kiro.models_openai.OpenAIModel), so two requests on
-        either side of a second boundary differed there and the test flaked. The
-        clock that field reads is pinned, so the whole lists still have to match.
+        either side of a second boundary differed there and the test flaked. Only
+        the ``time`` name inside kiro.models_openai is replaced, by a clock pinned
+        to a real reading taken first; the rest of the request path keeps the real
+        clock. The whole lists still have to match.
         """
-        frozen_now = 1797000000.5
+        real_time = time.time
+        frozen_now = int(real_time()) + 0.5
+        models_clock = SimpleNamespace(time=lambda: frozen_now)
         print("First models request...")
-        with patch("kiro.models_openai.time.time", return_value=frozen_now):
+        with patch("kiro.models_openai.time", models_clock):
             response1 = test_client.get(
                 "/v1/models",
                 headers={"Authorization": f"Bearer {valid_proxy_api_key}"}
             )
+            assert time.time is real_time  # the process clock was not patched
         assert response1.status_code == 200
 
         print("Second models request...")
-        with patch("kiro.models_openai.time.time", return_value=frozen_now):
+        with patch("kiro.models_openai.time", models_clock):
             response2 = test_client.get(
                 "/v1/models",
                 headers={"Authorization": f"Bearer {valid_proxy_api_key}"}
