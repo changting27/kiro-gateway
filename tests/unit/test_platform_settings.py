@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from kiro.config import DEFAULT_PROXY_API_KEY
-from kiro.platform.settings import PlatformSettings, validate_platform_settings
+from kiro.platform.settings import PlatformSettings, host_name, validate_platform_settings
 
 
 def _errors(tmp_path: Path, *, account_system: bool = True, **overrides) -> list:
@@ -264,3 +264,87 @@ class TestValidatePlatformSettings:
         settings = PlatformSettings.from_config()
 
         assert (settings.default_concurrency, settings.requested_default_concurrency) == (64, 200)
+
+
+class TestHostName:
+    """host_name(): a Host header value or configured host reduced to its name."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("localhost", "localhost"),
+            ("LocalHost:8000", "localhost"),
+            ("127.0.0.1:8000", "127.0.0.1"),
+            ("Gateway.Example.COM", "gateway.example.com"),
+            ("gateway.example.com:443", "gateway.example.com"),
+            ("[::1]", "[::1]"),
+            ("[::1]:8000", "[::1]"),
+            ("[0:0::1]:8000", "[::1]"),
+            ("::1", "[::1]"),
+            ("[2001:DB8::1]", "[2001:db8::1]"),
+            (" gateway.example.com ", "gateway.example.com"),
+        ],
+    )
+    def test_names_are_lowercased_without_port(self, value: str, expected: str) -> None:
+        """
+        What it does: Reduces names, IPv4 and IPv6 literals with and without ports.
+        Purpose: Case and port never matter; an IPv6 literal compares in canonical form.
+        """
+        assert host_name(value) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "", ":8000", "https://gateway.example.com", "gateway.example.com/admin",
+            "gateway.example.com:", "gateway.example.com:https", "a:b:c:zz", "[::1",
+            "[::1]x", "[::1]:", "[::1]:port", "[not-ipv6]", "gateway.example.com.",
+            "-gateway.example.com", "user@gateway.example.com", "gate way.example.com",
+        ],
+    )
+    def test_malformed_values_are_none(self, value: str) -> None:
+        """
+        What it does: Reduces values that are not a host name with an optional port.
+        Purpose: None, so a malformed Host never matches and a malformed setting is reported.
+        """
+        assert host_name(value) is None
+
+
+class TestAllowedHostsSetting:
+    """PLATFORM_ALLOWED_HOSTS in kiro.config, PlatformSettings and the startup check."""
+
+    def test_from_config_reads_the_list(self, monkeypatch, tmp_path) -> None:
+        """
+        What it does: Patches kiro.config.PLATFORM_ALLOWED_HOSTS, then calls from_config.
+        Purpose: The entries reach PlatformSettings as a tuple, as set; the default is empty.
+        """
+        import kiro.config as config
+
+        monkeypatch.setattr(config, "PLATFORM_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setattr(config, "PLATFORM_ALLOWED_HOSTS", ["gw.example.com", "[::1]:8000"])
+
+        settings = PlatformSettings.from_config()
+
+        assert settings.allowed_hosts == ("gw.example.com", "[::1]:8000")
+        assert PlatformSettings.for_tests(tmp_path).allowed_hosts == ()
+
+    def test_valid_entries_are_accepted(self, tmp_path) -> None:
+        """
+        What it does: Validates names, a port, an IPv4 and an IPv6 entry.
+        Purpose: No error.
+        """
+        hosts = ("gw.example.com", "GW2.example.com:8443", "192.0.2.10", "[2001:db8::1]", "::1")
+
+        assert _errors(tmp_path, allowed_hosts=hosts) == []
+
+    def test_each_malformed_entry_is_reported(self, tmp_path) -> None:
+        """
+        What it does: Validates a URL, a path and a valid entry together.
+        Purpose: One error per malformed entry, naming the setting; the valid one is not named.
+        """
+        errors = _errors(
+            tmp_path, allowed_hosts=("https://gw.example.com", "gw.example.com/x", "ok.example")
+        )
+
+        assert len(errors) == 2
+        assert all(e.startswith("PLATFORM_ALLOWED_HOSTS: ") for e in errors)
+        assert not any("ok.example" in e for e in errors)

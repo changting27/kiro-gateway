@@ -1802,6 +1802,46 @@ class TestLifespanPlatform:
         assert control.team_mode is expected
         assert control.current() == ("off" if expected else "all")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("host", "team_mode", "configured", "expected"),
+        [
+            ("127.0.0.1", False, [], set()),
+            ("127.0.0.2", False, ["gw.example.com"], {"127.0.0.2"}),
+            ("0.0.0.0", False, ["GW.example.com:443"], {"gw.example.com"}),
+            ("127.0.0.1", True, [], None),
+        ],
+        ids=["loopback", "loopback-ignores-list", "team-mode-list", "team-mode-empty"],
+    )
+    async def test_runtime_gets_the_host_allow_list(
+        self, tmp_path, monkeypatch, host, team_mode, configured, expected
+    ):
+        """
+        What it does: Starts the platform with different bind hosts, team modes and
+        PLATFORM_ALLOWED_HOSTS values.
+        Purpose: The runtime's allowed_hosts is team_mode.allowed_hosts(settings,
+        SERVER_HOST, team mode): loopback names plus a loopback bind address outside
+        team mode (0.0.0.0 is team mode by itself), the configured list plus loopback
+        names in team mode, and None (no Host check) in team mode with an empty list.
+        """
+        import kiro.config
+        from kiro.platform.active import get_active_runtime
+
+        self._patch(monkeypatch, tmp_path, platform=True, account_system=True)
+        monkeypatch.setattr("main.SERVER_HOST", host)
+        monkeypatch.setattr(kiro.config, "PLATFORM_TEAM_MODE", team_mode)
+        monkeypatch.setattr(kiro.config, "PLATFORM_ALLOWED_HOSTS", configured)
+        with patch("main.AccountManager", _PlatformMockAccountManager):
+            with patch("main.httpx.AsyncClient") as mock_client_class:
+                mock_client_class.return_value = AsyncMock()
+                from main import lifespan, app
+
+                async with lifespan(app):
+                    runtime = get_active_runtime()
+
+        loopback = {"localhost", "127.0.0.1", "[::1]"}
+        assert runtime.allowed_hosts == (loopback | expected if expected is not None else None)
+
 
 # =============================================================================
 # Test Class: Docs, OpenAPI schema and CORS with the platform on and off

@@ -607,6 +607,172 @@ class TestSecurityHeaders:
         assert app_headers == [(b"cache-control", b"max-age=60"), (b"content-type", b"text/css")]
 
 
+_LOOPBACK_ALLOWED = frozenset({"localhost", "127.0.0.1", "[::1]"})
+
+
+class TestHostAllowList:
+    """PlatformMiddleware's Host check on web UI paths and /metrics (DNS rebinding)."""
+
+    @staticmethod
+    def _get(client: TestClient, path: str, host: str, **kwargs: Any) -> Any:
+        """GET a path with an explicit Host header."""
+        headers = {"Host": host, **kwargs.pop("headers", {})}
+        return client.get(path, headers=headers, **kwargs)
+
+    @pytest.mark.parametrize(
+        "path", ["/api/session", "/admin", "/login", "/invite/tok-EXAMPLE", "/static/app.css",
+                 "/metrics", "/api/login/admin"],
+    )
+    def test_dns_rebinding_request_is_refused(
+        self, test_client, platform_runtime, monkeypatch, path
+    ) -> None:
+        """
+        What it does: On a loopback deployment, sends UI and /metrics requests whose Host is
+                      a hostile domain that resolved to the gateway (DNS rebinding).
+        Purpose: 421 bad_host in the platform error shape, with the security headers on UI
+                 paths; the request never reaches the route.
+        """
+        monkeypatch.setattr(platform_runtime, "allowed_hosts", _LOOPBACK_ALLOWED)
+
+        with _capture_logs() as records:
+            response = self._get(test_client, path, "attacker.example")
+
+        _assert_error(response, 421, "bad_host")
+        assert "set-cookie" not in response.headers
+        assert ("content-security-policy" in response.headers) is (path != "/metrics")
+        assert any("attacker.example" in m and level == "WARNING" for level, m in records)
+
+    def test_rebinding_cannot_use_a_session_or_reach_its_lookup(
+        self, test_client, platform_runtime, monkeypatch
+    ) -> None:
+        """
+        What it does: Signs in as the admin on localhost, then replays the cookie with a
+                      hostile Host; session lookup is watched.
+        Purpose: 421 before any session lookup, so a rebinding page can neither read nor
+                 use the signed-in session.
+        """
+        from unittest.mock import patch
+
+        monkeypatch.setattr(platform_runtime, "allowed_hosts", _LOOPBACK_ALLOWED)
+        test_client.headers["Host"] = "localhost"
+        login = _admin_login(test_client, platform_runtime)
+        assert login.status_code == 200, login.text
+
+        with patch.object(
+            platform_runtime.sessions, "resolve", wraps=platform_runtime.sessions.resolve
+        ) as resolve:
+            refused = self._get(test_client, "/api/session", "attacker.example:8000")
+            allowed = self._get(test_client, "/api/session", "localhost:8000")
+
+        _assert_error(refused, 421, "bad_host")
+        assert allowed.status_code == 200
+        assert resolve.call_count == 1
+
+    @pytest.mark.parametrize(
+        "host",
+        ["localhost", "LOCALHOST:8000", "127.0.0.1", "127.0.0.1:8000", "[::1]", "[::1]:8000",
+         "Gw.Example.com", "gw.example.com:443"],
+    )
+    def test_allowed_names_pass_with_any_case_and_port(
+        self, test_client, platform_runtime, monkeypatch, host
+    ) -> None:
+        """
+        What it does: Sends /api/session with loopback names, IPv6 and a configured name,
+                      in mixed case and with ports.
+        Purpose: The hostname is compared without its port and case-insensitively.
+        """
+        monkeypatch.setattr(
+            platform_runtime, "allowed_hosts", _LOOPBACK_ALLOWED | {"gw.example.com"}
+        )
+
+        response = self._get(test_client, "/api/session", host)
+
+        _assert_error(response, 401, "login_required")
+
+    @pytest.mark.parametrize(
+        "host", ["127.0.0.2", "[::2]:8000", "localhost.attacker.example", "gw.example.com.evil",
+                 "", "gw.example.com:notaport", "[::1"],
+    )
+    def test_other_and_malformed_hosts_are_refused(
+        self, test_client, platform_runtime, monkeypatch, host
+    ) -> None:
+        """
+        What it does: Sends /api/session with lookalike, other loopback, empty and
+                      malformed Host values.
+        Purpose: Only exact allowed names pass; everything else is 421.
+        """
+        monkeypatch.setattr(
+            platform_runtime, "allowed_hosts", _LOOPBACK_ALLOWED | {"gw.example.com"}
+        )
+
+        _assert_error(self._get(test_client, "/api/session", host), 421, "bad_host")
+
+    @pytest.mark.parametrize("path", ["/v1/models", "/health", "/memberz", "/"])
+    def test_api_and_health_are_never_checked(
+        self, test_client, platform_runtime, monkeypatch, path
+    ) -> None:
+        """
+        What it does: Sends /v1/models, /health and other non-UI paths with a hostile Host.
+        Purpose: No 421: API clients and health checks keep working under any Host.
+        """
+        monkeypatch.setattr(platform_runtime, "allowed_hosts", _LOOPBACK_ALLOWED)
+        key = platform_runtime.settings.proxy_api_key
+
+        response = self._get(
+            test_client, path, "attacker.example", headers={"Authorization": f"Bearer {key}"}
+        )
+
+        assert response.status_code != 421, response.text
+
+    def test_check_off_when_allowed_hosts_is_none(self, test_client, platform_runtime) -> None:
+        """
+        What it does: Sends a UI request with a hostile Host while allowed_hosts is None
+                      (team mode with PLATFORM_ALLOWED_HOSTS empty).
+        Purpose: No Host check: the route answers as usual.
+        """
+        assert platform_runtime.allowed_hosts is None
+
+        _assert_error(self._get(test_client, "/api/session", "attacker.example"), 401,
+                      "login_required")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "headers",
+        [[], [(b"host", b"localhost"), (b"host", b"attacker.example")]],
+        ids=["missing", "repeated"],
+    )
+    async def test_missing_or_repeated_host_is_refused(
+        self, platform_runtime, monkeypatch, headers
+    ) -> None:
+        """
+        What it does: Runs PlatformMiddleware on a UI request with no Host header and with
+                      two Host headers.
+        Purpose: 421 without calling the app; one header must name an allowed host.
+        """
+        from kiro.platform.ticket import PlatformMiddleware
+
+        monkeypatch.setattr(platform_runtime, "allowed_hosts", _LOOPBACK_ALLOWED)
+        called: List[str] = []
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            called.append(scope["path"])
+
+        async def receive() -> dict:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        sent: List[dict] = []
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        scope = {"type": "http", "method": "GET", "path": "/admin", "headers": headers}
+        await PlatformMiddleware(app)(scope, receive, send)
+
+        assert called == []
+        assert sent[0]["status"] == 421
+        assert json.loads(sent[1]["body"])["error"] == "bad_host"
+
+
 class TestErrorShape:
     """Every platform API error is {"error", "message"}."""
 

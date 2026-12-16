@@ -27,7 +27,10 @@ from kiro.platform.runtime import (
 from kiro.platform.settings import PlatformSettings
 from kiro.platform.store import PlatformStoreError
 from kiro.platform.team_mode import (
+    LOOPBACK_HOST_NAMES,
+    NO_ALLOWED_HOSTS_MESSAGE,
     DebugModeControl,
+    allowed_hosts,
     check_serving,
     effective_debug_mode,
     is_loopback_host,
@@ -118,6 +121,79 @@ class TestLoopbackHost:
         assert team_mode_active(proxied, "127.0.0.1") is True
         assert team_mode_active(proxied, "localhost") is True
         assert team_mode_active(proxied, "0.0.0.0") is True
+
+
+class TestAllowedHosts:
+    """allowed_hosts(): the Host allow-list of the web UI and /metrics."""
+
+    @pytest.mark.parametrize(
+        ("host", "extra"),
+        [
+            ("127.0.0.1", set()),
+            ("localhost", set()),
+            ("::1", set()),
+            ("127.0.0.2", {"127.0.0.2"}),
+            ("LOCALHOST", set()),
+            ("0.0.0.0", set()),
+            ("::", set()),
+        ],
+    )
+    def test_outside_team_mode_loopback_names_and_bind_address(
+        self, settings: PlatformSettings, host: str, extra: set
+    ) -> None:
+        """
+        What it does: Builds the list outside team mode for loopback and wildcard binds,
+                      with PLATFORM_ALLOWED_HOSTS set.
+        Purpose: localhost, 127.0.0.1 and [::1] plus the bind address (never a wildcard);
+                 the configured list applies only in team mode; nothing is logged.
+        """
+        configured = PlatformSettings.for_tests(
+            settings.data_dir, allowed_hosts=("gw.example.com",)
+        )
+        messages, sink_id = _capture("WARNING")
+        try:
+            result = allowed_hosts(configured, host, False)
+        finally:
+            logger.remove(sink_id)
+
+        assert result == LOOPBACK_HOST_NAMES | extra
+        assert LOOPBACK_HOST_NAMES == {"localhost", "127.0.0.1", "[::1]"}
+        assert messages == []
+
+    def test_team_mode_uses_the_configured_list(self, settings: PlatformSettings) -> None:
+        """
+        What it does: Builds the list in team mode with mixed-case names, a port and IPv6.
+        Purpose: The configured names (normalized) plus the loopback names; the bind
+                 address is not added.
+        """
+        configured = PlatformSettings.for_tests(
+            settings.data_dir, allowed_hosts=("GW.example.com:443", "2001:db8::1", "192.0.2.10")
+        )
+
+        result = allowed_hosts(configured, "0.0.0.0", True)
+
+        assert result == LOOPBACK_HOST_NAMES | {"gw.example.com", "[2001:db8::1]", "192.0.2.10"}
+
+    @pytest.mark.parametrize("entries", [(), ("https://bad.example/",)], ids=["empty", "unusable"])
+    def test_team_mode_without_a_usable_list_turns_the_check_off(
+        self, settings: PlatformSettings, entries: tuple
+    ) -> None:
+        """
+        What it does: Builds the list in team mode with no entries (or only unusable ones,
+                      which startup validation rejects first).
+        Purpose: None (no Host check), with one WARNING recommending PLATFORM_ALLOWED_HOSTS.
+        """
+        configured = PlatformSettings.for_tests(settings.data_dir, allowed_hosts=entries)
+        messages, sink_id = _capture("WARNING")
+        try:
+            result = allowed_hosts(configured, "192.0.2.10", True)
+        finally:
+            logger.remove(sink_id)
+
+        assert result is None
+        assert len(messages) == 1
+        assert NO_ALLOWED_HOSTS_MESSAGE in messages[0] and "WARNING" in messages[0]
+        assert "PLATFORM_ALLOWED_HOSTS" in NO_ALLOWED_HOSTS_MESSAGE
 
 
 # =============================================================================

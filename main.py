@@ -109,7 +109,7 @@ from kiro.platform.sessions import (
     require_metrics_access,
 )
 from kiro.platform.settings import PlatformSettings, validate_platform_settings
-from kiro.platform.team_mode import check_serving, team_mode_active
+from kiro.platform.team_mode import allowed_hosts, check_serving, team_mode_active
 from kiro.platform.ticket import PlatformMiddleware
 from kiro.routes_openai import router as openai_router
 from kiro.routes_anthropic import router as anthropic_router
@@ -403,9 +403,13 @@ async def _start_platform_runtime() -> Optional[PlatformRuntime]:
         for message in platform_errors:
             logger.error(f"Platform configuration: {message}")
         raise RuntimeError("Platform configuration is invalid")
-    # A non-loopback bind address implies team mode: debug logging starts off
+    # A non-loopback bind address implies team mode: debug logging starts off,
+    # and the web UI's Host allow-list comes from PLATFORM_ALLOWED_HOSTS
+    team_mode = team_mode_active(platform_settings, SERVER_HOST)
     return await start_platform(
-        platform_settings, team_mode=team_mode_active(platform_settings, SERVER_HOST)
+        platform_settings,
+        team_mode=team_mode,
+        allowed_hosts=allowed_hosts(platform_settings, SERVER_HOST, team_mode),
     )
 
 

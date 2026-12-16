@@ -35,12 +35,12 @@ without an import cycle.
 import ipaddress
 import os
 from pathlib import Path
-from typing import List
+from typing import FrozenSet, List, Optional
 
 from loguru import logger
 
 from kiro.platform.active import get_active_runtime
-from kiro.platform.settings import PlatformSettings
+from kiro.platform.settings import PlatformSettings, host_name
 
 DEBUG_OFF = "off"
 DEBUG_ERRORS = "errors"
@@ -49,6 +49,17 @@ _DEBUG_MODES = (DEBUG_OFF, DEBUG_ERRORS, DEBUG_ALL)
 
 _LOOPBACK_NETWORK = ipaddress.ip_network("127.0.0.0/8")
 _IPV6_LOOPBACK = ipaddress.ip_address("::1")
+
+# Host names the web UI and /metrics always answer to (host_name() forms)
+LOOPBACK_HOST_NAMES: FrozenSet[str] = frozenset({"localhost", "127.0.0.1", "[::1]"})
+# Bind addresses that name no host a browser could use
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::"})
+NO_ALLOWED_HOSTS_MESSAGE = (
+    "Team mode is on and PLATFORM_ALLOWED_HOSTS is empty, so the web UI and /metrics "
+    "answer to any Host header. Set PLATFORM_ALLOWED_HOSTS to the host names people "
+    "use to open the gateway (e.g. gateway.example.com), so a hostile web page cannot "
+    "reach it through DNS rebinding."
+)
 
 BOTH_TLS_FILES_MESSAGE = "Set both SSL_CERTFILE and SSL_KEYFILE."
 NO_TLS_MESSAGE = (
@@ -98,6 +109,37 @@ def team_mode_active(settings: PlatformSettings, host: str) -> bool:
         the host is not loopback.
     """
     return settings.team_mode or settings.allow_plain_http or not is_loopback_host(host)
+
+
+def allowed_hosts(
+    settings: PlatformSettings, host: str, team_mode: bool
+) -> Optional[FrozenSet[str]]:
+    """
+    Build the Host allow-list of the web UI and /metrics (DNS rebinding).
+
+    Outside team mode: the loopback names plus the bind address (unless it
+    is a wildcard). In team mode: PLATFORM_ALLOWED_HOSTS plus the loopback
+    names; when that setting is empty the check is off and a WARNING
+    recommends it.
+
+    Args:
+        settings: Validated platform settings.
+        host: Bind address (SERVER_HOST or --host).
+        team_mode: Whether team mode is active (team_mode_active()).
+
+    Returns:
+        The allowed host names (host_name() forms), or None when the check is off.
+    """
+    if team_mode:
+        configured = frozenset(
+            name for name in (host_name(entry) for entry in settings.allowed_hosts) if name
+        )
+        if not configured:
+            logger.warning(NO_ALLOWED_HOSTS_MESSAGE)
+            return None
+        return LOOPBACK_HOST_NAMES | configured
+    bound = host_name(host) if host not in _WILDCARD_HOSTS else None
+    return LOOPBACK_HOST_NAMES | ({bound} if bound else set())
 
 
 def _trusts_every_proxy(value: str) -> bool:

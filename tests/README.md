@@ -115,11 +115,11 @@ tests/
 │   ├── test_platform_members.py                # Members, hashed keys, key reset and revoke, audit log
 │   ├── test_platform_routes_admin.py           # Admin JSON API (members, accounts, usage, audit, settings)
 │   ├── test_platform_routes_member.py          # Member pages API, invite redemption, account owner join flow
-│   ├── test_platform_routes_web.py             # Sign-in and session endpoints, CSRF and Origin checks, login throttle, pages and static files
+│   ├── test_platform_routes_web.py             # Sign-in and session endpoints, CSRF, Origin and Host checks, login throttle, pages and static files
 │   ├── test_platform_sessions.py               # Web sessions, login throttle, request helpers
 │   ├── test_platform_settings.py               # PlatformSettings from config and startup validation messages
 │   ├── test_platform_store.py                  # SQLite store on a worker thread: schema, migrations, snapshots, purge
-│   ├── test_platform_team_mode.py              # Loopback detection, serving checks (TLS, proxy), debug-mode switch, daily maintenance
+│   ├── test_platform_team_mode.py              # Loopback detection, serving checks (TLS, proxy), Host allow-list, debug-mode switch, daily maintenance
 │   ├── test_platform_ticket.py                 # Per-request ticket, PlatformMiddleware, admit and settle steps
 │   ├── test_platform_usage.py                  # Read-only usage queries behind the admin and member pages, usage-row purge
 │   ├── test_refusal_fallback.py    # Refusal fallback (chain parsing, payload model swap, peek-buffer loop, cleanup)

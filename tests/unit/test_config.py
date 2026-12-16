@@ -1724,6 +1724,7 @@ class TestPlatformConfig:
             "PLATFORM_ENABLED",
             "PLATFORM_DATA_DIR",
             "PLATFORM_DEFAULT_CONCURRENCY",
+            "PLATFORM_ALLOWED_HOSTS",
             "SSL_CERTFILE",
             "LOCALAPPDATA",
         ):
@@ -1745,7 +1746,20 @@ class TestPlatformConfig:
         assert cfg.PLATFORM_DEFAULT_CONCURRENCY == 24
         assert cfg.PLATFORM_USAGE_RETENTION_DAYS == 90
         assert cfg.PLATFORM_SNAPSHOT_KEEP == 7
+        assert cfg.PLATFORM_ALLOWED_HOSTS == []
         assert cfg.SSL_CERTFILE == ""
+
+    def test_platform_allowed_hosts_is_split_on_commas(self, monkeypatch):
+        """
+        What it does: Reloads kiro.config with PLATFORM_ALLOWED_HOSTS holding spaces and
+            empty entries.
+        Purpose: Entries are trimmed and empty ones dropped; validation happens at startup.
+        """
+        cfg = self._reload(
+            monkeypatch, PLATFORM_ALLOWED_HOSTS=" gw.example.com, ,GW2.example.com:8443,"
+        )
+
+        assert cfg.PLATFORM_ALLOWED_HOSTS == ["gw.example.com", "GW2.example.com:8443"]
 
     def test_platform_data_dir_uses_localappdata_when_set(self, monkeypatch, tmp_path):
         """

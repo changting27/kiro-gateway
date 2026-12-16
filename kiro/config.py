@@ -998,6 +998,12 @@ PLATFORM_ALLOW_PLAIN_HTTP: bool = os.getenv(
     "PLATFORM_ALLOW_PLAIN_HTTP", "false"
 ).lower() in ("true", "1", "yes")
 
+# Host names the web UI and /metrics answer to in team mode, comma-separated
+# (localhost, 127.0.0.1 and [::1] are always allowed). Empty: not checked.
+PLATFORM_ALLOWED_HOSTS: List[str] = [
+    entry.strip() for entry in os.getenv("PLATFORM_ALLOWED_HOSTS", "").split(",") if entry.strip()
+]
+
 # Concurrent requests allowed per member unless the member overrides it, kept
 # within 1..64 (64 is kiro.platform.members.MAX_CONCURRENCY). The value as set
 # is kept too: with the platform on, startup rejects a value above 64.

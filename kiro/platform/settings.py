@@ -24,10 +24,11 @@ PlatformSettings is a frozen snapshot of the PLATFORM_* values in kiro.config,
 and validate_platform_settings() checks them at startup.
 """
 
+import ipaddress
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from kiro.platform.members import MAX_CONCURRENCY
@@ -38,6 +39,8 @@ _REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d$")
 _PROFILE_ARN_RE = re.compile(
     r"^arn:aws:codewhisperer:[a-z0-9-]+:\d{12}:profile/[A-Za-z0-9]+$"
 )
+# A DNS name or IPv4 address as it appears in a Host header (lowercase)
+_HOST_NAME_RE = re.compile(r"^[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?$")
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,8 @@ class PlatformSettings:
             kiro.config kept it within 1..64; validated at startup.
         usage_retention_days: Days of usage rows to keep.
         snapshot_keep: Daily database snapshots to keep (0 = none).
+        allowed_hosts: PLATFORM_ALLOWED_HOSTS entries as set (team mode Host
+            allow-list); validated at startup.
     """
 
     data_dir: Path
@@ -73,6 +78,7 @@ class PlatformSettings:
     requested_default_concurrency: int
     usage_retention_days: int
     snapshot_keep: int
+    allowed_hosts: Tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls) -> "PlatformSettings":
@@ -97,6 +103,7 @@ class PlatformSettings:
             requested_default_concurrency=config._PLATFORM_DEFAULT_CONCURRENCY_RAW,
             usage_retention_days=config.PLATFORM_USAGE_RETENTION_DAYS,
             snapshot_keep=config.PLATFORM_SNAPSHOT_KEEP,
+            allowed_hosts=tuple(config.PLATFORM_ALLOWED_HOSTS),
         )
 
     @classmethod
@@ -136,6 +143,59 @@ class PlatformSettings:
             True when the start URL, region and profile ARN are all set.
         """
         return bool(self.sso_start_url and self.sso_region and self.profile_arn)
+
+
+def host_name(value: str) -> Optional[str]:
+    """
+    Reduce a Host header value, or a configured host, to its host name.
+
+    The name is lowercased and the port dropped. An IPv6 literal keeps its
+    brackets in canonical form ("[::1]:8000" and "[0::1]" give "[::1]"); a
+    bare IPv6 address (a configured "::1") gets them added.
+
+    Args:
+        value: Untrusted Host header value or PLATFORM_ALLOWED_HOSTS entry.
+
+    Returns:
+        The host name, or None when the value is not a host name with an
+        optional numeric port.
+    """
+    text = value.strip().lower()
+    if text.startswith("["):
+        end = text.find("]")
+        rest = text[end + 1:] if end != -1 else ""
+        if end == -1 or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+            return None
+        literal = text[1:end]
+    elif text.count(":") > 1:
+        literal = text
+    else:
+        name, separator, port = text.partition(":")
+        if separator and not port.isdigit():
+            return None
+        return name if _HOST_NAME_RE.match(name) else None
+    try:
+        return f"[{ipaddress.IPv6Address(literal).compressed}]"
+    except ValueError:
+        return None
+
+
+def _allowed_host_errors(entries: Tuple[str, ...]) -> List[str]:
+    """
+    Check the PLATFORM_ALLOWED_HOSTS entries.
+
+    Args:
+        entries: The entries as set.
+
+    Returns:
+        One error per entry that is not a host name (with an optional port).
+    """
+    return [
+        f"PLATFORM_ALLOWED_HOSTS: {entry[:80]!r} is not a host name; list names such as "
+        "gateway.example.com, without a scheme or path."
+        for entry in entries
+        if host_name(entry) is None
+    ]
 
 
 def _start_url_errors(start_url: str) -> List[str]:
@@ -215,4 +275,5 @@ def validate_platform_settings(
                 "PLATFORM_PROFILE_ARN is not a CodeWhisperer profile ARN "
                 "(arn:aws:codewhisperer:<region>:<account>:profile/<id>)."
             )
+    errors.extend(_allowed_host_errors(settings.allowed_hosts))
     return errors

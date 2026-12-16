@@ -31,7 +31,7 @@ import math
 import sqlite3
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Awaitable, Callable, Dict, Optional, Set
+from typing import TYPE_CHECKING, Awaitable, Callable, Dict, FrozenSet, Optional, Set
 
 from loguru import logger
 
@@ -108,7 +108,9 @@ class PlatformRuntime:
     The platform services of one process.
 
     ``team_mode`` is the effective team mode (team_mode_active()), fixed at
-    start. ``registry`` and ``device_flows`` are None until attach_pool()
+    start. ``allowed_hosts`` holds the host names the web UI and /metrics
+    answer to (team_mode.allowed_hosts()); None turns that Host check off.
+    ``registry`` and ``device_flows`` are None until attach_pool()
     connects the account pool. ``maintenance_sleep`` waits between maintenance
     rounds (tests replace it).
     """
@@ -123,6 +125,7 @@ class PlatformRuntime:
     throttle: LoginThrottle
     debug_mode: DebugModeControl
     team_mode: bool = False
+    allowed_hosts: Optional[FrozenSet[str]] = None
     clock: Callable[[], float] = field(default=time.time)
     maintenance_sleep: Callable[[float], Awaitable[None]] = field(
         default=asyncio.sleep, repr=False
@@ -142,6 +145,7 @@ class PlatformRuntime:
         clock: Callable[[], float] = time.time,
         *,
         team_mode: bool = False,
+        allowed_hosts: Optional[FrozenSet[str]] = None,
     ) -> "PlatformRuntime":
         """
         Open the store, build the services and create the bootstrap admin.
@@ -155,6 +159,8 @@ class PlatformRuntime:
             clock: Time source.
             team_mode: Whether team mode is active (team_mode_active()); in
                 team mode debug logging starts off whatever DEBUG_MODE says.
+            allowed_hosts: Host allow-list of the web UI and /metrics
+                (team_mode.allowed_hosts()), or None for no Host check.
 
         Returns:
             A ready runtime.
@@ -191,6 +197,7 @@ class PlatformRuntime:
             throttle=LoginThrottle(clock),
             debug_mode=DebugModeControl(config.DEBUG_MODE, team_mode),
             team_mode=team_mode,
+            allowed_hosts=allowed_hosts,
             clock=clock,
         )
 
@@ -516,7 +523,10 @@ class PlatformRuntime:
 
 
 async def start_platform(
-    settings: PlatformSettings, *, team_mode: bool = False
+    settings: PlatformSettings,
+    *,
+    team_mode: bool = False,
+    allowed_hosts: Optional[FrozenSet[str]] = None,
 ) -> PlatformRuntime:
     """
     Create the runtime, activate it and warn about a stale proxy key.
@@ -527,6 +537,8 @@ async def start_platform(
     Args:
         settings: Validated platform settings.
         team_mode: Whether team mode is active (team_mode_active()).
+        allowed_hosts: Host allow-list of the web UI and /metrics
+            (team_mode.allowed_hosts()), or None for no Host check.
 
     Returns:
         The active runtime.
@@ -538,7 +550,9 @@ async def start_platform(
         sqlite3.Error: If SQLite cannot open or write the database.
         RuntimeError: If this Python has no hashlib.scrypt.
     """
-    runtime = await PlatformRuntime.create(settings, team_mode=team_mode)
+    runtime = await PlatformRuntime.create(
+        settings, team_mode=team_mode, allowed_hosts=allowed_hosts
+    )
     set_active_runtime(runtime)
     try:
         if runtime.members.resolve(settings.proxy_api_key) is None and any(

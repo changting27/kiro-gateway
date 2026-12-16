@@ -33,9 +33,10 @@ the endpoint would not be visible there.
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Tuple
 
 import anyio
+from fastapi.responses import JSONResponse
 from loguru import logger
 
 from kiro.account_scheduling import positive_credits
@@ -47,6 +48,12 @@ from kiro.observability import (
 )
 from kiro.platform.active import get_active_runtime
 from kiro.platform.sessions import is_ui_path, security_headers
+from kiro.platform.settings import host_name
+
+# Paths besides the web UI that only an allowed Host may reach (DNS rebinding)
+_HOST_CHECKED_PATHS = ("/metrics",)
+# Longest Host header value quoted in the rejection log line
+_MAX_LOGGED_HOST_LENGTH = 100
 
 
 @dataclass
@@ -195,6 +202,69 @@ def _settle_outcome(status: Optional[int], *, cancelled: bool, completed: bool) 
     return outcome_from_status(status)
 
 
+def _host_checked(path: str) -> bool:
+    """
+    Args:
+        path: Request path.
+
+    Returns:
+        True for web UI paths and /metrics, whose Host must be allowed; False
+        for the /v1 API, /health and everything else.
+    """
+    if is_ui_path(path):
+        return True
+    return any(path == p or path.startswith(p + "/") for p in _HOST_CHECKED_PATHS)
+
+
+def _request_host(scope: Dict[str, Any]) -> Optional[str]:
+    """
+    Args:
+        scope: ASGI HTTP scope.
+
+    Returns:
+        The single Host header value, or None when it is missing or repeated.
+    """
+    values = [value for name, value in scope.get("headers") or () if name.lower() == b"host"]
+    if len(values) != 1:
+        return None
+    return values[0].decode("latin-1")
+
+
+def _host_rejected(scope: Dict[str, Any], allowed: FrozenSet[str]) -> Optional[str]:
+    """
+    Check a request's Host header against the allow-list.
+
+    Args:
+        scope: ASGI HTTP scope.
+        allowed: Allowed host names (host_name() forms).
+
+    Returns:
+        None when the Host is allowed; otherwise what was presented, for the
+        log line ("Host 'attacker.example'" or "no single Host header").
+    """
+    raw = _request_host(scope)
+    if raw is not None and host_name(raw) in allowed:
+        return None
+    if raw is None:
+        return "no single Host header"
+    return f"Host {raw[:_MAX_LOGGED_HOST_LENGTH]!r}"
+
+
+def _bad_host_response() -> JSONResponse:
+    """
+    Returns:
+        421 bad_host in the platform error shape.
+    """
+    return JSONResponse(
+        {
+            "error": "bad_host",
+            "message": "This host name is not allowed. Open the gateway by one of its "
+            "allowed host names (PLATFORM_ALLOWED_HOSTS).",
+        },
+        status_code=421,
+    )
+
+
 def _with_security_headers(headers: Any) -> List[Tuple[bytes, bytes]]:
     """
     Replace any security headers the app set with the platform's values.
@@ -216,6 +286,10 @@ class PlatformMiddleware:
     Pure-ASGI middleware that settles every admitted member request and adds
     the security headers to web UI responses (paths is_ui_path accepts).
 
+    Before anything else (routing, session lookup), a web UI or /metrics
+    request whose Host is not in runtime.allowed_hosts gets 421 bad_host,
+    which stops DNS rebinding. The /v1 API and /health are never checked.
+
     Install it inside ObservabilityMiddleware, so the request id and metrics
     record are bound when settle runs.
     """
@@ -233,7 +307,8 @@ class PlatformMiddleware:
 
         Settle runs on completion, error, client disconnect and cancellation,
         shielded so a cancellation cannot skip it. Responses on UI paths get
-        the security headers; /v1 API responses never do.
+        the security headers; /v1 API responses never do. A request refused
+        for its Host never reaches the app.
 
         Args:
             scope: ASGI scope.
@@ -246,7 +321,8 @@ class PlatformMiddleware:
             return
 
         status: Optional[int] = None
-        ui_path = is_ui_path(str(scope.get("path", "")))
+        path = str(scope.get("path", ""))
+        ui_path = is_ui_path(path)
 
         async def send_wrapper(message: Dict[str, Any]) -> None:
             """Remember the first response status; add UI security headers."""
@@ -257,6 +333,16 @@ class PlatformMiddleware:
                 if ui_path:
                     message = {**message, "headers": _with_security_headers(message.get("headers"))}
             await send(message)
+
+        if runtime.allowed_hosts is not None and _host_checked(path):
+            rejected = _host_rejected(scope, runtime.allowed_hosts)
+            if rejected is not None:
+                logger.warning(
+                    f"Refused a web UI or /metrics request with {rejected}: not an "
+                    "allowed host name (PLATFORM_ALLOWED_HOSTS)"
+                )
+                await _bad_host_response()(scope, receive, send_wrapper)
+                return
 
         cancelled = False
         completed = False
