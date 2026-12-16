@@ -78,6 +78,13 @@ REAUTH_PROMPT_SECONDS = 14 * 86400
 # (refresh_usage itself maps getUsageLimits failures to UsageLimitsError)
 _STARTUP_USAGE_ERRORS = (httpx.HTTPError, ValueError, RuntimeError)
 
+# INFO line before the startup usage refresh (README and docs/zh/README.md
+# quote it with count="N" and seconds="S"; a test keeps them in step)
+STARTUP_REFRESH_MESSAGE = (
+    "Refreshing usage of {count} overage-restricted account(s) before serving; "
+    "this takes up to ~{seconds} s"
+)
+
 
 def _startup_refresh_bound(count: int) -> int:
     """
@@ -1543,8 +1550,9 @@ class AccountRegistry:
         if not targets:
             return 0
         logger.info(
-            f"Refreshing usage of {len(targets)} overage-restricted account(s) before "
-            f"serving; this takes up to ~{_startup_refresh_bound(len(targets))} s"
+            STARTUP_REFRESH_MESSAGE.format(
+                count=len(targets), seconds=_startup_refresh_bound(len(targets))
+            )
         )
         for index, (record, account) in enumerate(targets):
             if index:

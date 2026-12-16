@@ -42,6 +42,7 @@ from kiro.account_manager import (
 )
 from kiro.platform.accounts import (
     REAUTH_PROMPT_SECONDS,
+    STARTUP_REFRESH_MESSAGE,
     STATUS_BLOCKED,
     STATUS_EXHAUSTED,
     STATUS_HEALTHY,
@@ -2019,6 +2020,18 @@ class TestOverageGuaranteeFailsClosed:
             "pause",
             f"refresh:{c.pool_id}",
         ]
+
+    @pytest.mark.parametrize("readme", ["README.md", "docs/zh/README.md"])
+    def test_readme_quotes_the_startup_refresh_line(self, readme: str) -> None:
+        """
+        What it does: Builds the startup refresh INFO line from STARTUP_REFRESH_MESSAGE
+            with the README's placeholders (N accounts, S seconds) and looks for it.
+        Purpose: Changing the log line fails here until both READMEs quote the new text.
+        """
+        root = Path(__file__).resolve().parents[2]
+        text = (root / readme).read_text(encoding="utf-8")
+
+        assert STARTUP_REFRESH_MESSAGE.format(count="N", seconds="S") in text
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
