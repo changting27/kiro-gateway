@@ -159,7 +159,7 @@ tests/
 │   ├── test_kiro_cli_request_format_flow.py # generation requests match the captured kiro-cli format on all surfaces/modes
 │   ├── test_tool_result_content_flow.py # tool-result turns sent as "(tool results attached)", not "(empty placeholder)", on all surfaces/modes
 │   ├── test_quota_failover_flow.py # Quota-error account failover and pool-exhausted 429 across all surfaces/modes
-│   ├── test_platform_flow.py       # Team platform: member debit, allowance and concurrency 429s, cancelled streams, on all surfaces/modes
+│   ├── test_platform_flow.py       # Team platform: member debit, allowance and concurrency 429s, cancelled streams, pool-exhausted 429 without charge, on all surfaces/modes
 │   └── conftest.py                 # Shared integration fixtures (see below)
 └── README.md                        # This file
 ```

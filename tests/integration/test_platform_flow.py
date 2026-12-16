@@ -19,7 +19,9 @@ Anthropic Messages, streaming and non-streaming where the behaviour applies:
 - with the account registry attached, the per-account rules (pause, share
   cap, overage disallowed, re-authorization needed) decide which pool account
   serves a request, an empty or fully ineligible pool answers 503, and settle
-  writes per-account usage.
+  writes per-account usage;
+- a pool whose accounts are all quota-limited or failed answers the
+  pool-exhausted 429 and the member is not charged.
 """
 
 import asyncio
@@ -848,3 +850,97 @@ def test_failed_usage_poll_keeps_overage_restricted_account_out(
         assert platform_runtime.registry.status(platform_runtime.registry.get(a.id)) == "overage_unknown"
         assert transport.send.await_count == 1
         assert _served_by(manager, account_ids) == [0, 1]
+
+
+# Kiro's quota error body (as in test_quota_failover_flow.py)
+_QUOTA_BODY = (
+    b'{"__type":"com.amazon.kiro.runtimeservice#ServiceQuotaExceededException",'
+    b'"message":"You have reached the limit for overages.",'
+    b'"reason":"OVERAGE_REQUEST_LIMIT_EXCEEDED"}'
+)
+_QUOTA_RESET_IN_SECONDS = 7 * 86400
+
+
+def _quota_upstream(kiro_upstream) -> Any:
+    """A Kiro answer with the quota 400."""
+    upstream = kiro_upstream([])
+    upstream.response.status_code = 400
+    upstream.response.headers = {"content-type": "application/json"}
+    upstream.response.aread = AsyncMock(return_value=_QUOTA_BODY)
+    return upstream
+
+
+def _exhausted_snapshot() -> UsageSnapshot:
+    """A usage snapshot at the cap that resets in seven days (inside the 45-day horizon)."""
+    now = time.time()
+    return UsageSnapshot(
+        current_usage=700.0, usage_limit=700.0, overage_cap=0.0, overage_enabled=False,
+        next_reset_at=now + _QUOTA_RESET_IN_SECONDS, user_id_hash=None, fetched_at=now,
+    )
+
+
+@pytest.mark.parametrize("cause", ["all-quota", "quota-and-failed"])
+@pytest.mark.parametrize(
+    ("endpoint", "body"),
+    [_SURFACES[0], _SURFACES[3], _SURFACES[5]],
+    ids=["openai-chat-nonstreaming", "openai-responses-streaming", "anthropic-messages-streaming"],
+)
+def test_pool_exhausted_429_does_not_charge_the_member(
+    test_client, platform_runtime, run_sync, two_account_pool, kiro_upstream,
+    mock_kiro_transport, tmp_path: Path, endpoint: str, body: Dict[str, Any], cause: str,
+) -> None:
+    """What it does: a member with 2 credits already used this month sends a request
+    while every account is quota-limited (both answer the quota 400), or while A is
+    quota-limited and B is out after failures (circuit breaker open).
+
+    Purpose: end to end with the registry attached, the member gets the pool-exhausted
+    429 (Retry-After, "Earliest recovery") in the surface's envelope, not a member 429;
+    the member is not charged (ledger unchanged in memory and in platform.db), one usage
+    row records status 429 with 0 credits, and the slot is released.
+    """
+    member, key = _member_key(platform_runtime, run_sync, allowance=10.0)
+    period = period_of(time.time())
+    run_sync(platform_runtime.store.run(
+        lambda conn: conn.execute(
+            "INSERT INTO ledger (member_id, period, used_credits) VALUES (?, ?, 2.0)",
+            (member.id, period),
+        )
+    ))
+    platform_runtime.ledger.apply_debit(member.id, period, 2.0)
+    fetch = AsyncMock(side_effect=lambda _auth: _exhausted_snapshot())
+    with two_account_pool(test_client.app, tmp_path) as (manager, account_ids):
+        _attach(test_client, platform_runtime, manager)
+        account_b = manager._accounts[account_ids[1]]
+        upstreams = [_quota_upstream(kiro_upstream)]
+        if cause == "all-quota":
+            upstreams.append(_quota_upstream(kiro_upstream))
+        else:
+            account_b.failures = 3
+            account_b.last_failure_time = time.time()
+        with mock_kiro_transport(*upstreams) as transport, \
+                patch("kiro.account_manager.fetch_usage_limits", fetch), \
+                patch("kiro.account_manager.random.random", return_value=1.0):
+            response = test_client.post(endpoint, headers=_headers(key), json=body)
+
+        assert response.status_code == 429, response.text
+        assert transport.send.await_count == len(upstreams)
+        assert account_b.auth_manager.get_access_token.await_count == (
+            1 if cause == "all-quota" else 0
+        )
+
+    retry_after = response.headers.get("Retry-After")
+    assert retry_after is not None and retry_after.isdigit()
+    assert int(retry_after) >= _QUOTA_RESET_IN_SECONDS - 60
+    message = _message(endpoint, response.json())
+    assert "Earliest recovery" in message
+    assert "Monthly credit allowance" not in message
+    assert "Too many concurrent requests" not in message
+    assert platform_runtime.ledger.balance(member).used == 2.0
+    assert _rows(platform_runtime, "SELECT member_id, period, used_credits FROM ledger") == [
+        (member.id, period, 2.0)
+    ]
+    assert _rows(platform_runtime, "SELECT member_id, status, credits FROM usage") == [
+        (member.id, 429, 0.0)
+    ]
+    assert _rows(platform_runtime, "SELECT credits FROM account_usage") == []
+    assert platform_runtime.limiter.in_flight(member.id) == 0
