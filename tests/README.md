@@ -25,7 +25,7 @@ The suite must pass on Linux with Python 3.10 and on Windows with Python 3.13. `
 
 ### Web UI script tests (Node.js)
 
-Some tests in `tests/unit/test_platform_routes_web.py` run the team platform's page scripts (`kiro/platform/web/static/*.js`): all of `TestPageScripts` and the `TestScriptHelpers` tests marked `_needs_node`. Each copies the scripts and a small fake DOM (`dom.js`) into `tmp_path` and runs a probe module with `node`, which prints one JSON value for the test to check. These tests are skipped when `node` is not on `PATH`. `.github/workflows/tests.yml` installs Node.js 20 on both CI platforms, so CI always runs them; install Node.js locally to run them too. The tests that only read the script text run without Node.
+Some tests in `tests/unit/test_platform_routes_web.py` run the team platform's page scripts (`kiro/platform/web/static/*.js`): all of `TestPageScripts` and the `TestScriptHelpers` tests that run a script. Each copies the scripts and a small fake DOM (`dom.js`) into `tmp_path` and runs a probe module with `node`, which prints one JSON value for the test to check. These tests are skipped when `node` is not on `PATH`. `.github/workflows/tests.yml` installs Node.js 20 on both CI platforms, so CI always runs them; install Node.js locally to run them too. The tests that only read the script text run without Node.
 
 ### Installing Dependencies
 
