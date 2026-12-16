@@ -173,6 +173,9 @@ class InterceptHandler(logging.Handler):
         Forward one stdlib record to loguru, with invite and join tokens in
         its formatted message redacted.
 
+        An attached exception traceback is passed on unredacted; the log
+        sinks use diagnose=False, so it shows no frame variable values.
+
         Args:
             record: The record.
         """

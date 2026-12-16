@@ -25,7 +25,7 @@ Invite and join links carry a one-time token as a path segment
 Whoever reads a log line holding that path could use the token, so every
 place that logs a request path passes it through redact_path() first, and
 main's stdlib log interception passes every formatted message through
-redact_text().
+redact_text(), which also finds percent-encoded paths (%2Fjoin%2F<token>).
 
 This module has no dependencies on the rest of the gateway, so any module
 (observability, main's log interception) can import it.
@@ -40,11 +40,29 @@ REDACTED = "<redacted>"
 # (up to the next "/", "?" or "#"). An empty segment is not a token.
 _TOKEN_PATH_RE = re.compile(r"^(/(?:api/)?(?:invite|join)/)[^/?#]+")
 
-# The same prefixes anywhere in a text (/api/invite/ contains /invite/). The
-# token segment also ends at whitespace, a quote, a bracket, "," or ";" (none
-# appear in a real token), so the text around a path is kept and REDACTED
-# itself is never matched again.
-_TOKEN_TEXT_RE = re.compile(r"(/(?:invite|join)/)[^/?#\s'\"<>()\[\]{},;]+")
+# In free text, a gateway path starts where the text starts, after one of
+# these characters, or right after scheme://host. Any other character before
+# the prefix (a letter, a digit, "/", ".") puts it inside a longer path such
+# as /srv/app/join/views.py, which is left alone.
+_TEXT_PATH_START = r"(?<![^\s'\"`(\[{<=,;])"
+# scheme://host, plain or percent-encoded (https%3A%2F%2Fhost). The scheme
+# must start a word, so a long run of letters is scanned once, not once per
+# position (which would make the search quadratic).
+_TEXT_URL_AUTHORITY = (
+    r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*(?:://|(?i:%3a%2f%2f))[^/%\s'\"<>]*"
+)
+# A plain token segment ends at "/", "?", "#", whitespace, a quote, a bracket,
+# "," or ";" (none appear in a real token), so REDACTED is never matched again.
+_TEXT_PLAIN = r"(?P<plain>/(?:api/)?(?:invite|join)/)[^/?#\s'\"<>()\[\]{},;]+"
+# A percent-encoded one (%2Fjoin%2F<token>, either hex case) also ends at
+# the next %2F or "&".
+_TEXT_ENCODED = (
+    r"(?P<encoded>(?i:%2f)(?:api(?i:%2f))?(?:invite|join)(?i:%2f))"
+    r"(?:[^%/?#&\s'\"<>()\[\]{},;]|%(?!(?i:2f)))+"
+)
+_TOKEN_TEXT_RE = re.compile(
+    rf"(?P<lead>{_TEXT_URL_AUTHORITY}|{_TEXT_PATH_START})(?:{_TEXT_PLAIN}|{_TEXT_ENCODED})"
+)
 
 
 def redact_path(path: str) -> str:
@@ -67,11 +85,19 @@ def redact_path(path: str) -> str:
 
 def redact_text(text: str) -> str:
     """
-    Replace every invite or join token segment found anywhere in a text.
+    Replace the token segment of every gateway invite or join path in a text.
 
-    Unlike redact_path, the prefix need not start the text: a full URL, a
-    quoted path in an error message, or a second path on the same line is
-    redacted too. Text without such a segment is returned unchanged.
+    Unlike redact_path, the path need not start the text: a full URL, a
+    quoted path in an error message, a second path on the same line, and
+    percent-encoded forms (%2Fjoin%2F<token>, as in a login redirect's next
+    parameter) are redacted too. Only the gateway's own routes count: the
+    prefix must start a path (see _TEXT_PATH_START) or follow scheme://host,
+    so a file path such as /srv/app/join/views.py is unchanged. Text without
+    such a segment is returned unchanged.
+
+    Exception tracebacks are not passed through this function. The gateway's
+    log sinks use diagnose=False, so a traceback shows source lines and the
+    exception message but no frame variable values.
 
     Args:
         text: A formatted log message.
@@ -79,4 +105,9 @@ def redact_text(text: str) -> str:
     Returns:
         The text with each token segment replaced by REDACTED.
     """
-    return _TOKEN_TEXT_RE.sub(lambda match: match.group(1) + REDACTED, text)
+
+    def replace(match: "re.Match[str]") -> str:
+        """Keep what precedes the token and the prefix; drop the token."""
+        return match.group("lead") + (match.group("plain") or match.group("encoded")) + REDACTED
+
+    return _TOKEN_TEXT_RE.sub(replace, text)

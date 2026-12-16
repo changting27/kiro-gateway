@@ -158,10 +158,99 @@ class TestRedactTextEdgeCases:
 
         assert redact_text(once) == once == "/invite/<redacted> /join/<redacted>"
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "/srv/app/join/views.py",
+            'File "/srv/app/invite/handler.py", line 3, in redeem',
+            f"/x/join/{TOKEN}",
+            f"/x/api/join/{TOKEN}",
+            f"/admin/invite/{TOKEN}",
+            f"https://gw.example.com/app/join/{TOKEN}",
+            f"https://gw.example.com/admin/invite/{TOKEN}",
+            f"%2Fsrv%2Fapp%2Fjoin%2F{TOKEN}",
+            f"x%2Fjoin%2F{TOKEN}",
+            f"%2Finvites%2F{TOKEN}",
+            "%2Fjoin%2F",
+        ],
+        ids=[
+            "file-path", "traceback-line", "nested-path", "nested-api-path", "admin-subpath",
+            "url-subpath", "url-admin-subpath", "encoded-file-path", "encoded-mid-word",
+            "encoded-lookalike", "encoded-empty-segment",
+        ],
+    )
+    def test_prefix_inside_a_longer_path_is_unchanged(self, text: str) -> None:
+        """
+        What it does: Texts where /invite/ or /join/ (plain or encoded) sits inside a
+                      longer path, such as a source file in a traceback line.
+        Purpose: Only the gateway's own routes are redacted: the prefix must start a path
+                 (text start, whitespace, a quote, a bracket, "=", "," or ";" before it)
+                 or follow scheme://host.
+        """
+        assert redact_text(text) == text
+
     def test_redact_path_still_redacts_only_at_the_start(self) -> None:
         """
         What it does: Runs redact_path on a path whose token prefix is not at the start.
-        Purpose: redact_path keeps its path-only contract; redact_text is the free-text form.
+        Purpose: redact_path keeps its path-only contract.
         """
         assert redact_path(f"/x/join/{TOKEN}") == f"/x/join/{TOKEN}"
-        assert redact_text(f"/x/join/{TOKEN}") == "/x/join/<redacted>"
+
+
+class TestRedactTextEncoded:
+    """Percent-encoded token paths, e.g. a login redirect's next parameter."""
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (f"%2Finvite%2F{TOKEN}", "%2Finvite%2F<redacted>"),
+            (f"%2fjoin%2f{TOKEN}", "%2fjoin%2f<redacted>"),
+            (
+                f'"GET /login?next=%2Fjoin%2F{TOKEN} HTTP/1.1" 200',
+                '"GET /login?next=%2Fjoin%2F<redacted> HTTP/1.1" 200',
+            ),
+            (f"next=%2Fapi%2Fjoin%2F{TOKEN}%2Fstart", "next=%2Fapi%2Fjoin%2F<redacted>%2Fstart"),
+            (f"next=%2Finvite%2F{TOKEN}&lang=zh", "next=%2Finvite%2F<redacted>&lang=zh"),
+            (f"next=%2Fjoin%2F{TOKEN}%2fflows", "next=%2Fjoin%2F<redacted>%2fflows"),
+            (
+                f"https%3A%2F%2Fgw.example.com%2Finvite%2F{TOKEN}",
+                "https%3A%2F%2Fgw.example.com%2Finvite%2F<redacted>",
+            ),
+            (f"next=%2Fjoin%2Fa%20b{TOKEN}", "next=%2Fjoin%2F<redacted>"),
+        ],
+        ids=[
+            "invite", "lowercase-hex", "access-line", "api-with-rest", "query-rest",
+            "lowercase-separator", "encoded-url", "encoded-token-chars",
+        ],
+    )
+    def test_encoded_token_segment_is_replaced(self, text: str, expected: str) -> None:
+        """
+        What it does: Redacts %2Finvite%2F and %2Fjoin%2F paths, in either hex case.
+        Purpose: The segment ends at the next %2F, "&" or other delimiter; the rest stays.
+        """
+        result = redact_text(text)
+
+        assert result == expected
+        assert TOKEN not in result
+        assert redact_text(result) == result
+
+    @pytest.mark.parametrize(
+        "text",
+        ["a" * 50000, "a" * 25000 + "://" + "b" * 25000, "%2F" * 17000, " /invite/" * 6000],
+        ids=["long-word", "long-url", "encoded-slashes", "many-empty-prefixes"],
+    )
+    def test_long_messages_are_scanned_in_linear_time(self, text: str) -> None:
+        """
+        What it does: Redacts 50 000-character messages built to make a careless pattern
+                      rescan from every position.
+        Purpose: Each finishes in well under the 2 s bound (a quadratic scan of the long
+                 word takes several seconds), so a huge log line cannot stall logging.
+        """
+        import time
+
+        start = time.perf_counter()
+        result = redact_text(text)
+        elapsed = time.perf_counter() - start
+
+        assert result == text
+        assert elapsed < 2.0
