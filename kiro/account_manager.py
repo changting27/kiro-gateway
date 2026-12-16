@@ -910,19 +910,20 @@ class AccountManager:
             self._apply_poll_result(account, snapshot, time.time())
         return snapshot
 
-    async def mark_usage_query_failed(self, account_id: str) -> None:
+    async def mark_usage_query_failed(self, account: Account) -> None:
         """
         Record that a usage query for an account failed outside refresh_usage().
 
         Sets usage_query_failed under the lock, as a failed poll does; the
-        snapshot is kept. Unknown accounts are ignored.
+        snapshot is kept. Nothing is set unless ``account`` is still the pool's
+        account under its id, so a stale call for an account that was removed
+        (and maybe re-added under the same id) changes nothing.
 
         Args:
-            account_id: Account ID
+            account: The account the failed query was for, as read before it ran
         """
         async with self._lock:
-            account = self._accounts.get(account_id)
-            if account is not None:
+            if self._accounts.get(account.id) is account:
                 account.usage_query_failed = True
 
     async def reinitialize_account(self, account_id: str) -> bool:

@@ -4429,22 +4429,44 @@ class TestRuntimeAccountChanges:
     @pytest.mark.asyncio
     async def test_mark_usage_query_failed_sets_the_flag_under_the_lock(self, tmp_path):
         """
-        What it does: Marks one account's usage query as failed, then an unknown id.
+        What it does: Marks one account's usage query as failed, then an account that
+        is not in the pool.
         Purpose: The flag is set as a failed poll sets it (snapshot kept, under the
-        lock); an unknown account is ignored without raising.
+        lock); an account outside the pool is ignored without raising.
         """
         manager = _make_quota_manager(tmp_path, 2)
         account = manager._accounts["acc0"]
         snapshot = _future_snapshot(10, 1000)
         account.usage_snapshot = snapshot
+        outsider = Account(id="missing", auth_manager=MagicMock())
 
-        await manager.mark_usage_query_failed("acc0")
-        await manager.mark_usage_query_failed("missing")
+        await manager.mark_usage_query_failed(account)
+        await manager.mark_usage_query_failed(outsider)
 
         assert account.usage_query_failed is True
         assert account.usage_snapshot is snapshot
+        assert outsider.usage_query_failed is False
         assert manager._accounts["acc1"].usage_query_failed is False
         assert manager._lock.locked() is False
+
+    @pytest.mark.asyncio
+    async def test_mark_usage_query_failed_skips_a_re_added_account(self, tmp_path):
+        """
+        What it does: The account a failed query was for is removed, and an account
+        with the same id joins the pool; then the stale failure is recorded.
+        Purpose: The flag is guarded by identity, as in refresh_usage, so the new
+        account is not kept out by a query it never made.
+        """
+        manager = _make_quota_manager(tmp_path, 2)
+        stale = manager._accounts["acc0"]
+        await manager.remove_account("acc0")
+        fresh = Account(id="acc0", auth_manager=MagicMock())
+        manager._accounts["acc0"] = fresh
+
+        await manager.mark_usage_query_failed(stale)
+
+        assert fresh.usage_query_failed is False
+        assert stale.usage_query_failed is False
 
     @pytest.mark.asyncio
     async def test_reinitialize_account_runs_initialize_again(self, tmp_path):

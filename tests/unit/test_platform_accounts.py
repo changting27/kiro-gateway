@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import datetime
 import json
+import math
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -24,7 +25,13 @@ import pytest
 import pytest_asyncio
 from loguru import logger
 
-from kiro.account_manager import QUOTA_BLOCKED, QUOTA_EXHAUSTED, Account, AccountManager
+from kiro.account_manager import (
+    _USAGE_POLL_ACCOUNT_PAUSE_RANGE,
+    QUOTA_BLOCKED,
+    QUOTA_EXHAUSTED,
+    Account,
+    AccountManager,
+)
 from kiro.platform.accounts import (
     REAUTH_PROMPT_SECONDS,
     STATUS_BLOCKED,
@@ -46,7 +53,12 @@ from kiro.platform.errors import PlatformInputError
 from kiro.platform.members import MemberService
 from kiro.platform.store import PlatformStore
 from kiro.platform.ticket import RequestTicket, bind_ticket, ticket_holder
-from kiro.usage_limits import UsageLimitsError, UsageSnapshot, parse_usage_limits
+from kiro.usage_limits import (
+    USAGE_LIMITS_TIMEOUT_SECONDS,
+    UsageLimitsError,
+    UsageSnapshot,
+    parse_usage_limits,
+)
 
 DEC_04 = 1796342400.0  # 2026-12-04 00:00 UTC
 JAN_02 = 1798848000.0  # 2027-01-02 00:00 UTC
@@ -1503,11 +1515,12 @@ class TestOverageGuaranteeFailsClosed:
         """What it does: every account allows overage: no usage query runs."""
         manager, registry, record = await _one_account(env)
 
-        with _stub_network(manager) as network:
+        with _stub_network(manager) as network, _capture_logs() as logs:
             refreshed = await registry.refresh_disallowed_overage_usage()
 
         assert refreshed == 0
         assert network.fetches == 0
+        assert not [message for _, message in logs if "overage-restricted" in message]
 
     @staticmethod
     async def _three_disallowed(
@@ -1544,12 +1557,20 @@ class TestOverageGuaranteeFailsClosed:
         not initialized.
         Purpose: The startup refresh spreads its getUsageLimits calls like the usage
         poller: one _usage_poll_account_pause() between two queries, none before the
-        first and none for the skipped account.
+        first and none for the skipped account. Because that makes startup wait, one
+        INFO line first names how many accounts are queried and the longest it can
+        take: (N - 1) longest pauses plus N query timeouts.
         """
         manager, registry, (a, b, c) = await self._three_disallowed(env, "rp")
         manager.get_account(b.pool_id).auth_manager = None
         events: List[str] = []
         real_refresh = manager.refresh_usage
+        bound = math.ceil(_USAGE_POLL_ACCOUNT_PAUSE_RANGE[1] + 2 * USAGE_LIMITS_TIMEOUT_SECONDS)
+
+        def log_line(message: Any) -> None:
+            """Record the refresh announcement among the events."""
+            if "overage-restricted" in message.record["message"]:
+                events.append(f"{message.record['level'].name}:{message.record['message']}")
 
         async def recording_refresh(pool_id: str) -> Optional[UsageSnapshot]:
             """Record the query, then run it."""
@@ -1561,14 +1582,24 @@ class TestOverageGuaranteeFailsClosed:
             events.append("pause")
             return 0.0
 
-        with _stub_network(manager) as network, \
-                patch.object(manager, "refresh_usage", side_effect=recording_refresh), \
-                patch("kiro.platform.accounts._usage_poll_account_pause", side_effect=pause):
-            network.snapshot = _snapshot(overage_enabled=False)
-            refreshed = await registry.refresh_disallowed_overage_usage()
+        sink_id = logger.add(log_line, level="DEBUG")
+        try:
+            with _stub_network(manager) as network, \
+                    patch.object(manager, "refresh_usage", side_effect=recording_refresh), \
+                    patch("kiro.platform.accounts._usage_poll_account_pause", side_effect=pause):
+                network.snapshot = _snapshot(overage_enabled=False)
+                refreshed = await registry.refresh_disallowed_overage_usage()
+        finally:
+            logger.remove(sink_id)
 
         assert refreshed == 2
-        assert events == [f"refresh:{a.pool_id}", "pause", f"refresh:{c.pool_id}"]
+        assert events == [
+            f"INFO:Refreshing usage of 2 overage-restricted account(s) before serving; "
+            f"this takes up to ~{bound} s",
+            f"refresh:{a.pool_id}",
+            "pause",
+            f"refresh:{c.pool_id}",
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1615,6 +1646,39 @@ class TestOverageGuaranteeFailsClosed:
             f"it stays out while overage is disallowed"
         ]
         assert str(error) not in "\n".join(message for _, message in logs)
+
+    @pytest.mark.asyncio
+    async def test_startup_refresh_failure_skips_an_account_re_added_meanwhile(self, env) -> None:
+        """
+        What it does: While the startup refresh of account A runs, A is removed from the
+        pool and the same database is added again (same pool id, new Account object);
+        then the refresh raises RuntimeError.
+        Purpose: The failure is recorded only for the Account the query was for, so
+        the re-added account is not kept out by a query it never made.
+        """
+        manager, registry, (a, _, _) = await self._three_disallowed(env, "ra")
+        entry = manager.get_credentials_entry(a.pool_id)
+        stale = manager.get_account(a.pool_id)
+        real_refresh = manager.refresh_usage
+
+        async def swap_then_fail(pool_id: str) -> Optional[UsageSnapshot]:
+            """Re-add account A's database under the same id, then fail for it."""
+            if pool_id != a.pool_id:
+                return await real_refresh(pool_id)
+            await manager.remove_account(pool_id)
+            assert await manager.add_account(entry) == pool_id
+            raise RuntimeError("database locked")
+
+        with _stub_network(manager) as network, \
+                patch.object(manager, "refresh_usage", side_effect=swap_then_fail), \
+                patch("kiro.platform.accounts._usage_poll_account_pause", return_value=0.0):
+            network.snapshot = _snapshot(overage_enabled=False)
+            await registry.refresh_disallowed_overage_usage()
+
+        fresh = manager.get_account(a.pool_id)
+        assert fresh is not stale
+        assert fresh.usage_query_failed is False
+        assert stale.usage_query_failed is False
 
     def test_explicit_overage_on_wins_over_failed_query_in_status(self) -> None:
         """What it does: the last snapshot says overage on and the next query failed: overage_blocked."""

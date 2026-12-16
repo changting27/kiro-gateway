@@ -45,6 +45,7 @@ from kiro.account_manager import (
     Account,
     AccountManager,
     DuplicateAccountError,
+    _USAGE_POLL_ACCOUNT_PAUSE_RANGE,
     _has_auth_kv_table,
     _identity_key_for_path,
     _usage_poll_account_pause,
@@ -55,6 +56,7 @@ from kiro.platform.errors import PlatformInputError
 from kiro.platform.periods import period_of
 from kiro.platform.store import PlatformStore
 from kiro.platform.ticket import current_ticket
+from kiro.usage_limits import USAGE_LIMITS_TIMEOUT_SECONDS
 
 # The owner's page prompts for re-authorization this long before reauth_due_at
 REAUTH_PROMPT_SECONDS = 14 * 86400
@@ -62,6 +64,21 @@ REAUTH_PROMPT_SECONDS = 14 * 86400
 # Errors from refresh_usage that the startup refresh treats as a failed query
 # (refresh_usage itself maps getUsageLimits failures to UsageLimitsError)
 _STARTUP_USAGE_ERRORS = (httpx.HTTPError, ValueError, RuntimeError)
+
+
+def _startup_refresh_bound(count: int) -> int:
+    """
+    The longest the startup usage refresh of ``count`` accounts can take.
+
+    Args:
+        count: Accounts to query (at least 1).
+
+    Returns:
+        Whole seconds: the longest poller pause between two queries, (count - 1)
+        times, plus one getUsageLimits timeout per query.
+    """
+    pauses = (count - 1) * _USAGE_POLL_ACCOUNT_PAUSE_RANGE[1]
+    return math.ceil(pauses + count * USAGE_LIMITS_TIMEOUT_SECONDS)
 
 # Account statuses, in the priority order account_status() checks them
 STATUS_PAUSED = "paused"
@@ -1178,21 +1195,29 @@ class AccountRegistry:
         refresh_usage holds the manager lock only around its own reads and
         writes, never during the query. An httpx, ValueError or RuntimeError
         escaping refresh_usage counts as a failed query (WARNING) instead of
-        stopping startup.
+        stopping startup; it is recorded only for the Account object queried.
+        Because startup waits for this, one INFO line first gives the number of
+        accounts and the longest it can take.
 
         Returns:
             Number of accounts queried.
         """
-        queried = 0
+        targets: List[Tuple[AccountRecord, Account]] = []
         for record in self.list_records():
             if record.overage_allowed:
                 continue
             account = self.manager.get_account(record.pool_id)
-            if account is None or account.auth_manager is None:
-                continue
-            if queried:
+            if account is not None and account.auth_manager is not None:
+                targets.append((record, account))
+        if not targets:
+            return 0
+        logger.info(
+            f"Refreshing usage of {len(targets)} overage-restricted account(s) before "
+            f"serving; this takes up to ~{_startup_refresh_bound(len(targets))} s"
+        )
+        for index, (record, account) in enumerate(targets):
+            if index:
                 await asyncio.sleep(_usage_poll_account_pause())
-            queried += 1
             try:
                 await self.manager.refresh_usage(record.pool_id)
             except _STARTUP_USAGE_ERRORS as exc:
@@ -1200,10 +1225,9 @@ class AccountRegistry:
                     f"Usage query failed for account {record.pool_id} at startup "
                     f"({type(exc).__name__}); it stays out while overage is disallowed"
                 )
-                await self.manager.mark_usage_query_failed(record.pool_id)
-        if queried:
-            logger.info(f"Refreshed usage of {queried} account(s) with overage disallowed")
-        return queried
+                await self.manager.mark_usage_query_failed(account)
+        logger.info(f"Refreshed usage of {len(targets)} account(s) with overage disallowed")
+        return len(targets)
 
     async def mark_reauth_needed(self, pool_id: str) -> None:
         """
