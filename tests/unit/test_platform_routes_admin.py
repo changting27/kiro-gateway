@@ -1058,7 +1058,7 @@ class TestAccountsSuccess:
             ({"path": "x" * 4097}, "path"),
             ({"path": "{c}", "name": ""}, "name"),
             ({"path": "{c}", "name": "x" * 65}, "name"),
-            ({"path": "{c}", "label": "Laptop"}, "label"),
+            ({"path": "{c}", "label": "Laptop"}, "(unknown field): not allowed"),
             ({}, "path"),
         ],
         ids=[

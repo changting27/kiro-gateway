@@ -857,10 +857,11 @@ class TestInvalidInput:
         [
             ("/api/login/admin", {"secret": 987654321}, "secret"),
             ("/api/login/admin", {}, "secret"),
-            ("/api/login/admin", {"secret": _SUBMITTED, "extra": _SUBMITTED + "-x"}, "extra"),
+            ("/api/login/admin", {"secret": _SUBMITTED, "extra": _SUBMITTED + "-x"},
+             "(unknown field)"),
             ("/api/login/admin", {"secret": _SUBMITTED + "s" * 225}, "secret"),
             ("/api/login/member", {"key": [_SUBMITTED]}, "key"),
-            ("/api/login/member", {"key": _SUBMITTED, "secret": _SUBMITTED}, "secret"),
+            ("/api/login/member", {"key": _SUBMITTED, "secret": _SUBMITTED}, "(unknown field)"),
             ("/api/login/member", [_SUBMITTED], "body"),
         ],
         ids=[
@@ -931,26 +932,31 @@ class TestInvalidInput:
         assert response.status_code == 422
         assert set(response.json()) == {"detail", "body"}
 
-    def test_long_extra_field_name_is_cut(self, test_client, platform_runtime) -> None:
+    @pytest.mark.parametrize(
+        "name", [_SUBMITTED + "-key", "n" * 300], ids=["short", "300-characters"]
+    )
+    def test_extra_field_name_is_never_echoed(self, test_client, platform_runtime, name) -> None:
         """
-        What it does: Posts an extra field with a 300-character name.
-        Purpose: The echoed field path is bounded; the name is not repeated in full.
+        What it does: Posts an extra field with a distinctive and a 300-character name.
+        Purpose: The caller's key name reaches neither the response nor the WARNING
+                 log, not even cut short; both name a fixed "(unknown field)".
         """
-        name = "n" * 300
         with _capture_logs() as records:
             response = test_client.post("/api/login/admin", json={"secret": "x", name: 1})
 
         _assert_error(response, 400, "invalid_input")
-        field = response.json()["message"].split(": ", 1)[0]
-        assert 0 < len(field) <= 64
-        assert name not in response.text and name not in _log_text(records)
+        assert response.json()["message"] == "(unknown field): Not allowed"
+        text = _log_text(records)
+        assert "(unknown field) (extra_forbidden)" in text
+        for fragment in (name, name[:64], name[:16]):
+            assert fragment not in response.text and fragment not in text
 
     @pytest.mark.parametrize(
         "path, body, message",
         [
             ("/api/login/admin", {"secret": 987654321}, "secret: Wrong type"),
             ("/api/login/admin", {}, "secret: Required"),
-            ("/api/login/admin", {"secret": "x", "extra": 1}, "extra: Not allowed"),
+            ("/api/login/admin", {"secret": "x", "extra": 1}, "(unknown field): Not allowed"),
             ("/api/login/admin", {"secret": "s" * 257}, "secret: At most 256 characters"),
             ("/api/login/member", [1], "body: Wrong type"),
         ],

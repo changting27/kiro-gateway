@@ -42,6 +42,10 @@ PLATFORM_API_PREFIX = "/api/"
 # names come from the caller.
 _MAX_FIELD_PATH_LENGTH = 64
 
+# Named instead of an extra (forbidden) key: the key came from the caller and
+# is echoed neither in the response nor in the log.
+_UNKNOWN_FIELD = "(unknown field)"
+
 # Fixed reasons for platform validation errors, by pydantic error type.
 # Pydantic's own msg is never shown: for value_error, union_tag_invalid and
 # similar types it quotes the submitted value.
@@ -127,6 +131,23 @@ def _field_path(loc: Sequence[Any]) -> str:
     return (".".join(parts) or "body")[:_MAX_FIELD_PATH_LENGTH]
 
 
+def _error_field(error: Dict[str, Any]) -> str:
+    """
+    Name the field of one validation error for the response and the log.
+
+    Args:
+        error: One entry of RequestValidationError.errors().
+
+    Returns:
+        The field path (_field_path); for extra_forbidden its last part, the
+        caller's own key, is replaced by _UNKNOWN_FIELD.
+    """
+    loc = list(error.get("loc", ()))
+    if error.get("type") == "extra_forbidden" and loc:
+        loc[-1] = _UNKNOWN_FIELD
+    return _field_path(loc)
+
+
 def _limit_text(value: Any) -> Optional[str]:
     """
     Render a schema limit from a validation error's ctx.
@@ -186,14 +207,15 @@ def _platform_validation_response(request: Request, exc: RequestValidationError)
 
     Returns:
         400 {"error": "invalid_input", "message": "<field>: <reason>"} for the
-        first error, with a fixed reason per error type (_fixed_reason), or
-        404 not_found when the platform is off.
+        first error, with a fixed reason per error type (_fixed_reason) and
+        "(unknown field)" for an extra key (_error_field), or 404 not_found
+        when the platform is off.
     """
     if get_active_runtime() is None:
         return JSONResponse({"error": "not_found", "message": "Not found."}, status_code=404)
     errors = exc.errors()
     summary = ", ".join(
-        f"{_field_path(error.get('loc', ()))} ({error.get('type', 'unknown')})" for error in errors
+        f"{_error_field(error)} ({error.get('type', 'unknown')})" for error in errors
     )
     logger.warning(f"Invalid input to {route_label(request)}: {summary or 'no details'}")
     if not errors:
@@ -202,7 +224,7 @@ def _platform_validation_response(request: Request, exc: RequestValidationError)
         message = "body: Invalid JSON"
     else:
         first = errors[0]
-        message = f"{_field_path(first.get('loc', ()))}: {_fixed_reason(first)}"
+        message = f"{_error_field(first)}: {_fixed_reason(first)}"
     return JSONResponse({"error": "invalid_input", "message": message}, status_code=400)
 
 
