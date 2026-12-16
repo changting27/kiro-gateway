@@ -2130,6 +2130,43 @@ class TestMessagesNativeWebSearchAccountSelection:
         print("✅ Native WebSearch uses get_first_account() (no failover)")
 
 
+    @pytest.mark.parametrize("stream", [False, True], ids=["nonstreaming", "streaming"])
+    def test_native_websearch_without_account_returns_503_with_platform_off(
+        self, test_client, valid_proxy_api_key, stream
+    ):
+        """
+        What it does: #78: native web search (Path A) with the platform off and no
+        initialized account the pool can choose.
+        Purpose: The 503 api_error body is kept (an improvement over the former
+        unhandled RuntimeError); the native handler is never called.
+        """
+        import kiro.config
+
+        handler = AsyncMock()
+        body = {
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Search for kiro gateway"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}],
+            "stream": stream,
+        }
+        manager = test_client.app.state.account_manager
+
+        with patch.object(manager, "get_first_eligible_account", return_value=None), \
+                patch("kiro.routes_anthropic.handle_native_web_search", new=handler):
+            response = test_client.post(
+                "/v1/messages", headers={"x-api-key": valid_proxy_api_key}, json=body
+            )
+
+        assert kiro.config.PLATFORM_ENABLED is False
+        assert response.status_code == 503, response.text
+        assert response.json() == {
+            "type": "error",
+            "error": {"type": "api_error", "message": "No initialized accounts available"},
+        }
+        handler.assert_not_awaited()
+
+
 # ==================================================================================================
 # Tests for /v1/messages/count_tokens endpoint
 # ==================================================================================================
