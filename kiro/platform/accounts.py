@@ -839,11 +839,16 @@ class AccountRegistry:
             (expanded path, resolved path, login identity key).
 
         Raises:
-            PlatformInputError: For the first failed check, in add_admin_path()'s order.
+            PlatformInputError: For the first failed check, in add_admin_path()'s
+                order, or a ``~user`` that cannot be expanded.
             OSError: If the path cannot be checked.
             sqlite3.Error: If SQLite cannot open or read the database.
         """
-        db_path = Path(path).expanduser()
+        try:
+            db_path = Path(path).expanduser()
+        except RuntimeError:
+            # An unknown user in "~user", or no home directory to expand "~" with
+            raise PlatformInputError("Cannot expand ~user in the path") from None
         if not db_path.is_file():
             raise PlatformInputError("Database file not found")
         if not _has_auth_kv_table(db_path):

@@ -1742,6 +1742,30 @@ class TestUnreadablePaths:
         assert account_status(record, restarted.get_account(record.pool_id), DEC_04) == STATUS_UNINITIALIZED
         assert any(level == "WARNING" and "cannot be read" in m for level, m in logs)
 
+    @pytest.mark.asyncio
+    async def test_add_admin_path_with_unexpandable_home_is_input_error(self, env) -> None:
+        """
+        What it does: #97: expanding "~user" raises RuntimeError (no such user, or no home).
+        Purpose: add_admin_path raises PlatformInputError naming the ~user expansion
+        (the route answers 400, not 500), and writes no row and no audit event.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        audit_before = env.rows("SELECT * FROM audit")
+
+        def expanduser(path: Path) -> Path:
+            raise RuntimeError("Could not determine home directory.")
+
+        with _stub_network(manager), patch.object(Path, "expanduser", expanduser):
+            with pytest.raises(PlatformInputError, match=r"(?i)cannot expand ~user in the path"):
+                await registry.add_admin_path(
+                    "~nosuchuser-EXAMPLE/data.sqlite3", name=None, actor="admin"
+                )
+
+        assert manager.account_ids() == [] and registry.list_records() == []
+        assert env.rows("SELECT id FROM accounts") == []
+        assert env.rows("SELECT * FROM audit") == audit_before
+
     @staticmethod
     def _refuse_sqlite_open(name: str) -> ContextManager[Any]:
         """

@@ -972,6 +972,24 @@ class TestAccountsSuccess:
         assert fragment in response.json()["message"].lower()
         assert len(env.manager.account_ids()) == count
 
+    def test_add_path_with_unexpandable_home_is_400(self, admin) -> None:
+        """
+        What it does: #97: adds "~nosuchuser-EXAMPLE/x" by path; expanding ~user raises RuntimeError.
+        Purpose: 400 invalid_input naming the ~user expansion instead of a 500; nothing added.
+        """
+        env = admin
+        count = len(env.manager.account_ids())
+
+        def expanduser(path: Path) -> Path:
+            raise RuntimeError("Could not determine home directory.")
+
+        with patch.object(Path, "expanduser", expanduser):
+            response = env.send("POST", "/accounts/path", {"path": "~nosuchuser-EXAMPLE/x"})
+
+        _assert_error(response, 400, "invalid_input")
+        assert "expand ~user" in response.json()["message"]
+        assert len(env.manager.account_ids()) == count
+
     def test_add_path_rejects_gateway_dir(self, admin) -> None:
         """
         What it does: Adds a database inside <data_dir>/accounts/ by path.
