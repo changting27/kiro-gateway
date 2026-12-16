@@ -485,7 +485,7 @@ PROXY_API_KEY="your-own-gateway-password"
 
 - 升级到此版本后第一次启动时，所有管理员网页会话都会退出登录一次，因为保存的管理员密钥指纹换了格式。请用 `PLATFORM_ADMIN_SECRET` 重新登录。成员会话不受影响。
 - `platform.db` 中的管理员密钥指纹现在是加盐的 scrypt 哈希，拿到数据库副本的人每猜一次密钥都要做一次 scrypt 计算。升级前生成的每日快照里仍是旧的 HMAC-SHA256 指纹，用它验证猜测很快；这些快照最多要过 `PLATFORM_SNAPSHOT_KEEP` 天才会被轮换掉。如果您在意这一点，请删除 `snapshots/` 中的这些快照，或者更换 `PLATFORM_ADMIN_SECRET`。
-- 未开启平台时，使用原生 web search 的 Anthropic 请求如果找不到已初始化的账户，现在会返回 HTTP 503，以及正常的 Anthropic 错误体（`api_error`，`No initialized accounts available`）。以前这种情况会抛出未处理的异常（纯文本的 HTTP 500）。没有已初始化的账户时网关仍然不会启动，所以客户端通常遇不到这种情况。
+- 未开启平台时，使用原生 web search 的 Anthropic 请求如果找不到已初始化的账户，现在会返回 HTTP 503，以及正常的 Anthropic 错误体（`api_error`，`No initialized accounts available`）。以前这种情况会抛出未处理的异常（纯文本的 HTTP 500）。没有已初始化的账户时网关仍然不会启动，所以客户端通常遇不到这种情况。开启平台时，如果成员的请求已被放行，但没有任何已初始化的账户可用，也会返回同样的 503。不可用的原因包括：账户已暂停、需要重新授权、账户的共享额度已用完（且该成员不是它的所有者），或者禁止了 overage 而用量查询尚未确认 overage 已关闭。
 - `PLATFORM_DEFAULT_CONCURRENCY` 的默认值改为 `24`（原来是 `3`），新安装时创建的管理员成员并发上限为 64。已有成员保持原来的上限，包括旧版本以 `3` 创建的管理员成员。如需调高，请在"成员"页面修改。
 - 未开启平台且 `PROXY_API_KEY=""` 时，以前请求头 `Authorization: Bearer `（空密钥）也能通过，现在会返回 401。请把 `PROXY_API_KEY` 设为非空值，并在客户端里使用它。
 - 平台启动过一次之后再修改 `PROXY_API_KEY`，管理员成员的密钥仍是旧值，使用新值的客户端会收到 401（启动时会有一条 WARNING 提示）。请在"成员"页面重新邀请管理员成员，打开链接拿到新密钥，再更新这些客户端。
@@ -494,7 +494,7 @@ PROXY_API_KEY="your-own-gateway-password"
 
 `PLATFORM_DATA_DIR` 下存放 `platform.db`、每日快照，以及由网关登录的账户。默认位置是 `~/.local/state/kiro-gateway/platform`；设置了 `LOCALAPPDATA` 时（Windows）为 `%LOCALAPPDATA%\kiro-gateway\platform`。数据库每天写一次快照，保留最近 7 份（`PLATFORM_SNAPSHOT_KEEP`，设为 `0` 则不保留）。逐请求的用量记录保留 90 天（`PLATFORM_USAGE_RETENTION_DAYS`）。请把该目录（至少 `snapshots/`）纳入日常备份。
 
-每次启动时，网关会在开始处理请求之前清理 `<data_dir>/accounts/`：删除数据库中没有任何账户引用的账户目录（例如中断的设备登录或删除失败后留下的目录），以及仍在使用的目录里超过一小时的临时令牌文件。它只处理以网关自己的命名方式（32 个十六进制字符）命名的目录，从不跟随符号链接，也不会碰 `<data_dir>/accounts/` 以外的任何内容。清理结果会以一行 INFO 日志给出数量。
+每次启动时，网关会在开始处理请求之前清理 `<data_dir>/accounts/`：删除数据库中没有任何账户引用的账户目录（例如中断的设备登录或删除失败后留下的目录），以及仍在使用的目录里超过一小时的临时令牌文件。它只处理以网关自己的命名方式（32 个十六进制字符）命名的目录，也不会碰 `<data_dir>/accounts/` 以外的任何内容。它从不跟随符号链接或 Windows 目录联接（junction）：出现在账户目录或临时文件位置上的链接会原样保留。如果某个在用账户的文件路径无法解析，这次清理不会删除任何目录。清理结果会以一行 INFO 日志给出数量。
 
 ### 安全说明
 
