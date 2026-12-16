@@ -15,8 +15,11 @@ import datetime
 import importlib
 import json
 import math
+import os
+import shutil
 import sqlite3
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import (
@@ -50,6 +53,7 @@ from kiro.platform.accounts import (
     AccountRecord,
     AccountRegistry,
     OwnerAccountUsage,
+    SweepResult,
     account_status,
     read_registration_expiry,
 )
@@ -2081,3 +2085,202 @@ class TestSqliteChecksOffLoop:
         assert {target for target, _ in calls} == set(self.CHECKS)
         assert [target for target, thread in calls if thread == loop_thread] == []
         assert len(registry.list_records()) == 3
+
+
+def _hex_name(digit: str) -> str:
+    """A gateway account directory name (32 lowercase hex characters) made of one digit."""
+    return digit * 32
+
+
+def _age(path: Path, seconds_before: float) -> Path:
+    """
+    Set a regular file's modification time ``seconds_before`` DEC_04 (the env clock).
+
+    Args:
+        path: File; an empty one is created when it does not exist.
+        seconds_before: Age at DEC_04, in seconds.
+
+    Returns:
+        The path.
+    """
+    if not path.exists():
+        path.write_bytes(b"")
+    moment = DEC_04 - seconds_before
+    os.utime(path, (moment, moment))
+    return path
+
+
+def _symlink(link: Path, target: Path) -> None:
+    """Create a symlink, or skip the test where symlinks are not available."""
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
+
+
+class TestStartupSweep:
+    """Phase 2: the startup sweep of <data_dir>/accounts/."""
+
+    @pytest.mark.asyncio
+    async def test_sweep_deletes_unreferenced_dirs_and_stale_temp_files(self, env) -> None:
+        """
+        What it does: Sweeps an accounts directory holding a live account, a removed
+        account's leftovers, a never-registered directory, a non-hex directory, a file
+        with a hex name, and temporary files of different ages.
+        Purpose: Only the unreferenced hex directories and the live directory's
+        temporary files older than one hour are deleted; one INFO line gives the counts.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        live = env.gateway_db(_hex_name("a"), "rt-live")
+        left = env.gateway_db(_hex_name("b"), "rt-left")
+        with _stub_network(manager):
+            live_record = await registry.add_gateway_account(
+                live, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+            left_record = await registry.add_gateway_account(
+                left, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+        with patch.object(Path, "unlink", side_effect=PermissionError(13, "Permission denied")):
+            await registry.remove(left_record.id, actor="admin")
+        assert left.exists()  # #75: left for the sweep
+        stale_temp = _age(live.parent / "data.sqlite3.tmp-0123456789abcdef", 2 * 3600)
+        stale_journal = _age(live.parent / "data.sqlite3.tmp-0123456789abcdef-journal", 2 * 3600)
+        fresh_temp = _age(live.parent / "data.sqlite3.tmp-fedcba9876543210", 600)
+        wal = _age(Path(f"{live}-wal"), 2 * 3600)
+        orphan = env.accounts_dir / _hex_name("c")
+        (orphan / "nested").mkdir(parents=True)
+        (orphan / "nested" / "data.sqlite3").write_bytes(b"orphan tokens")
+        (orphan / "data.sqlite3.tmp-0000000000000000").write_bytes(b"")
+        other = env.accounts_dir / "notes"
+        other.mkdir()
+        (other / "keep.txt").write_text("keep me")
+        # Upper case is not a gateway name ("F": no other directory here differs only by case)
+        upper = env.accounts_dir / ("F" * 32)
+        upper.mkdir()
+        hex_file = env.accounts_dir / _hex_name("d")
+        hex_file.write_text("a file, not a directory")
+
+        with _capture_logs() as logs:
+            result = await registry.sweep_accounts_dir()
+
+        assert (result.directories, result.temp_files, result.failed) == (2, 2, 0)
+        assert not left.parent.exists() and not orphan.exists()
+        assert live.exists() and wal.exists() and fresh_temp.exists()
+        assert not stale_temp.exists() and not stale_journal.exists()
+        assert (other / "keep.txt").exists() and upper.is_dir() and hex_file.is_file()
+        assert registry.get(live_record.id) is not None
+        assert manager.get_account(live_record.pool_id) is not None
+        info = [m for level, m in logs if level == "INFO" and "Startup sweep" in m]
+        assert len(info) == 1
+        assert "deleted 2 unreferenced account directories and 2 stale temporary file(s)" in info[0]
+        assert "0 could not be deleted" in info[0]
+
+    @pytest.mark.asyncio
+    async def test_sweep_never_follows_symlinks(self, env) -> None:
+        """
+        What it does: A hex-named symlink to a directory outside <data_dir>/accounts/, an
+        unreferenced directory holding a symlink to an outside file, and an old
+        ``*.tmp-*`` symlink in a live directory.
+        Purpose: The hex-named link and every link target survive; only the
+        unreferenced directory itself (with its link, not the target) is deleted.
+        The clock is set a month ahead, so every link counts as old.
+        """
+        manager = await env.manager()
+        registry = await env.registry(manager)
+        live = env.gateway_db(_hex_name("a"), "rt-live")
+        with _stub_network(manager):
+            await registry.add_gateway_account(
+                live, source="admin_login", owner_member_id=None, name=None,
+                reauth_due_at=None, actor="admin",
+            )
+        outside_dir = env.tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_file = outside_dir / "data.sqlite3"
+        outside_file.write_bytes(b"outside tokens")
+        linked_dir = env.accounts_dir / _hex_name("e")
+        _symlink(linked_dir, outside_dir)
+        unreferenced = env.accounts_dir / _hex_name("f")
+        unreferenced.mkdir()
+        _symlink(unreferenced / "data.sqlite3", outside_file)
+        temp_link = live.parent / "data.sqlite3.tmp-0123456789abcdef"
+        _symlink(temp_link, outside_file)
+        env.clock.now = time.time() + 30 * DAY
+
+        result = await registry.sweep_accounts_dir()
+
+        assert (result.directories, result.temp_files, result.failed) == (1, 0, 0)
+        assert not unreferenced.exists()
+        assert linked_dir.is_symlink() and temp_link.is_symlink()
+        assert outside_file.read_bytes() == b"outside tokens"
+        assert live.exists()
+
+    @pytest.mark.asyncio
+    async def test_sweep_skips_a_symlinked_accounts_dir(self, env) -> None:
+        """
+        What it does: <data_dir>/accounts is a symlink to a directory elsewhere that
+        holds an unreferenced hex directory.
+        Purpose: Nothing is deleted through the link; a WARNING says the sweep was skipped.
+        """
+        elsewhere = env.tmp_path / "elsewhere"
+        stale = elsewhere / _hex_name("b")
+        stale.mkdir(parents=True)
+        (stale / "data.sqlite3").write_bytes(b"tokens")
+        _symlink(env.accounts_dir, elsewhere)
+        registry = await env.registry(await env.manager())
+
+        with _capture_logs() as logs:
+            result = await registry.sweep_accounts_dir()
+
+        assert result == SweepResult()
+        assert (stale / "data.sqlite3").exists()
+        assert any(level == "WARNING" and "sweep skipped" in m for level, m in logs)
+
+    @pytest.mark.asyncio
+    async def test_sweep_without_accounts_dir_creates_nothing(self, env) -> None:
+        """What it does: no <data_dir>/accounts/ yet: zero counts, and the directory is not created."""
+        registry = await env.registry(await env.manager())
+
+        result = await registry.sweep_accounts_dir()
+
+        assert result == SweepResult()
+        assert not env.accounts_dir.exists()
+
+    @pytest.mark.asyncio
+    async def test_sweep_counts_what_it_cannot_delete(self, env) -> None:
+        """
+        What it does: Deleting one unreferenced directory raises PermissionError.
+        Purpose: The sweep goes on with the next directory, counts the failure, and
+        its log lines carry no path.
+        """
+        registry = await env.registry(await env.manager())
+        for digit in "bc":
+            (env.accounts_dir / _hex_name(digit)).mkdir(parents=True)
+        real_rmtree = shutil.rmtree
+
+        def rmtree(path: str) -> None:
+            if Path(path).name == _hex_name("b"):
+                raise PermissionError(13, "Permission denied", path)
+            real_rmtree(path)
+
+        with patch.object(shutil, "rmtree", rmtree), _capture_logs() as logs:
+            result = await registry.sweep_accounts_dir()
+
+        assert (result.directories, result.failed) == (1, 1)
+        assert (env.accounts_dir / _hex_name("b")).is_dir()
+        assert not (env.accounts_dir / _hex_name("c")).exists()
+        for _, message in logs:
+            assert str(env.tmp_path) not in message and "Permission denied" not in message
+
+    @pytest.mark.asyncio
+    async def test_sweep_runs_in_a_worker_thread(self, env) -> None:
+        """What it does: the blocking sweep never runs on the event loop's thread."""
+        registry = await env.registry(await env.manager())
+        loop_thread = threading.get_ident()
+
+        with _record_threads("kiro.platform.accounts._sweep_accounts_dir") as calls:
+            await registry.sweep_accounts_dir()
+
+        assert len(calls) == 1 and calls[0][1] != loop_thread

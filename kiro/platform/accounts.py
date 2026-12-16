@@ -28,9 +28,14 @@ first and update memory after the commit.
 
 import asyncio
 import datetime
+import fnmatch
 import json
 import math
+import os
+import re
+import shutil
 import sqlite3
+import stat
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -102,6 +107,13 @@ MAX_PATH_LENGTH = 4096
 
 # Directory under the platform data directory that holds gateway-written token files
 ACCOUNTS_DIR_NAME = "accounts"
+
+# A gateway-written account directory is named uuid4().hex
+_ACCOUNT_DIR_PATTERN = re.compile(r"[0-9a-f]{32}")
+# write_kiro_cli_db's temporary files: "<name>.tmp-<random>" and its "-journal"
+_TEMP_FILE_PATTERN = "*.tmp-*"
+# The startup sweep deletes a temporary file only once it is this old
+SWEEP_TEMP_MAX_AGE_SECONDS = 3600
 
 # settings row written once the first start imported credentials.json
 _IMPORTED_SETTING = "accounts_imported"
@@ -408,6 +420,136 @@ def _stored_entry(entry: Optional[Dict[str, Any]], account_id: str) -> Dict[str,
         if entry.get(key) is not None:
             stored[key] = entry[key]
     return stored
+
+
+@dataclass(frozen=True)
+class SweepResult:
+    """
+    What one startup sweep of <data_dir>/accounts/ deleted.
+
+    Attributes:
+        directories: Account directories deleted (no live row referenced them).
+        temp_files: Stale temporary files deleted inside live account directories.
+        failed: Directories or files that could not be deleted (tried again at
+            the next start).
+    """
+
+    directories: int = 0
+    temp_files: int = 0
+    failed: int = 0
+
+
+def _is_plain(info: os.stat_result, kind: Callable[[int], bool]) -> bool:
+    """
+    Args:
+        info: ``lstat`` result (symlinks not followed).
+        kind: stat.S_ISDIR or stat.S_ISREG.
+
+    Returns:
+        True for that kind of entry that is neither a symlink nor a Windows
+        junction or other reparse point.
+    """
+    return kind(info.st_mode) and not getattr(info, "st_reparse_tag", 0)
+
+
+def _sweep_temp_files(directory: str, now: float) -> Tuple[int, int]:
+    """
+    Delete the stale ``*.tmp-*`` regular files directly inside one live account directory.
+
+    Args:
+        directory: The account directory.
+        now: Current Unix time.
+
+    Returns:
+        (files deleted, files that could not be deleted).
+    """
+    deleted = failed = 0
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not fnmatch.fnmatchcase(entry.name, _TEMP_FILE_PATTERN):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if (
+                    not _is_plain(info, stat.S_ISREG)
+                    or now - info.st_mtime <= SWEEP_TEMP_MAX_AGE_SECONDS
+                ):
+                    continue
+                os.unlink(entry.path)
+            except OSError as e:
+                logger.debug(
+                    f"Startup sweep: could not delete a temporary file ({type(e).__name__})"
+                )
+                failed += 1
+            else:
+                deleted += 1
+    return deleted, failed
+
+
+def _sweep_accounts_dir(accounts_dir: Path, live_names: Set[str], now: float) -> SweepResult:
+    """
+    Delete what earlier runs left in the accounts directory. Blocking: run it
+    in a worker thread.
+
+    Only direct entries named like a gateway account directory (32 lowercase
+    hex characters) that are real directories are considered: files,
+    symlinks, junctions and other names are left alone, and nothing is
+    followed out of the directory (shutil.rmtree removes links, never their
+    targets). A directory whose name is in ``live_names`` is kept, and only
+    its ``*.tmp-*`` files older than SWEEP_TEMP_MAX_AGE_SECONDS are deleted;
+    every other such directory is deleted with its contents.
+
+    Args:
+        accounts_dir: <data_dir>/accounts/.
+        live_names: Directory names that live account rows reference.
+        now: Current Unix time.
+
+    Returns:
+        What was deleted.
+    """
+    try:
+        info = os.lstat(accounts_dir)
+    except FileNotFoundError:
+        return SweepResult()
+    except OSError as e:
+        logger.warning(
+            f"Startup sweep skipped: the accounts directory cannot be read ({type(e).__name__})"
+        )
+        return SweepResult(failed=1)
+    if not _is_plain(info, stat.S_ISDIR):
+        logger.warning(
+            "Startup sweep skipped: the accounts directory is a link or not a directory"
+        )
+        return SweepResult()
+    directories = temp_files = failed = 0
+    try:
+        with os.scandir(accounts_dir) as entries:
+            for entry in entries:
+                if not _ACCOUNT_DIR_PATTERN.fullmatch(entry.name):
+                    continue
+                try:
+                    if not _is_plain(entry.stat(follow_symlinks=False), stat.S_ISDIR):
+                        continue
+                    if entry.name in live_names:
+                        deleted, not_deleted = _sweep_temp_files(entry.path, now)
+                        temp_files += deleted
+                        failed += not_deleted
+                        continue
+                    shutil.rmtree(entry.path)
+                except OSError as e:
+                    logger.debug(
+                        f"Startup sweep: could not clean up account directory {entry.name} "
+                        f"({type(e).__name__})"
+                    )
+                    failed += 1
+                else:
+                    directories += 1
+    except OSError as e:
+        logger.warning(
+            f"Startup sweep stopped: the accounts directory cannot be read ({type(e).__name__})"
+        )
+        failed += 1
+    return SweepResult(directories=directories, temp_files=temp_files, failed=failed)
 
 
 def _audit_target(account_id: int) -> str:
@@ -1509,3 +1651,33 @@ class AccountRegistry:
                 f"the startup sweep deletes what is left"
             )
         return left == 0
+
+    async def sweep_accounts_dir(self) -> SweepResult:
+        """
+        Startup sweep of <data_dir>/accounts/, in a worker thread.
+
+        Deletes every account directory (32 hex characters) that no live row
+        references: what a removal could not delete and what an interrupted
+        device login wrote. In the directories live rows reference, only
+        ``*.tmp-*`` files older than an hour are deleted. Symlinks are never
+        followed and nothing outside the accounts directory is touched. Call it
+        after sync() and before serving, when no device login can be writing.
+        Logs one INFO line with the counts.
+
+        Returns:
+            What was deleted.
+        """
+        # Every live row with a file protects its directory (gateway-owned or
+        # not), so the sweep can never delete a pool account's database
+        live_names = {
+            Path(record.db_path).parent.name for record in self.list_records() if record.db_path
+        }
+        result = await asyncio.to_thread(
+            _sweep_accounts_dir, self._accounts_dir, live_names, self._clock()
+        )
+        logger.info(
+            f"Startup sweep of the accounts directory: deleted {result.directories} "
+            f"unreferenced account director{'y' if result.directories == 1 else 'ies'} and "
+            f"{result.temp_files} stale temporary file(s); {result.failed} could not be deleted"
+        )
+        return result
