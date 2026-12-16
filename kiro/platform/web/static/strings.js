@@ -74,6 +74,7 @@ export const S = {
     "errors": {
       "access_denied": "你在 AWS 页面拒绝了授权。",
       "expired_token": "代码已过期。",
+      "invalid_grant": "AWS 拒绝了这次登录，请重新开始。",
       "network": "网关连不上 AWS，请稍后重试。",
       "server_error": "AWS 暂时出错，请稍后重试。",
       "invalid_response": "AWS 返回了无法识别的结果，请稍后重试。",
