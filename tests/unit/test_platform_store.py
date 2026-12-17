@@ -535,12 +535,17 @@ class TestPlatformStoreEdgeCases:
 
         job = store.submit(write)
         outcome: List[Any] = []
+        entered = asyncio.Event()
 
         async def caller() -> None:
+            entered.set()
             outcome.append(await store_module.wait_done(job))
 
         task = asyncio.ensure_future(caller())
         assert await asyncio.to_thread(started.wait, 5)
+        # Cancel only once the caller is suspended inside wait_done(); a task that
+        # has not started yet ends at its first step on Python 3.13.13+.
+        await asyncio.wait_for(entered.wait(), 5)
         for _ in range(2):
             task.cancel()
             for _ in range(5):

@@ -81,14 +81,20 @@ class TestWaitDoneCancellation:
             return "written"
 
         future = loop.run_in_executor(None, job)
+        entered = asyncio.Event()
 
         async def caller() -> bool:
+            entered.set()
             cancelled = await wait_done(future)
             events.append("wait ended")
             return cancelled
 
         task = asyncio.create_task(caller())
         assert await asyncio.to_thread(started.wait, 5)
+        # Cancel only once the caller is suspended inside wait_done(): a task that
+        # has not started yet ends at its first step on Python 3.13.13+ without
+        # running its body, which would test asyncio instead of wait_done().
+        await asyncio.wait_for(entered.wait(), 5)
         task.cancel()
         await _yield()
         task.cancel()
