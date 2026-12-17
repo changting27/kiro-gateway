@@ -474,7 +474,7 @@ All URLs are dynamically formed based on the region:
 
 ### 3.15. Team Platform (`kiro/platform/`)
 
-An optional package, active only when `PLATFORM_ENABLED=true` (and `ACCOUNT_SYSTEM=true`). It adds members with personal keys, monthly credit allowances, concurrency limits, and an admin and member web UI. With the platform off, the request path behaves exactly as before. Operator guide: [README, Team Platform](../../README.md#-team-platform-advanced).
+An optional package, active only when `PLATFORM_ENABLED=true` (and `ACCOUNT_SYSTEM=true`). It adds members with personal keys, monthly credit allowances, concurrency limits, and an admin and member web UI. With the platform off, the request path behaves exactly as before. Operator guide: [Team Platform guide](team-platform.md).
 
 | Module | Responsibility |
 |--------|----------------|

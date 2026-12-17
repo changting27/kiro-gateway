@@ -78,8 +78,9 @@ REAUTH_PROMPT_SECONDS = 14 * 86400
 # (refresh_usage itself maps getUsageLimits failures to UsageLimitsError)
 _STARTUP_USAGE_ERRORS = (httpx.HTTPError, ValueError, RuntimeError)
 
-# INFO line before the startup usage refresh (README and docs/zh/README.md
-# quote it with count="N" and seconds="S"; a test keeps them in step)
+# INFO line before the startup usage refresh (docs/en/team-platform.md and
+# docs/zh/team-platform.md quote it with count="N" and seconds="S"; a test
+# keeps them in step)
 STARTUP_REFRESH_MESSAGE = (
     "Refreshing usage of {count} overage-restricted account(s) before serving; "
     "this takes up to ~{seconds} s"
