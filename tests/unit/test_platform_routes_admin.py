@@ -18,9 +18,10 @@ import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from unittest.mock import MagicMock, patch
 
+import fastapi.routing
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -468,6 +469,28 @@ ADMIN_ROUTE_DEPENDENCIES: Dict[Tuple[str, str], Any] = {
 }
 
 
+def _effective_routes(routes: Sequence[Any]) -> Iterator[Any]:
+    """
+    Yield every effective route of a route list, with included routers expanded.
+
+    FastAPI releases that include routers lazily keep each included router in
+    ``routes`` as a placeholder and expand it through the public
+    ``fastapi.routing.iter_route_contexts``. Older releases copy the included
+    routes into the list, so the list itself is the effective routes.
+
+    Args:
+        routes: ``router.routes`` or ``app.routes``.
+
+    Yields:
+        Route objects with path, methods, endpoint and dependencies.
+    """
+    iter_contexts = getattr(fastapi.routing, "iter_route_contexts", None)
+    if iter_contexts is None:
+        yield from routes
+    else:
+        yield from iter_contexts(routes)
+
+
 def _route_dependencies(router: Any) -> Dict[Tuple[str, str], Tuple[Any, ...]]:
     """
     Args:
@@ -477,7 +500,7 @@ def _route_dependencies(router: Any) -> Dict[Tuple[str, str], Tuple[Any, ...]]:
         (method, path template) -> the route's dependencies, in order.
     """
     table: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
-    for route in router.routes:
+    for route in _effective_routes(router.routes):
         for method in route.methods:
             assert (method, route.path) not in table, f"{method} {route.path} twice"
             table[(method, route.path)] = tuple(d.dependency for d in route.dependencies)
@@ -620,7 +643,7 @@ class TestAdminAccessErrors:
         }
         mounted: List[Tuple[str, str]] = []
         dependencies: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
-        for route in clean_app.routes:
+        for route in _effective_routes(clean_app.routes):
             endpoint = getattr(route, "endpoint", None)
             if getattr(endpoint, "__module__", None) not in admin_modules:
                 continue
