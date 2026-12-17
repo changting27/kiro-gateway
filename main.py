@@ -325,7 +325,7 @@ def validate_configuration() -> None:
                 "Or use environment variables (for Docker):\n"
                 "   docker run -e PROXY_API_KEY=\"...\" -e REFRESH_TOKEN=\"...\" ...\n"
                 "\n"
-                "See README.md for detailed instructions."
+                "See docs/en/configuration.md for detailed instructions."
             )
         else:
             # .env exists but no credentials configured
@@ -347,7 +347,7 @@ def validate_configuration() -> None:
                 "      KIRO_CLI_DB_FILE=\"~/.local/share/kiro-cli/data.sqlite3\"\n"
                 "      Windows: KIRO_CLI_DB_FILE=\"~/AppData/Local/kiro-cli/data.sqlite3\"\n"
                 "\n"
-                "   See README.md for how to obtain credentials."
+                "   See docs/en/configuration.md for how to obtain credentials."
             )
     
     # Print errors and exit if any
